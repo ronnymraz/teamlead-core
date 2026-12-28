@@ -137,7 +137,8 @@ export function apply(s, e) {
       s.teamLimit = e.limit;
       for (const t of s.tasks) {
         if (e.limit === null) delete t.allowance;
-        else if (full(t.allowance ?? s.limit) > full(e.limit)) t.allowance = e.limit;
+        else if (t.allowance !== undefined && full(t.allowance) > full(e.limit))
+          t.allowance = e.limit;
       }
       break;
     case "extend":
@@ -229,16 +230,22 @@ export function apply(s, e) {
         );
         (a.followups ??= []).push({ taskId: e.followup.taskId, runId: e.followup.runId });
       }
+      check(!a.remoteChild || !e.childThreadId, "Remote child mismatch");
       for (const k of ["taskId", "childThreadId", "runId"]) {
         if (e[k]) {
-          check(!a[k] || a[k] === e[k], "Native ID mismatch");
+          check(
+            !a[k] || a[k] === e[k],
+            "Native ID mismatch for " +
+              k +
+              ". Reconcile against T3. Omit already recorded IDs after confirming the same attempt.",
+          );
           a[k] = e[k];
         }
       }
       check(
         e.state === "unknown" ||
           e.state === "failed" ||
-          (e.state === "cancelled" && !a.taskId && str(e.reason)) ||
+          (e.state === "cancelled" && str(e.reason) && (!a.taskId || a.state === "unknown")) ||
           (a.taskId && (a.childThreadId || a.remoteChild)),
         "Need native identifiers",
       );

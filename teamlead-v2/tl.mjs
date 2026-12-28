@@ -64,7 +64,9 @@ function board(s) {
               : " failed"
             : e.op === "review"
               ? e.reject
-                ? " rejected"
+                ? t.resolved?.includes(e.key)
+                  ? " withdrawn"
+                  : " rejected"
                 : " advisory"
               : "") +
           (e.commit === t.commit && e.attempt === a?.key && t.state !== "stale" ? "" : " (stale)") +
@@ -75,22 +77,7 @@ function board(s) {
   out.push("", "## Decisions and next actions");
   for (const h of s.history) {
     const e = JSON.parse(h.payload);
-    if (e.reason)
-      out.push(
-        "- " +
-          e.op +
-          (e.op === "check"
-            ? e.pass
-              ? " passed"
-              : " failed"
-            : e.op === "review"
-              ? e.reject
-                ? " rejected"
-                : " advisory"
-              : "") +
-          ": " +
-          e.reason,
-      );
+    if (e.reason) out.push("- " + e.op + ": " + e.reason);
   }
   return out.join("\n") + "\n";
 }

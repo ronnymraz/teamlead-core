@@ -281,3 +281,30 @@ test("recover a crashed writer, protect older notes, skip linked files", () => {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+test("native ID mismatch fails closed and recovers without copying encoded identifiers", () => {
+  const { s, send, reserve } = fixture();
+  reserve();
+  const ids = { id: "t0", attempt: "e2" };
+  send("observe", {
+    ...ids,
+    state: "running",
+    taskId: "node%3At",
+    childThreadId: "thread%3Achild",
+    runId: "r%253A1",
+  });
+  const done = { ...ids, state: "completed", commit: sha, result: "verified" };
+  assert.throws(() => send("observe", { ...done, runId: "r%3A1" }), /mismatch/);
+  send("observe", done);
+  assert.equal(s.tasks[0].attempts.length, 1);
+  assert.equal(s.tasks[0].state, "completed");
+});
+test("unassigned task stays on project limit when a temporary lower ceiling is lifted", () => {
+  const { s, send, reserve, finish } = fixture();
+  send("permission", { limit: 0, reason: "pause corrections" });
+  send("permission", { limit: 6, reason: "raise ceiling" });
+  reserve();
+  const ev = finish();
+  send("check", { ...ev, pass: false, proof: "broken" });
+  reserve("t0", { strategy: "fix" });
+  assert.equal(s.tasks[0].corrections, 1);
+});
