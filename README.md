@@ -23,3 +23,11 @@ This is a cooperative protocol. Stock T3 owns actual tasks, permissions and deli
 ## Remove
 
 From this directory run `node install.mjs /absolute/path/to/project remove`. It only removes the matching skill. Modified or older copies must be inspected and moved aside manually. Restart the agent session. History, boards, memories, Git work and other skills remain. Removing the skill has no effect on active jobs. Stop them first.
+
+## Optional custom web client
+
+The stock client is sufficient. With the matching custom frontend, use New TeamLead beside New thread and select the project. Add your goal to the prepared draft. Choose Codex for the lead. The model field is an instruction for worker routing on launch and retry. Compact view, that instruction and the optional shortcut default are local to this browser and project. Use Open lead to return to the existing team. Refresh the board after a request to check its actual effect.
+
+Pause and Stop are requests to the lead. A busy provider may defer them. Check the lead and all running assignments before assuming work has stopped. On a failed steer, refresh and retry. On a lost reply, reconcile in the same lead before retrying. A cancelled assignment may have committed locally. Inspect the original worktree and SHA before requesting another implementation.
+
+Use the current skill copy with this UI. If updating an older copy, stop and reconcile active work, preserve your edits and move the previous skill folder out of the discovery path before installing. UI memory edits use the stock file revision check and back up earlier text under .teamlead/v2/backups. Core command backups stay in the Git common directory. Neither location should be published. Switch back to the bundled frontend using the desktop View menu. This leaves project files intact.
