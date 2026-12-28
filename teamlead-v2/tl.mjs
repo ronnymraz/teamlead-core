@@ -1,5 +1,6 @@
 import { readBoard, restore } from "./recovery.mjs";
 import fs from "node:fs";
+import { healthReport, sessionReport } from "./reports.mjs";
 import { project, safe, read, atomic, locked, memory, requireThat as check } from "./files.mjs";
 import { apply, start, current, occupancy, route } from "./policy.mjs";
 
@@ -94,6 +95,7 @@ function run() {
     return route(catalog, target);
   }
   if (cmd === "memory") {
+    if (sub === "health") return healthReport(p);
     if (["list", "read"].includes(sub)) return memory(p, sub, path);
     const text = stdin();
     if (sub === "preview") return memory(p, sub, path, expected, text);
@@ -101,12 +103,17 @@ function run() {
   }
   const file = safe(p.root, ".teamlead/v2/board.json");
   const md = safe(p.root, ".teamlead/v2/BOARD.md");
+  if (cmd === "handoff") {
+    const state = readBoard(p.root);
+    check(state || !fs.existsSync(file), "Cannot verify the board for this checkout");
+    return sessionReport(p, state ?? null, thread, sub);
+  }
   if (cmd === "show") return JSON.parse(read(file) ?? "null") ?? { root: p.root, revision: 0 };
   if (cmd === "board") {
     const data = read(file);
     return data ? board(JSON.parse(data)) : "No team yet.";
   }
-  check(cmd === "event", "Use show, board, memory, route or event");
+  check(cmd === "event", "Use show, board, handoff, memory, route or event");
   const data = JSON.parse(sub ?? stdin());
   return locked(p, () => {
     const old = read(file);

@@ -277,6 +277,17 @@ test("recover a crashed writer, protect older notes, skip linked files", () => {
     fs.mkdirSync(join(cwd, ".teamlead/memory/topics"));
     fs.symlinkSync("../MEMORY.md", join(cwd, ".teamlead/memory/topics/link.md"));
     assert.deepEqual(JSON.parse(run(["memory", "list"])), ["MEMORY.md"]);
+    fs.mkdirSync(join(cwd, ".teamlead/memory/sessions"));
+    for (const date of ["20200101", "2020-01-01"]) {
+      const path = "sessions/" + date + "-123608-e07c.md";
+      const original = "<!-- tl:digest -->\nold\n<!-- /tl:digest -->\nhuman";
+      fs.writeFileSync(join(cwd, ".teamlead/memory", path), original);
+      const { revision } = JSON.parse(run(["memory", "read", path]));
+      for (const action of ["digest", "preview"]) {
+        assert.throws(() => run(["memory", action, path, revision], "new"), /Historical note/);
+      }
+      assert.equal(JSON.parse(run(["memory", "read", path])).content, original);
+    }
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
@@ -591,4 +602,83 @@ test("stock recovery uses the same checkout boundary as the shell and refuses mi
   fs.unlinkSync(join(sub, ".git"));
   fs.mkdirSync(join(sub, ".git"));
   check(false);
+});
+
+test("handoff and health inspect the project without writing or resuming it", (t) => {
+  const cwd = fs.mkdtempSync(join(tmpdir(), "tl-handoff-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  const cli = join(process.cwd(), "teamlead-v2/tl.mjs");
+  const run = (args, input, thread = bind.lead) =>
+    execFileSync(process.execPath, [cli, ...args], {
+      cwd,
+      input,
+      stdio: "pipe",
+      encoding: "utf8",
+      env: { ...process.env, T3CODE_THREAD_ID: thread },
+    });
+  const get = (...args) => JSON.parse(run(args));
+  assert.ok(get("memory", "health").findings.length);
+  assert.ok(get("handoff").memoryHealth.counts.findings);
+  assert.equal(fs.existsSync(join(cwd, ".teamlead")), false);
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "fixture",
+  );
+  const head = git("rev-parse", "HEAD");
+  const events = [
+    { op: "init", goal: "private goal" },
+    { op: "plan", tasks: [{ id: "work", title: "inspect" }] },
+    { op: "halt", reason: "owner" },
+  ].map((e, rev) => ({ ...bind, key: "k" + rev, rev, ...e }));
+  run(["event"], JSON.stringify(events));
+  const before = run(["show"]);
+  const body = run(["handoff", "digest"]);
+  assert.match(body, new RegExp("Git HEAD: " + head));
+  assert.match(body, /Checkout: clean/);
+  assert.match(body, /halt at revision 3/);
+  assert.match(body, /work \(planned\)/);
+  assert.doesNotMatch(body, /private goal/);
+  assert.throws(() => run(["handoff", "digest"], "", "other"), /owning T3 thread/);
+  const now = new Date();
+  const date = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const path = "sessions/" + date + "-example.md";
+  run(["memory", "digest", path, "new"], body);
+  const revision = get("memory", "read", path).revision;
+  fs.writeFileSync(join(cwd, "local.txt"), "uncommitted");
+  assert.match(run(["handoff", "digest"]), /Checkout: local changes/);
+  const report = get("handoff");
+  assert.equal(report.latestDigest.path, path);
+  assert.equal(report.latestDigest.headMatches, true);
+  assert.equal(report.latestDigest.boardMatches, true);
+  assert.equal(report.git.head, head);
+  assert.equal(report.git.dirty, true);
+  assert.equal(report.board.phase, "halt");
+  assert.equal(report.board.threadMatches, true);
+  assert.equal(report.board.revision, 3);
+  assert.deepEqual(report.memoryHealth, get("memory", "health"));
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "advance",
+  );
+  assert.equal(get("handoff").latestDigest.headMatches, false);
+  git("checkout", "--detach", "-q", head);
+  assert.equal(get("handoff").git.branch, null);
+  assert.equal(run(["show"]), before);
+  run(["event"], JSON.stringify({ ...bind, op: "note", reason: "follow up", rev: 3, key: "k3" }));
+  assert.equal(get("handoff").latestDigest.boardMatches, false);
+  assert.equal(get("memory", "read", path).revision, revision);
 });

@@ -121,13 +121,14 @@ export function memory(project, action, path = "MEMORY.md", expected, input) {
   }
   requireThat(expected === rev(content), "Conflict: edited since read. Re-read and merge " + path);
   requireThat(typeof input === "string" && input.trim(), "Missing text");
-  const dated = path.match(/^sessions\/(\d{4}-\d{2}-\d{2})/);
+  const dated = path.match(/^sessions\/(\d{4}-?\d{2}-?\d{2})/);
   const now = new Date();
   const today = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
     .toISOString()
-    .slice(0, 10);
+    .slice(0, 10)
+    .replaceAll("-", "");
   requireThat(
-    !path.startsWith("archive/") && (!dated || dated[1] === today),
+    !path.startsWith("archive/") && (!dated || dated[1].replaceAll("-", "") === today),
     "Historical note is read-only. Create a new digest.",
   );
   if (content !== null && path.startsWith("sessions/"))

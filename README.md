@@ -50,6 +50,25 @@ Status verifies installed files and native hook registrations. It cannot check t
 
 Use `node install.mjs /absolute/path/to/project` if you want a local skill without global hooks. Use `--claude` for the Claude Code path on installation and removal. This mode is also the fallback for Windows, where the global installer is unsupported. Use `$teamlead-v2` again after losing context in a project-only setup without global recovery. From this directory run `node install.mjs /absolute/path/to/project remove`. It only removes the matching skill. Modified or older copies must be inspected and moved aside manually. Restart the agent session. History, boards, memories, Git work and other skills remain. Removing the skill has no effect on active jobs. Stop them first.
 
+## Pick up a session
+
+Ask the lead for a handoff or a memory health check. You can also inspect both from the primary checkout without launching a worker.
+
+    node "$HOME/.agents/skills/teamlead-v2/tl.mjs" handoff
+    node "$HOME/.agents/skills/teamlead-v2/tl.mjs" memory health
+
+The handoff compares the current Git commit, session and board revision with the latest dated project digest and summarizes the board, including unfinished work and decisions. It works before the first session, too. Local changes exclude TeamLead's own `.teamlead` folder. A commit recorded by a worker may still need integration. Reconcile outstanding attempts with T3 in the original lead conversation. Pauses and halts stay in effect.
+
+Memory health flags project notes worth checking. Follow the file and line references to inspect the evidence. Findings never change notes or grant permission. The reports read local files only. They count historical notes and check links to them without treating old guidance as current. Keep the output private, since the board can contain project details.
+
+The checker looks for broken note links, unindexed topics, index size limits and common obsolete commands or review policies. Prose checks are approximate. For explicit evidence and conflict checks, add an optional one-line comment beside a lesson in a topic or the index.
+
+    <!-- tl:lesson {"key":"build/test-command","value":"node --test","evidence":"verified in CI on commit abc123"} -->
+
+Two active entries with the same key and different values prompt a review. Use a scoped key when rules differ by project area. Set `"status":"superseded"` to retire a lesson. The checker verifies that evidence is present. The lead still needs to check the cited source. The active lesson count covers only these declarations.
+
+To prepare a handoff, the lead runs `handoff digest` and adds verified decisions, proof, open questions and next steps before saving through [the memory commands](teamlead-v2/EVENTS.md#session-reports). The preview contains no free-form task descriptions or conversation text. Saving replaces the generated block only. Use a new dated file each day and keep prior sessions intact.
+
 ## Optional custom web client
 
 The bundled client is sufficient. The optional dashboard is a version-specific snapshot of the web client. It may need a rebuild after a T3 update. Core has no dependency on this snapshot. With the matching custom frontend, use New TeamLead beside New thread and select the project. Add your goal to the prepared draft. Choose an enabled provider that lists the skill. The launcher checks the project and available provider catalogs. Seeing it enabled means at least one provider offers the skill. It does not check every custom provider home. The model field is an instruction for worker routing on launch and retry. Compact view, that instruction and the optional shortcut default are local to this browser and project. Use Open lead to return to the existing team. Refresh the board after a request to check its actual effect.

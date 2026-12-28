@@ -23,7 +23,7 @@ export function route(catalog, request) {
 }
 
 const limit = (n) => n === "unlimited" || (Number.isSafeInteger(n) && n >= 0);
-const active = (a) => ["reserved", "running", "waiting", "unknown", "stopping"].includes(a?.state);
+export const active = (a) => ["reserved", "running", "waiting", "unknown", "stopping"].includes(a?.state);
 export const current = (t) => t.attempts.at(-1);
 const str = (x) => typeof x === "string" && x.trim();
 const sha = (x) => typeof x === "string" && /^[a-f0-9]{40}$/.test(x);

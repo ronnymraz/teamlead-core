@@ -1,0 +1,217 @@
+import { active } from "./policy.mjs";
+
+const decisionOps = new Set([
+  "permission",
+  "extend",
+  "resolve",
+  "accept",
+  "pause",
+  "halt",
+  "resume",
+  "note",
+  "close",
+]);
+const sha = (value) => typeof value === "string" && /^[a-f0-9]{40}$/i.test(value);
+// A shortened identifier could point to a different task. Omit it instead.
+const identifier = (value) => (typeof value === "string" && value.length <= 512 ? value : null);
+const brief = (value, limit = 180) => {
+  if (typeof value !== "string") return null;
+  const line = value.trim().replace(/\s+/g, " ");
+  return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
+};
+
+function digestBody(content) {
+  const start = "<!-- tl:digest -->",
+    end = "<!-- /tl:digest -->";
+  if (content.includes(start) || content.includes(end)) {
+    const from = content.indexOf(start),
+      to = content.indexOf(end);
+    if (
+      from < 0 ||
+      to < from ||
+      from !== content.lastIndexOf(start) ||
+      to !== content.lastIndexOf(end)
+    )
+      return "";
+    return content.slice(from + start.length, to);
+  } else {
+    // Older sessions lack markers. Observations are never generated evidence.
+    content = content.split(/^## Teamlead observations\b/im, 1)[0];
+  }
+  return content;
+}
+
+function latestDigest(notes, head, board) {
+  const candidates = [];
+  for (const note of notes) {
+    const match = /^sessions\/(\d{4})(-?)(\d{2})\2(\d{2})-([\w. -]+)\.md$/.exec(note.path);
+    if (!match || !identifier(note.path)) continue;
+    const [, year, , month, day, suffix] = match;
+    const date = [year, month, day].join("-");
+    const time = Date.parse(date);
+    if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== date) continue;
+    // No mtimes in memory reads. Use the session suffix to break same-day ties.
+    candidates.push({ key: date + "-" + suffix + "\0" + note.path, note });
+  }
+  candidates.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0));
+  const latest = candidates.find(({ note }) => typeof note.content === "string")?.note;
+  if (!latest) return null;
+  const content = digestBody(latest.content);
+  const recorded =
+    [...content.matchAll(/^Git HEAD: ([a-f0-9]{40})[ \t]*\r?$/gim)].at(-1)?.[1].toLowerCase() ??
+    null;
+  const session = content.match(/^Session: (\S+)$/m)?.[1];
+  const revision = content.match(/^Board: (?:open|pause|halt|closed) at revision (\d+)$/m)?.[1];
+  const boardMatches =
+    session && revision && board?.history?.[0]?.at
+      ? session === board.history[0].at && Number(revision) === board.revision
+      : null;
+  return {
+    path: latest.path,
+    revision: identifier(latest.revision),
+    head: recorded,
+    boardMatches,
+    headMatches: recorded && sha(head) ? recorded === head.toLowerCase() : null,
+  };
+}
+
+function decisions(history) {
+  const recent = [];
+  for (let i = history.length - 1; i >= 0 && recent.length < 6; i--) {
+    let event;
+    try {
+      event = JSON.parse(history[i].payload);
+    } catch {
+      continue;
+    }
+    if (!decisionOps.has(event?.op) || typeof event.reason !== "string") continue;
+    recent.push({
+      op: event.op,
+      ...(event.id && { id: identifier(event.id) }),
+      reason: brief(event.reason),
+    });
+  }
+  return recent.reverse();
+}
+
+function identity(id, attempt) {
+  const { key, state, host, taskId, runId, childThreadId, remoteChild, followups = [] } = attempt;
+  const last = followups.at(-1);
+  return {
+    id: identifier(id),
+    attempt: identifier(key),
+    recordedState: state,
+    host: identifier(host ?? remoteChild?.environmentId),
+    taskId: identifier(taskId),
+    runId: identifier(runId),
+    childThreadId: identifier(childThreadId ?? remoteChild?.threadId),
+    ...(last && {
+      latestFollowup: { taskId: identifier(last.taskId), runId: identifier(last.runId) },
+    }),
+  };
+}
+
+function summarize(tasks) {
+  const lists = { reconcile: [], blocked: [], unfinished: [], accepted: [] };
+  const omitted = {};
+  function add(group, item) {
+    if (lists[group].length < 10) lists[group].push(item);
+    else omitted[group] = (omitted[group] ?? 0) + 1;
+  }
+  for (const t of tasks) {
+    const a = t.attempts?.at(-1);
+    if (active(a)) add("reconcile", identity(t.id, a));
+    const current = (event) => event.attempt === a?.key && event.commit === t.commit;
+    const check = t.checks?.findLast(current);
+    if (t.state === "accepted" && !t.stale && !t.hold && !active(a)) {
+      add("accepted", {
+        id: identifier(t.id),
+        attempt: identifier(a?.key),
+        commit: sha(t.commit) ? t.commit : null,
+        check: check?.pass ? brief(check.proof) : null,
+        reason: brief(t.decisions?.findLast(current)?.reason),
+      });
+      continue;
+    }
+    const rejection = t.reviews?.findLast(
+      (r) => r.commit === t.commit && r.reject && !t.resolved?.includes(r.key),
+    );
+    add(t.state === "blocked" || t.hold ? "blocked" : "unfinished", {
+      id: identifier(t.id),
+      title: brief(t.title, 100),
+      recordedState: identifier(t.state),
+      ...(a && { attempt: identifier(a.key) }),
+      ...(sha(t.commit) && { commit: t.commit }),
+      ...(t.question && { question: brief(t.question) }),
+      ...(t.stale && { stale: true }),
+      ...(t.hold && { needsAssessment: true }),
+      ...(t.assessment?.hold &&
+        t.assessment.commit === t.commit && { assessment: brief(t.assessment.proof) }),
+      ...(check?.pass === false && { failedCheck: brief(check.proof) }),
+      ...(rejection && { rejection: brief(rejection.proof) }),
+    });
+  }
+  return { ...lists, omitted };
+}
+
+function nextActions({
+  board,
+  reconcile,
+  blocked,
+  unfinished,
+  accepted,
+  omitted,
+  latestDigest,
+  git,
+}) {
+  if (!board) return ["No board. Verify current scope with the owner before starting any work."];
+  if (!board.lead || !board.project || !board.environment)
+    return ["Stop and verify the owner, project and environment on the full board."];
+  if (board.phase === "closed")
+    return ["Session closed. Treat this handoff as historical context only."];
+  if (!board.threadMatches)
+    return [
+      `Stop here. Return to the owning T3 thread ${board.lead} and verify the project and environment.`,
+    ];
+  const actions = ["Verify the T3 project and environment against the board."];
+  if (board.phase !== "open")
+    actions.push("Keep scheduling suspended pending explicit owner resume.");
+  if (reconcile.length)
+    actions.push("Reconcile recorded attempts with T3 first. Never redispatch uncertain work.");
+  if (Object.keys(omitted).length) actions.push("Inspect omitted records on the full board.");
+  if (git.dirty) actions.push("Inspect local changes before modifying the checkout.");
+  if (latestDigest?.headMatches === false)
+    actions.push("Review Git changes since the digest before relying on it.");
+  if (latestDigest?.boardMatches === false)
+    actions.push(
+      "The digest describes a different session or revision. Use the current board for task state.",
+    );
+  if (blocked.length) actions.push("Review blockers and required assessments with the owner.");
+  if (unfinished.some((t) => t.question))
+    actions.push("Confirm outstanding questions with the owner.");
+  if (unfinished.some((t) => t.stale)) actions.push("Revalidate stale dependencies and results.");
+  if (unfinished.some((t) => t.recordedState === "completed"))
+    actions.push("Check completed results against their exact commits.");
+  if (accepted.length)
+    actions.push("Verify accepted commits and integration independently in Git.");
+  return actions;
+}
+
+export function handoff({ board, notes = [], git, thread }) {
+  const report = {
+    board: board && {
+      lead: identifier(board.lead),
+      environment: identifier(board.environment),
+      project: identifier(board.project),
+      phase: identifier(board.phase),
+      revision: Number.isSafeInteger(board.revision) ? board.revision : null,
+      goal: brief(board.goal, 300),
+      threadMatches: thread ? thread === board.lead : null,
+    },
+    git: { head: identifier(git.head), branch: identifier(git.branch), dirty: git.dirty },
+    latestDigest: latestDigest(notes, git.head, board),
+    decisions: decisions(board?.history ?? []),
+    ...summarize(board?.tasks ?? []),
+  };
+  return { ...report, nextActions: nextActions(report) };
+}
