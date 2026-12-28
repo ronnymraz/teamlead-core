@@ -14,7 +14,7 @@ Stock T3 starts the command over standard input and output for the provider sess
 |---|---|
 | Codex | Uses the skill and helper under `~/.agents/skills/teamlead-v2`. The installer merges SessionStart and UserPromptSubmit into `$CODEX_HOME/hooks.json` (default `~/.codex`). For this extra recovery path, use the Codex CLI in a trusted folder, run `/hooks`, review and trust the two TeamLead commands once. Untrusted hooks are skipped. |
 | Claude Code | Registers the skill under `$CLAUDE_CONFIG_DIR/skills` and merges both hooks into `settings.json` there (default `~/.claude`). |
-| Antigravity, including Gemini | Registers the skill in `~/.gemini/config/skills` and a rule in `~/.gemini/config/rules/teamlead-v2.md`. Stock T3 isolates Antigravity hooks. The rule asks the agent to check the current thread. Live lead recovery here still needs verification. |
+| Antigravity, including Gemini | Registers the skill in `~/.gemini/config/skills` and a rule in `~/.gemini/config/rules/teamlead-v2.md`. Stock T3 isolates Antigravity hooks. The rule asks the agent to check the current thread. Gemini Neon recovered a paused lead in a fresh provider session on stock T3 0.1.18. A separate chat in the same project received no lead role. |
 
 The installer records file hashes and hook registrations in `~/.agents/teamlead-v2-install.json`. Existing or edited skills are protected.
 
