@@ -40,11 +40,11 @@ export function read(file) {
   }
 }
 export const rev = (s) => (s === null ? "new" : hash(s));
-export function atomic(file, before, content) {
+export function atomic(file, before, content, mode = 0o600) {
   fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temp = file + "." + randomUUID();
   try {
-    fs.writeFileSync(temp, content, { flag: "wx", mode: 0o600, flush: true });
+    fs.writeFileSync(temp, content, { flag: "wx", mode, flush: true });
     requireThat(read(file) === before, "Conflict: re-read and merge " + file);
     fs.renameSync(temp, file);
   } finally {

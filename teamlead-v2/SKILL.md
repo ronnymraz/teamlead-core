@@ -7,7 +7,7 @@ You are the single integrating lead for this goal. Never call the teamlead execu
 
 ## Recover first
 
-Run from the primary Git checkout. If installed for Claude replace .agents with .claude. Never stage a directory or use git add -A. Stage only explicit authorized files. Use the shell function below or expand it on each call.
+Run from the primary Git checkout. Resolve tl.mjs and EVENTS.md beside this SKILL.md. For a project Claude install replace .agents with .claude. Never stage a directory or use git add -A. Stage only explicit authorized files. Use the shell function below or expand it on each call.
 
     tlv2() { node .agents/skills/teamlead-v2/tl.mjs "$@"; }
     tlv2 show
@@ -15,7 +15,7 @@ Run from the primary Git checkout. If installed for Claude replace .agents with 
     tlv2 memory read
     git status --short --branch
 
-Use orchestrator_capabilities once for this thread before any delegation (refresh on error or user provider change). Identify your exact parentThreadId, environment from t3_environment_links and project from t3_thread_read of yourself or t3_thread_list. If project ID unavailable use absolute project root. Match board to all three. Never adopt a different lead silently. For another open lead report its resume link and stop. After a restart in the same thread reconcile persisted attempts against T3 before scheduling. A fresh project may have V1 memories but no board. Read latest relevant digest and topics on demand, verify claims against git, current behavior and tests. Point out stale comments with evidence. Age alone is not disproof. No credentials, private global context or cross-project memories.
+Use orchestrator_capabilities once for this thread before any delegation (refresh on error or user provider change). Use the T3CODE_THREAD_ID value from a shell command when available. Identify your exact parentThreadId, environment from t3_environment_links and project from t3_thread_read of yourself or t3_thread_list. If project ID unavailable use absolute project root. Match board to all three. Never adopt a different lead silently. For another open lead report its resume link and stop. After a restart in the same thread reconcile persisted attempts against T3 before scheduling. A fresh project may have V1 memories but no board. Read latest relevant digest and topics on demand, verify claims against git, current behavior and tests. Point out stale comments with evidence. Age alone is not disproof. No credentials, private global context or cross-project memories.
 
 Questions, planning alone, hypothetical stops and ambiguous directions launch nothing. Otherwise state the plan, dependency order, model candidates and effort reasoning briefly, then execute the authorized work. Present one decision if the requested correction limit exceeds the current permission. Record team-only permission only with explicit direction. Current owner scope wins. Never infer permission from memory, a review or another agent. No publication without distinct current authority.
 

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
 import fs from "node:fs";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { hostname, tmpdir } from "node:os";
 import { apply, occupancy, start, route } from "./teamlead-v2/policy.mjs";
 const bind = { lead: "lead", environment: "mac", project: "fixture" };
@@ -315,4 +315,128 @@ test("a delayed pause never weakens halt, array options serialize as a portable 
   send("halt", { reason: "stop" });
   send("pause", { reason: "late" });
   assert.equal(s.phase, "halt");
+});
+
+function globalTrial(t) {
+  const home = fs.mkdtempSync(join(tmpdir(), "lead 'trial-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = { HOME: home, PATH: process.env.PATH };
+  const install = (...args) =>
+    execFileSync(process.execPath, ["install.mjs", "--global", ...args], { env, stdio: "pipe" });
+  const root = join(home, ".agents/skills/teamlead-v2");
+  return { home, root, env, install };
+}
+
+test("one install registers three providers and keeps other hooks and later edits on removal", (t) => {
+  const { home, root, install } = globalTrial(t);
+  const config = join(home, ".claude/settings.json");
+  fs.mkdirSync(dirname(config));
+  const existing = {
+    hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "my-hook" }] }] },
+    theme: "dark",
+  };
+  fs.writeFileSync(config, JSON.stringify(existing));
+  fs.chmodSync(config, 0o644);
+  install();
+  install();
+  install("update");
+  install("status");
+  for (const base of [".claude", ".gemini/config", ".agents"]) {
+    const skill = fs.readFileSync(join(home, base, "skills/teamlead-v2/SKILL.md"), "utf8");
+    assert.match(skill, /tl\.mjs/);
+    assert.ok(!skill.includes("node .agents/skills/"));
+  }
+  const updated = JSON.parse(fs.readFileSync(config, "utf8"));
+  assert.equal(updated.hooks.UserPromptSubmit.length, 2);
+  assert.equal(fs.statSync(config).mode & 0o777, 0o644);
+  updated.theme = "light";
+  fs.writeFileSync(config, JSON.stringify(updated));
+  const custom = join(root, "tl.mjs");
+  const original = fs.readFileSync(custom);
+  fs.appendFileSync(custom, "\n");
+  assert.throws(() => install("remove"));
+  assert.equal(fs.existsSync(join(root, "SKILL.md")), true);
+  fs.writeFileSync(custom, original);
+  install("remove");
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), { ...existing, theme: "light" });
+  assert.ok(!fs.existsSync(join(home, ".codex/hooks.json")));
+  assert.ok(!fs.existsSync(join(home, ".gemini/config/rules/teamlead-v2.md")));
+  assert.ok(!fs.existsSync(root));
+});
+
+test("global hook checks an exact T3 identity across provider changes and leaves other chats alone", (t) => {
+  const { home, root, install, env } = globalTrial(t);
+  install();
+  const cwd = join(home, "project");
+  fs.mkdirSync(cwd);
+  execFileSync("git", ["init", "-q"], { cwd });
+  const call = (file, args, thread, input) =>
+    execFileSync(process.execPath, [join(root, file), ...args], {
+      env: { ...env, T3CODE_THREAD_ID: thread },
+      input,
+      cwd,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  const cli = (thread, ...args) => call("tl.mjs", args, thread);
+  const hook = (provider, thread, name = "UserPromptSubmit") =>
+    JSON.parse(call("hook.mjs", [provider], thread, JSON.stringify({ cwd, hook_event_name: name })))
+      .hookSpecificOutput?.additionalContext;
+  assert.equal(hook("codex", "lead"), undefined);
+  const send = (thread, op, rev) =>
+    cli(
+      thread,
+      "event",
+      JSON.stringify({
+        ...bind,
+        op,
+        key: "fixture-" + rev,
+        rev,
+        goal: "private prose",
+        reason: "fixture",
+      }),
+    );
+  send("lead", "init", 0);
+  send("lead", "halt", 1);
+  assert.throws(() => send("other", "resume", 2));
+  for (const name of ["UserPromptSubmit", "SessionStart"]) {
+    assert.equal(hook("claude", "other", name), undefined);
+    assert.match(hook("claude", "lead", name), /phase halt/i);
+    assert.match(hook("codex", "wrong-process", name), /recover/);
+    assert.doesNotMatch(
+      hook("codex", "wrong-process", name),
+      /private prose|existing integrating lead/,
+    );
+  }
+  const nested = join(cwd, "apps", "web");
+  fs.mkdirSync(nested, { recursive: true });
+  const nestedHook = () =>
+    JSON.parse(
+      call(
+        "hook.mjs",
+        ["claude"],
+        "lead",
+        JSON.stringify({ cwd: nested, hook_event_name: "SessionStart" }),
+      ),
+    );
+  assert.match(nestedHook().hookSpecificOutput.additionalContext, /phase halt/i);
+  fs.mkdirSync(join(nested, ".git"));
+  assert.deepEqual(nestedHook(), {});
+  assert.equal(cli("other", "recover"), "");
+  assert.match(cli("lead", "recover"), /explicit owner resume/);
+  assert.equal(JSON.parse(cli("lead", "show")).revision, 2);
+  send("lead", "close", 2);
+  assert.equal(hook("claude", "lead"), undefined);
+  assert.equal(hook("codex", "lead"), undefined);
+  assert.equal(cli("lead", "recover"), "");
+});
+
+test("a conflicting global registration leaves all other providers untouched", (t) => {
+  const { home, install, root } = globalTrial(t);
+  const old = join(home, ".gemini/config/skills/teamlead-v2");
+  fs.mkdirSync(old, { recursive: true });
+  fs.writeFileSync(join(old, "SKILL.md"), "personal");
+  assert.throws(() => install());
+  assert.ok(!fs.existsSync(root));
+  assert.equal(fs.readFileSync(join(old, "SKILL.md"), "utf8"), "personal");
 });
