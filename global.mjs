@@ -166,9 +166,29 @@ export function globalInstall(source, mode) {
     }
     if (removing) for (const d of directories) if (!fs.readdirSync(d).length) fs.rmdirSync(d);
   }
+  if (removing) {
+    console.log(
+      "Removed global TeamLead files. Remove the matching teamlead entry from stock T3 if still registered.",
+    );
+    return;
+  }
+  const registration = {
+    name: "teamlead",
+    server: {
+      command: process.execPath,
+      args: [join(root, "stock.mjs")],
+      enabled: true,
+      eager: true,
+    },
+  };
   console.log(
-    removing
-      ? "Removed global TeamLead."
-      : "TeamLead installed for Codex, Claude Code and Antigravity. Review both TeamLead hooks once in Codex /hooks and restart provider sessions. Status checks files only.",
+    [
+      "TeamLead files installed for Codex, Claude Code and Antigravity. Status checks files only.",
+      "Paste this once in a trusted full-access stock T3 chat on this host:",
+      "Check t3_mcp_servers_read. Register my installed read-only TeamLead tool for this environment using t3_mcp_server_update with " +
+        JSON.stringify(registration) +
+        ". Leave an identical entry alone. If the name is already used differently, stop and tell me. Change nothing else.",
+      "Review the two TeamLead commands in Codex /hooks for additional recovery. Restart provider sessions after setup.",
+    ].join("\n"),
   );
 }

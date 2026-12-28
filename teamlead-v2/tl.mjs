@@ -1,4 +1,4 @@
-import { restore } from "./recovery.mjs";
+import { readBoard, restore } from "./recovery.mjs";
 import fs from "node:fs";
 import { project, safe, read, atomic, locked, memory, requireThat as check } from "./files.mjs";
 import { apply, start, current, occupancy, route } from "./policy.mjs";
@@ -86,7 +86,7 @@ function board(s) {
 function run() {
   const [cmd = "show", sub, path, expected] = process.argv.slice(2);
   const thread = process.env.T3CODE_THREAD_ID;
-  if (cmd === "recover" && !thread) return "";
+  if (cmd === "recover") return thread ? restore(readBoard(process.cwd()), thread) : "";
   const p = project();
   const stdin = () => fs.readFileSync(0, "utf8");
   if (cmd === "route") {
@@ -101,7 +101,6 @@ function run() {
   }
   const file = safe(p.root, ".teamlead/v2/board.json");
   const md = safe(p.root, ".teamlead/v2/BOARD.md");
-  if (cmd === "recover") return restore(JSON.parse(read(file)), thread);
   if (cmd === "show") return JSON.parse(read(file) ?? "null") ?? { root: p.root, revision: 0 };
   if (cmd === "board") {
     const data = read(file);

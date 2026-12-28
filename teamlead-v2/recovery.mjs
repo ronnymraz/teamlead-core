@@ -7,18 +7,27 @@ const here = dirname(fileURLToPath(import.meta.url));
 const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
 export const command = (dir) => "node " + quote(join(dir, "tl.mjs")) + " recover";
 export const guard = (dir) =>
-  "Only in T3 with a .teamlead/v2/board.json at the Git root of this checkout, before responding to a new turn, completion, restart or compaction, run " +
+  "Only in T3 with a .teamlead/v2/board.json at this Git root, before responding to a new turn, completion, restart or compaction, use teamlead_recover if available or run " +
   command(dir) +
-  " in the project root. Only a matching lead gets recovery instructions. Follow them. Empty output means normal chat. Never start a team from this check. Delegated workers keep their assigned role.";
+  " in the project root. Only a matching lead gets recovery instructions. Follow them. Check only once per turn. Empty or inactive means normal chat. Keep inactive checks silent. Never start a team from this check. Delegated workers keep their assigned role.";
+
+export function validBoard(s) {
+  return (
+    s?.version === 2 &&
+    ["open", "pause", "halt"].includes(s.phase) &&
+    Number.isSafeInteger(s.revision) &&
+    s.revision > 0 &&
+    typeof s.project === "string" &&
+    s.project.length > 0 &&
+    typeof s.environment === "string" &&
+    s.environment.length > 0
+  );
+}
 
 // Never inject project prose or run code from the workspace in a global hook.
 export function restore(s, thread, dir = here) {
   if (!thread || s?.lead !== thread || s.phase === "closed") return "";
-  if (
-    s.version !== 2 ||
-    !["open", "pause", "halt"].includes(s.phase) ||
-    !Number.isSafeInteger(s.revision)
-  )
+  if (!validBoard(s))
     return "TeamLead V2 board cannot be verified. Suspend scheduling and report the recovery error.";
   return [
     "TeamLead V2 recovery. You are the existing integrating lead. Phase " +
@@ -39,6 +48,32 @@ export function restore(s, thread, dir = here) {
   ].join(" ");
 }
 
+export function readBoard(cwd) {
+  let root = fs.realpathSync(cwd);
+  for (;;) {
+    const git = fs.lstatSync(join(root, ".git"), { throwIfNoEntry: false });
+    if (git) {
+      if (!git.isDirectory()) return;
+      break;
+    }
+    if (dirname(root) === root) return;
+    root = dirname(root);
+  }
+  const path = safe(root, ".teamlead/v2/board.json");
+  const stat = fs.lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw Error("Invalid board file");
+  const board = JSON.parse(fs.readFileSync(path, "utf8"));
+  if (typeof board?.project === "string" && isAbsolute(board.project) && board.project !== root) {
+    try {
+      if (fs.realpathSync(board.project) !== root) return;
+    } catch {
+      return;
+    }
+  }
+  return board;
+}
+
 export function hook(input, env = process.env) {
   const name = input.hook_event_name;
   if (
@@ -51,15 +86,7 @@ export function hook(input, env = process.env) {
     return {};
   let board;
   try {
-    let root = fs.realpathSync(input.cwd);
-    while (!fs.existsSync(join(root, ".git"))) {
-      if (dirname(root) === root) return {};
-      root = dirname(root);
-    }
-    const path = safe(root, ".teamlead/v2/board.json");
-    const stat = fs.lstatSync(path);
-    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return {};
-    board = JSON.parse(fs.readFileSync(path, "utf8"));
+    board = readBoard(input.cwd);
   } catch (error) {
     if (error.code === "ENOENT") return {};
     return {

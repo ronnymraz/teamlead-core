@@ -337,7 +337,21 @@ test("one install registers three providers and keeps other hooks and later edit
   };
   fs.writeFileSync(config, JSON.stringify(existing));
   fs.chmodSync(config, 0o644);
-  install();
+  const request = install()
+    .toString()
+    .split("\n")
+    .find((line) => line.includes("t3_mcp_server_update"));
+  const registered = JSON.parse(request.slice(request.indexOf("{"), request.lastIndexOf("}") + 1));
+  assert.deepEqual(registered, {
+    name: "teamlead",
+    server: {
+      command: process.execPath,
+      args: [join(root, "stock.mjs")],
+      enabled: true,
+      eager: true,
+    },
+  });
+  assert.equal(fs.existsSync(registered.server.args[0]), true);
   install();
   install("update");
   install("status");
@@ -439,4 +453,142 @@ test("a conflicting global registration leaves all other providers untouched", (
   assert.throws(() => install());
   assert.ok(!fs.existsSync(root));
   assert.equal(fs.readFileSync(join(old, "SKILL.md"), "utf8"), "personal");
+});
+
+test("stock stdio checks the live board even in a session started before initialization", async (t) => {
+  const { home, root, env, install } = globalTrial(t);
+  install();
+  const cwd = join(home, "repo");
+  fs.mkdirSync(cwd);
+  execFileSync("git", ["init", "-q"], { cwd });
+  const { spawn } = await import("node:child_process");
+  const { createInterface } = await import("node:readline");
+  const running = (thread) => {
+    const child = spawn(process.execPath, [join(root, "stock.mjs")], {
+      env: { ...env, T3CODE_THREAD_ID: thread },
+      cwd,
+    });
+    t.after(() => child.stdin.end());
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 0;
+    return async (method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params, id: ++id }) + "\n");
+      const response = JSON.parse((await lines.next()).value);
+      assert.equal(response.id, id);
+      assert.doesNotMatch(JSON.stringify(response), /private prose/);
+      return response;
+    };
+  };
+  const rpc = running("lead");
+  const params = { name: "teamlead_recover", arguments: {} };
+  const initial = (await rpc("initialize", { protocolVersion: "2025-06-18" })).result;
+  assert.equal(initial.protocolVersion, "2025-06-18");
+  assert.match(initial.instructions, /teamlead_recover/);
+  assert.doesNotMatch(initial.instructions, /You are/);
+  assert.equal((await rpc("tools/list")).result.tools[0].annotations.readOnlyHint, true);
+  const text = async (send) => (await send("tools/call", params)).result.content[0].text;
+  assert.match(await text(rpc), /No active/);
+  const event = (op, rev) =>
+    execFileSync(
+      process.execPath,
+      [
+        join(root, "tl.mjs"),
+        "event",
+        JSON.stringify({
+          ...bind,
+          op,
+          rev,
+          key: "evt-" + rev,
+          goal: "private prose",
+          reason: "test",
+        }),
+      ],
+      { cwd, env },
+    );
+  event("init", 0);
+  assert.match(await text(rpc), /Phase open, revision 1/);
+  const other = running("worker");
+  assert.equal((await other("initialize")).result.instructions, undefined);
+  assert.equal(
+    (await other("tools/call", { ...params, arguments: { thread: "lead" } })).error.code,
+    -32602,
+  );
+  assert.match(await text(other), /No active/);
+  event("halt", 1);
+  const resumed = running("lead");
+  assert.match((await resumed("initialize")).result.instructions, /existing TeamLead V2/);
+  assert.match(await text(rpc), /Phase halt, revision 2/);
+  event("close", 2);
+  assert.match(await text(resumed), /No active/);
+  assert.equal((await running("lead")("initialize")).result.instructions, undefined);
+  const board = join(cwd, ".teamlead/v2/board.json");
+  fs.writeFileSync(board, "private prose");
+  assert.equal((await rpc("tools/call", params)).result.isError, true);
+  fs.unlinkSync(board);
+  fs.symlinkSync(join(cwd, "README.md"), board);
+  assert.equal((await rpc("tools/call", params)).result.isError, true);
+});
+
+test("stock recovery uses the same checkout boundary as the shell and refuses missing identities", (t) => {
+  const { home, env, root, install } = globalTrial(t);
+  install();
+  const primary = join(home, "primary");
+  const alias = join(home, "alias");
+  const sub = join(primary, "sub");
+  const file = join(primary, ".teamlead/v2/board.json");
+  fs.mkdirSync(sub, { recursive: true });
+  fs.mkdirSync(dirname(file), { recursive: true });
+  fs.mkdirSync(join(primary, ".git"));
+  fs.symlinkSync(primary, alias);
+  const write = (project) => fs.writeFileSync(file, JSON.stringify({ ...fixture().s, project }));
+  const run = (file, args, cwd, thread, input) =>
+    execFileSync(process.execPath, [join(root, file), ...args], {
+      env: { ...env, T3CODE_THREAD_ID: thread },
+      cwd,
+      input,
+      encoding: "utf8",
+    });
+  const stock = (cwd, thread) => {
+    const input = [
+      "",
+      "bad",
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "teamlead_recover" },
+      }),
+    ].join("\n");
+    const responses = run("stock.mjs", [], cwd, thread, input)
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(responses.length, 2);
+    assert.equal(responses[0].error.code, -32700);
+    assert.equal(responses[1].id, 3);
+    return responses[1].result;
+  };
+  const check = (active) => {
+    const shell = run("tl.mjs", ["recover"], sub, "lead");
+    const result = stock(sub, "lead").content[0].text;
+    if (active) {
+      assert.match(shell, /existing integrating lead/);
+      assert.equal(result, shell.trimEnd());
+    } else {
+      assert.equal(shell, "");
+      assert.match(result, /No active/);
+    }
+  };
+  write(alias);
+  check(true);
+  assert.equal(stock(sub, undefined).isError, true);
+  write(home);
+  check(false);
+  write(primary);
+  fs.writeFileSync(join(sub, ".git"), "gitdir: elsewhere");
+  check(false);
+  fs.unlinkSync(join(sub, ".git"));
+  fs.mkdirSync(join(sub, ".git"));
+  check(false);
 });
