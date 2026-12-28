@@ -1,0 +1,146 @@
+import { isDeepStrictEqual as same } from "node:util";
+
+function check(ok, message) {
+  if (!ok) throw Error(message);
+}
+
+const text = (v) => typeof v === "string" && v.trim().length > 0;
+const description = (v) => text(v) || (Array.isArray(v) && v.length > 0 && v.every(text));
+const unstarted = (t) => t.state === "planned" && t.attempts.length === 0;
+
+function routing(target) {
+  check(
+    text(target?.providerInstanceId) &&
+      text(target.model) &&
+      Object.keys(target).every((k) => ["providerInstanceId", "model", "options"].includes(k)),
+    "Invalid proposal target",
+  );
+  let { options } = target;
+  if (Array.isArray(options)) {
+    const entries = options.map(({ id, value }) => [id, value]);
+    options = Object.fromEntries(entries);
+    check(
+      entries.every(([id]) => text(id)) && Object.keys(options).length === entries.length,
+      "Invalid or duplicate option",
+    );
+  }
+  check(
+    options &&
+      typeof options === "object" &&
+      Object.entries(options).every(([k, v]) => text(k) && (text(v) || typeof v === "boolean")),
+    "Invalid proposal options",
+  );
+  return { ...target, options };
+}
+
+function assignments(s, tasks) {
+  check(Array.isArray(tasks) && (tasks.length || s.tasks.some(unstarted)), "Supply proposal tasks");
+  const retained = new Map(s.tasks.filter((t) => !unstarted(t)).map((t) => [t.id, t]));
+  const ids = new Set();
+  return tasks.map((item) => {
+    const { id, title, deps = [], role, scope, checks, base, repository, branch, why } = item;
+    const host = item.host ?? s.environment;
+    check(text(id) && /^[\w-]+$/.test(id) && !ids.has(id), "Bad/duplicate proposal task");
+    check(
+      [title, repository, branch, host, why].every(text) &&
+        ["implementation", "review"].includes(role) &&
+        description(scope) &&
+        description(checks) &&
+        text(base) &&
+        /^[a-f0-9]{40}$/.test(base),
+      "Incomplete proposal task " + id,
+    );
+    check(
+      Array.isArray(deps) &&
+        new Set(deps).size === deps.length &&
+        deps.every((d) => d !== id && (retained.has(d) || ids.has(d))),
+      "Supply dependencies in order for " + id,
+    );
+    const target = routing(item.target);
+    const a = { id, title, deps, role, scope, checks, base, repository, branch, host, target, why };
+    check(
+      Object.keys(item).every((k) => Object.hasOwn(a, k)),
+      "Unknown assignment field",
+    );
+    ids.add(id);
+    const old = retained.get(id);
+    check(!old || same(old.assignment, a), "Cannot replace started task " + id);
+    return structuredClone(a);
+  });
+}
+
+export function propose(s, e) {
+  check(s.phase === "open", "Resume before proposing");
+  check(text(e.key) && e.key !== s.proposal?.key, "Supply a new proposal key");
+  s.proposal = { key: e.key, status: "pending", tasks: assignments(s, e.tasks) };
+}
+
+export function decideProposal(s, e) {
+  const p = s.proposal;
+  check(p?.status === "pending" && e.proposal === p.key, "Stale or missing pending proposal");
+  check(["approve", "reject"].includes(e.op) && text(e.reason), "Record explicit owner decision");
+  check(e.tasks === undefined, "Amend tasks with a new proposal");
+  if (e.op === "approve") {
+    check(s.phase === "open", "Resume before approving");
+    // An amendment replaces only the unstarted queue. Keep live attempts and their evidence intact.
+    const retained = s.tasks.filter((t) => !unstarted(t));
+    const started = new Set(retained.map((t) => t.id));
+    for (const assignment of assignments(s, p.tasks)) {
+      const { id, title, deps } = assignment;
+      if (started.has(id)) continue;
+      retained.push({
+        id,
+        title,
+        deps: [...deps],
+        assignment,
+        state: "planned",
+        attempts: [],
+        reviews: [],
+        checks: [],
+        decisions: [],
+        pins: {},
+        corrections: 0,
+        rejections: 0,
+      });
+    }
+    s.tasks = retained;
+  }
+  p.status = e.op === "approve" ? "approved" : "rejected";
+  p.reason = e.reason;
+  p.decisionKey = e.key;
+}
+
+export function authorizeReservation(s, e) {
+  check(s.phase === "open", "Cannot dispatch while suspended");
+  const p = s.proposal;
+  check(p?.status === "approved" && e.proposal === p.key, "Need exact approved proposal");
+  const t = s.tasks.find((t) => t.id === e.id);
+  const a = p.tasks.find((item) => item.id === e.id);
+  check(a && same(t?.assignment, a), "Task outside approved proposal");
+  check(
+    t.title === a.title &&
+      same(t.deps, a.deps) &&
+      e.base === a.base &&
+      (e.host ?? s.environment) === a.host &&
+      same(routing(e.target), a.target) &&
+      ["repository", "branch", "scope", "checks", "role", "title", "deps"].every(
+        (k) => e[k] === undefined || same(e[k], a[k]),
+      ),
+    "Reservation differs from approved assignment",
+  );
+  const last = t.attempts.at(-1);
+  if (!last) {
+    check(e.attempt === undefined && unstarted(t), "Unexpected prior attempt");
+    return;
+  }
+  check(
+    text(last.key) &&
+      e.attempt === last.key &&
+      ["failed", "cancelled", "completed"].includes(last.state) &&
+      (t.state === "stale" || t.state === (last.state === "completed" ? "blocked" : last.state)) &&
+      last.base === a.base &&
+      last.host === a.host &&
+      same(last.target, a.target),
+    "Stale or mismatched attempt",
+  );
+}

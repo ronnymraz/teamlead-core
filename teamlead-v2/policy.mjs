@@ -1,3 +1,4 @@
+import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { requireThat as check } from "./files.mjs";
 
@@ -5,8 +6,14 @@ export function route(catalog, request) {
   const options = Array.isArray(request.options)
     ? Object.fromEntries(request.options.map((o) => [o.id, o.value]))
     : (request.options ?? {});
+  check(Array.isArray(catalog?.providers), "Include the live provider catalog");
   const p = catalog.providers.find((p) => p.providerInstanceId === request.providerInstanceId);
   check(p?.canRunChildTask, "Provider unavailable. Refresh the live catalog.");
+  check(
+    p.canRunCrossProviderChildTask !== false ||
+      p.providerInstanceId === catalog.inheritedProviderInstanceId,
+    "Cross-provider delegation unavailable",
+  );
   const model = p.models.find((m) => m.id === request.model);
   check(model, "Model missing. Search the full live catalog.");
   for (const [key, value] of Object.entries(options)) {
@@ -23,7 +30,8 @@ export function route(catalog, request) {
 }
 
 const limit = (n) => n === "unlimited" || (Number.isSafeInteger(n) && n >= 0);
-export const active = (a) => ["reserved", "running", "waiting", "unknown", "stopping"].includes(a?.state);
+export const active = (a) =>
+  ["reserved", "running", "waiting", "unknown", "stopping"].includes(a?.state);
 export const current = (t) => t.attempts.at(-1);
 const str = (x) => typeof x === "string" && x.trim();
 const sha = (x) => typeof x === "string" && /^[a-f0-9]{40}$/.test(x);
@@ -76,7 +84,7 @@ function charge(s, t) {
   check(t.corrections < allowed, "Correction limit reached");
   t.corrections++;
 }
-export function apply(s, e) {
+export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
   check(str(e.key), "Supply a stable unique event key");
   const seen = s.history.find((h) => h.key === e.key);
   if (seen) {
@@ -89,6 +97,7 @@ export function apply(s, e) {
   );
   check(e.rev === s.revision, "Board changed. Reconcile before continuing.");
   check(s.phase !== "closed", "Session closed");
+  if (e.op === "reserve") authorizeReservation(s, e);
   const t = e.id ? task(s, e.id) : null,
     a = t && current(t);
   const matches = () => check(a && a.key === e.attempt, "Stale attempt");
@@ -101,27 +110,14 @@ export function apply(s, e) {
       check(!s.revision, "Already initialized");
       break;
     case "plan":
-      for (const item of e.tasks) {
-        const { id, title, deps = [] } = item;
-        check(
-          str(id) && /^[\w-]+$/.test(id) && str(title) && !s.tasks.some((t) => t.id === id),
-          "Bad/duplicate task",
-        );
-        for (const d of deps) task(s, d);
-        s.tasks.push({
-          id,
-          title,
-          deps,
-          state: "planned",
-          attempts: [],
-          reviews: [],
-          checks: [],
-          decisions: [],
-          pins: {},
-          corrections: 0,
-          rejections: 0,
-        });
-      }
+      throw Error("Use propose and record explicit owner approval before dispatch");
+    case "propose":
+      for (const item of e.tasks) route(catalog, item.target);
+      propose(s, e);
+      break;
+    case "approve":
+    case "reject":
+      decideProposal(s, e);
       break;
     case "budget":
       check(
@@ -155,6 +151,8 @@ export function apply(s, e) {
       }
       break;
     case "reserve": {
+      route(catalog, e.target);
+      verifyBase?.(t.assignment);
       check(
         s.phase === "open" &&
           !active(a) &&
@@ -198,6 +196,7 @@ export function apply(s, e) {
       });
       t.state = "reserved";
       delete t.commit;
+      delete t.delivery;
       delete t.question;
       break;
     }
@@ -277,9 +276,28 @@ export function apply(s, e) {
         "Need changed result",
       );
       charge(s, t);
+      delete t.delivery;
       a.commit = t.commit = e.commit;
       t.state = "completed";
       break;
+    case "delivery": {
+      evidence();
+      check(
+        !("snapshot" in e) && typeof captureDelivery === "function",
+        "Capture delivery from Git",
+      );
+      const snapshot = captureDelivery({
+        commit: e.commit,
+        integrationRepo: e.integrationRepo,
+        integrationCommit: e.integrationCommit,
+        workerRepo: e.workerRepo,
+        destinationRepo: e.destinationRepo,
+        destinationBranch: e.destinationBranch,
+      });
+      check(snapshot.commit === e.commit, "Worker commit mismatch");
+      t.delivery = { ...e, snapshot };
+      break;
+    }
     case "check":
       evidence();
       check(typeof e.pass === "boolean" && str(e.proof), "Missing check evidence");

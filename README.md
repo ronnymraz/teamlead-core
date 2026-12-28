@@ -24,6 +24,18 @@ Restart provider sessions after installation. In T3 open any project at its Git 
 
 Ask a question or request just a plan to avoid starting workers. Review the proposed settings, scope and limits. Specify provider, effort or exclusions in normal language. To stop say “Halt this work and summarize where we left off.” Pause suspends new assignments. A halt also requests cancellation. Check the board for unresolved work. Only the owner can resume. To leave a final handoff ask to close the session explicitly.
 
+## Review the team before it starts
+
+The lead proposes a team in chat. Check the starting commit, repositories, task boundaries, order, model choices, effort, reviewer assignments, checks and limits. Ask for changes by task, add or remove an assignment, decline the proposal or approve that specific version. A revision needs a new decision. The lead checks available models against the catalog before dispatch. If an approved model disappears, choose a replacement before work continues.
+
+The proposal survives a restart. A proposal can be pending while earlier work finishes. Approving a proposal leaves a pause or halt in effect and gives no permission to publish. The local helper checks recorded approvals when a lead reserves work. Stock T3 still owns actual dispatch. The helper cannot authenticate the person speaking to the agent or prevent a separate tool call outside this cooperative process.
+
+Open a worker through the link the lead posts in chat. When work finishes, ask for the delivery report or run the following command in the project.
+
+    node "$HOME/.agents/skills/teamlead-v2/tl.mjs" delivery
+
+The report separates a worker commit from the checkout where the lead integrated the result. A local commit alone cannot show that a remote branch changed or a new build was installed. Check the time of each observation. Refresh evidence before relying on it after a checkout changes.
+
 ## Continue normally
 
 Stay in the same thread. No repeated skill prefix is needed. Once a board exists, a new session can recover the role by matching the T3 thread and inspecting the board. A paused or halted team remains restricted. A new chat is separate. In a project with an active board, Codex hooks and the Antigravity rule can prompt a shell identity check even in a normal chat. The helper returns nothing for a different thread. A supervised provider may request permission to run it. Avoid launching nested provider CLIs in the lead's terminal because they may inherit its thread ID.
@@ -71,7 +83,7 @@ To prepare a handoff, the lead runs `handoff digest` and adds verified decisions
 
 ## Optional custom web client
 
-The bundled client is sufficient. The optional dashboard is a version-specific snapshot of the web client. It may need a rebuild after a T3 update. Core has no dependency on this snapshot. With the matching custom frontend, use New TeamLead beside New thread and select the project. Add your goal to the prepared draft. Choose an enabled provider that lists the skill. The launcher checks the project and available provider catalogs. Seeing it enabled means at least one provider offers the skill. It does not check every custom provider home. The model field is an instruction for worker routing on launch and retry. Compact view, that instruction and the optional shortcut default are local to this browser and project. Use Open lead to return to the existing team. Refresh the board after a request to check its actual effect.
+The bundled client is sufficient. The optional dashboard is a version-specific snapshot of the web client. It may need a rebuild after a T3 update. Core has no dependency on this snapshot. With the matching custom frontend, use New TeamLead beside New thread and select the project. Add your goal to the prepared draft. Choose an enabled provider that lists the skill. The launcher checks the project and available provider catalogs. Seeing it enabled means at least one provider offers the skill. It does not check every custom provider home. The model field is an instruction for worker routing on launch and retry. Compact view, that instruction and the optional shortcut default are local to this browser and project. Use Open lead to return to the existing team. The visible board refreshes automatically. A queued request still needs confirmation from the lead. Use Refresh to check immediately.
 
 Pause and Stop are requests to the lead. A busy provider may defer them. Check the lead and all running assignments before assuming work has stopped. On a failed steer, refresh and retry. On a lost reply, reconcile in the same lead before retrying. A cancelled assignment may have committed locally. Inspect the original worktree and SHA before requesting another implementation.
 

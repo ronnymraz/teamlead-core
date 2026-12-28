@@ -1,6 +1,8 @@
 import { readBoard, restore } from "./recovery.mjs";
 import fs from "node:fs";
-import { healthReport, sessionReport } from "./reports.mjs";
+import { selectModel } from "./selection.mjs";
+import { captureDelivery, deliveryReport } from "./delivery.mjs";
+import { healthReport, sessionReport, checkout } from "./reports.mjs";
 import { project, safe, read, atomic, locked, memory, requireThat as check } from "./files.mjs";
 import { apply, start, current, occupancy, route } from "./policy.mjs";
 
@@ -23,7 +25,27 @@ function board(s) {
     "",
     "Lead " + s.lead + " in " + s.project + " on " + s.environment,
   ];
-  for (const t of s.tasks) {
+  if (s.proposal) {
+    out.push("", "## Proposal " + s.proposal.key + " (" + s.proposal.status + ")");
+    for (const item of s.proposal.tasks) {
+      out.push(
+        "",
+        "### " + item.id + " - " + item.title + " (" + item.role + ")",
+        item.repository + " / " + item.branch + " @ " + item.base,
+        item.target.providerInstanceId +
+          " / " +
+          item.target.model +
+          " " +
+          JSON.stringify(item.target.options ?? {}),
+        item.why,
+        "Scope: " + item.scope,
+        "Checks: " + item.checks,
+        "Depends on: " + (item.deps.join(", ") || "nothing"),
+      );
+    }
+  }
+  const deliveries = deliveryReport(s).tasks;
+  for (const [index, t] of s.tasks.entries()) {
     const a = current(t);
     out.push(
       "",
@@ -53,6 +75,23 @@ function board(s) {
         a.result ?? "",
       );
     for (const f of a?.followups ?? []) out.push("Follow-up: " + f.taskId + " | " + f.runId);
+    const { snapshot, integrated, pushed } = deliveries[index];
+    if (snapshot) {
+      const { integration: git } = snapshot;
+      out.push(
+        "Integration checkout: " +
+          git.repo +
+          " / " +
+          (git.branch ?? "detached") +
+          " @ " +
+          git.commit,
+        "Worker ancestry " +
+          (integrated ? "verified" : "unverified") +
+          " | destination " +
+          (pushed ? "verified" : "unverified") +
+          " | installation unverified",
+      );
+    }
     if (t.stale) out.push("Upstream changed. Revalidate this task.");
     if (t.question) out.push("Question: " + t.question);
     if (t.hold) out.push("Hold for fresh Gemini assessment");
@@ -90,6 +129,7 @@ function run() {
   if (cmd === "recover") return thread ? restore(readBoard(process.cwd()), thread) : "";
   const p = project();
   const stdin = () => fs.readFileSync(0, "utf8");
+  if (cmd === "select") return selectModel(JSON.parse(stdin()));
   if (cmd === "route") {
     const { catalog, target } = JSON.parse(stdin());
     return route(catalog, target);
@@ -103,9 +143,10 @@ function run() {
   }
   const file = safe(p.root, ".teamlead/v2/board.json");
   const md = safe(p.root, ".teamlead/v2/BOARD.md");
-  if (cmd === "handoff") {
+  if (cmd === "handoff" || cmd === "delivery") {
     const state = readBoard(p.root);
     check(state || !fs.existsSync(file), "Cannot verify the board for this checkout");
+    if (cmd === "delivery") return state ? deliveryReport(state) : { tasks: [] };
     return sessionReport(p, state ?? null, thread, sub);
   }
   if (cmd === "show") return JSON.parse(read(file) ?? "null") ?? { root: p.root, revision: 0 };
@@ -113,13 +154,18 @@ function run() {
     const data = read(file);
     return data ? board(JSON.parse(data)) : "No team yet.";
   }
-  check(cmd === "event", "Use show, board, handoff, memory, route or event");
+  check(cmd === "event", "Use show, board, handoff, memory, select, route, delivery or event");
   const data = JSON.parse(sub ?? stdin());
   return locked(p, () => {
     const old = read(file);
     let s = JSON.parse(old);
     const events = Array.isArray(data) ? data : [data];
-    for (const e of events) {
+    check(events.length > 0, "Supply at least one event");
+    check(
+      events.length === 1 || !events.some((e) => e.op === "approve" || e.op === "reject"),
+      "Record the owner decision separately",
+    );
+    for (const { catalog, ...e } of events) {
       if (thread) check(thread === e.lead, "Only the owning T3 thread may update this board");
       if (
         !s ||
@@ -135,10 +181,28 @@ function run() {
         }
         s = start(e);
       }
-      apply(s, e);
+      apply(s, e, {
+        catalog,
+        captureDelivery,
+        verifyBase(assignment) {
+          if (assignment.host !== s.environment || assignment.role === "review") return;
+          const git = checkout(p.root);
+          check(
+            fs.realpathSync(assignment.repository) === fs.realpathSync(p.root) &&
+              git.branch === assignment.branch &&
+              git.head === assignment.base,
+            "Dispatch checkout changed. Propose the new base for approval.",
+          );
+        },
+      });
     }
     const out = JSON.stringify(s, null, 2) + "\n";
+    check(Buffer.byteLength(out) <= 8 * 1024 * 1024, "Board exceeds recovery limit of 8 MiB");
     if (out !== old) atomic(file, old, out);
+    const marker = safe(p.root, ".teamlead/v2/revision.txt");
+    const stamp = s.history[0].at + "/" + s.revision;
+    const previous = read(marker);
+    if (previous !== stamp) atomic(marker, previous, stamp);
     atomic(md, read(md), board(s));
     return {
       revision: s.revision,

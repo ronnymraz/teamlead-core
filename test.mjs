@@ -9,7 +9,26 @@ const bind = { lead: "lead", environment: "mac", project: "fixture" };
 const sha = "a".repeat(40),
   newSha = "b".repeat(40);
 const target = { providerInstanceId: "codex", model: "sol", options: { effort: "high" } };
-function fixture(n = 1) {
+const catalog = {
+  providers: [
+    {
+      providerInstanceId: "codex",
+      canRunChildTask: true,
+      models: [{ id: "sol", options: [{ id: "effort", values: ["high"] }] }],
+    },
+  ],
+};
+const assignment = {
+  role: "implementation",
+  scope: "test",
+  checks: "node --test",
+  base: sha,
+  repository: "fixture",
+  branch: "main",
+  target,
+  why: "fit",
+};
+function fixture(n = 1, remoteCount = 0) {
   const s = start({ ...bind, goal: "test" });
   const event = (op, fields = {}) => ({
     ...bind,
@@ -18,13 +37,30 @@ function fixture(n = 1) {
     op,
     ...fields,
   });
-  const send = (...args) => apply(s, event(...args));
+  const send = (...args) => apply(s, event(...args), { catalog });
   send("init");
-  send("plan", {
-    tasks: Array.from({ length: n }, (_, i) => ({ id: "t" + i, title: "make " + i })),
+  send("propose", {
+    tasks: Array.from({ length: n }, (_, i) => ({
+      ...assignment,
+      id: "t" + i,
+      title: "make " + i,
+      host: i < remoteCount ? "windows" : bind.environment,
+    })),
   });
-  const reserve = (id = "t0", extra = {}) =>
-    send("reserve", { id, target, base: sha, strategy: "first", why: "fit", ...extra });
+  send("approve", { proposal: s.proposal.key, reason: "owner" });
+  const reserve = (id = "t0", extra = {}) => {
+    const attempt = s.tasks.find((t) => t.id === id).attempts.at(-1)?.key;
+    send("reserve", {
+      id,
+      proposal: s.proposal.key,
+      ...(attempt && { attempt }),
+      target,
+      base: sha,
+      strategy: "first",
+      why: "fit",
+      ...extra,
+    });
+  };
   const finish = (id = "t0") => {
     const attempt = s.tasks.find((t) => t.id === id).attempts.at(-1).key;
     const evidence = { id, attempt, commit: sha };
@@ -41,7 +77,7 @@ function fixture(n = 1) {
   return { s, send, event, reserve, finish };
 }
 test("one-way link: reservations survive lost replies, late delivery, halt and duplicate wake", () => {
-  const { s, send, reserve, event } = fixture(11);
+  const { s, send, reserve, event } = fixture(11, 8);
   send("budget", { external: 1 });
   for (let i = 0; i < 8; i++) reserve("t" + i, { host: "windows" });
   const a = { id: "t0", attempt: s.tasks[0].attempts[0].key };
@@ -91,7 +127,8 @@ test("commit change invalidates follow-on work, checks and acceptance", () => {
   reserve();
   const ev = finish();
   send("accept", { ...ev, reason: "checked" });
-  send("plan", { tasks: [{ id: "t1", title: "second", deps: ["t0"] }] });
+  send("propose", { tasks: [{ ...assignment, id: "t1", title: "second", deps: ["t0"] }] });
+  send("approve", { proposal: s.proposal.key, reason: "owner" });
   reserve("t1");
   const second = finish("t1");
   send("change", { ...ev, commit: newSha });
@@ -244,19 +281,24 @@ test("independent objections survive a second opinion, no repeat escalation on c
   assert.equal(s.tasks[0].hold, false);
 });
 test("stock remote identity, no dispatch cancellation and release external seat", () => {
-  const { s, send, reserve } = fixture(2);
+  const { s, send, reserve } = fixture(2, 1);
   reserve("t0", { host: "windows" });
   send("observe", {
     id: "t0",
-    attempt: "e2",
+    attempt: s.tasks[0].attempts.at(-1).key,
     taskId: "task",
     childThreadId: null,
     remoteChild: { environmentId: "windows", threadId: "remote" },
     state: "running",
   });
-  send("observe", { id: "t0", attempt: "e2", state: "cancelled" });
+  send("observe", { id: "t0", attempt: s.tasks[0].attempts.at(-1).key, state: "cancelled" });
   reserve("t1");
-  send("observe", { id: "t1", attempt: "e5", state: "cancelled", reason: "confirmed never sent" });
+  send("observe", {
+    id: "t1",
+    attempt: s.tasks[1].attempts.at(-1).key,
+    state: "cancelled",
+    reason: "confirmed never sent",
+  });
   send("budget", { external: 1 });
   assert.throws(() => send("close", { reason: "premature" }));
   assert.equal(occupancy(s), 2);
@@ -295,7 +337,7 @@ test("recover a crashed writer, protect older notes, skip linked files", () => {
 test("native ID mismatch fails closed and recovers without copying encoded identifiers", () => {
   const { s, send, reserve } = fixture();
   reserve();
-  const ids = { id: "t0", attempt: "e2" };
+  const ids = { id: "t0", attempt: s.tasks[0].attempts.at(-1).key };
   send("observe", {
     ...ids,
     state: "running",
@@ -635,15 +677,16 @@ test("handoff and health inspect the project without writing or resuming it", (t
   const head = git("rev-parse", "HEAD");
   const events = [
     { op: "init", goal: "private goal" },
-    { op: "plan", tasks: [{ id: "work", title: "inspect" }] },
+    { op: "propose", catalog, tasks: [{ ...assignment, id: "work", title: "inspect" }] },
+    { op: "approve", proposal: "k1", reason: "owner confirmed" },
     { op: "halt", reason: "owner" },
   ].map((e, rev) => ({ ...bind, key: "k" + rev, rev, ...e }));
-  run(["event"], JSON.stringify(events));
+  for (const e of events) run(["event"], JSON.stringify(e));
   const before = run(["show"]);
   const body = run(["handoff", "digest"]);
   assert.match(body, new RegExp("Git HEAD: " + head));
   assert.match(body, /Checkout: clean/);
-  assert.match(body, /halt at revision 3/);
+  assert.match(body, /halt at revision 4/);
   assert.match(body, /work \(planned\)/);
   assert.doesNotMatch(body, /private goal/);
   assert.throws(() => run(["handoff", "digest"], "", "other"), /owning T3 thread/);
@@ -662,7 +705,7 @@ test("handoff and health inspect the project without writing or resuming it", (t
   assert.equal(report.git.dirty, true);
   assert.equal(report.board.phase, "halt");
   assert.equal(report.board.threadMatches, true);
-  assert.equal(report.board.revision, 3);
+  assert.equal(report.board.revision, 4);
   assert.deepEqual(report.memoryHealth, get("memory", "health"));
   git(
     "-c",
@@ -678,7 +721,107 @@ test("handoff and health inspect the project without writing or resuming it", (t
   git("checkout", "--detach", "-q", head);
   assert.equal(get("handoff").git.branch, null);
   assert.equal(run(["show"]), before);
-  run(["event"], JSON.stringify({ ...bind, op: "note", reason: "follow up", rev: 3, key: "k3" }));
+  run(["event"], JSON.stringify({ ...bind, op: "note", reason: "follow up", rev: 4, key: "k4" }));
   assert.equal(get("handoff").latestDigest.boardMatches, false);
   assert.equal(get("memory", "read", path).revision, revision);
+});
+
+test("a session requires a separate decision and fresh catalog, then reports only captured Git evidence", (t) => {
+  const cwd = fs.mkdtempSync(join(tmpdir(), "tl-proposal-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "base",
+  );
+  const base = git("rev-parse", "HEAD");
+  const cli = join(process.cwd(), "teamlead-v2/tl.mjs");
+  const run = (op, input) =>
+    JSON.parse(
+      execFileSync(process.execPath, [cli, op], {
+        cwd,
+        encoding: "utf8",
+        stdio: "pipe",
+        input: JSON.stringify(input),
+        env: { ...process.env, T3CODE_THREAD_ID: bind.lead },
+      }),
+    );
+  let rev = 0;
+  const event = (op, fields = {}) => ({ ...bind, op, key: "r" + rev, rev, ...fields });
+  const send = (op, fields = {}) => {
+    rev = run("event", event(op, fields)).revision;
+  };
+  const tasks = [
+    {
+      ...assignment,
+      id: "build",
+      title: "Build",
+      repository: cwd,
+      branch: git("branch", "--show-current"),
+      base,
+    },
+  ];
+  const reserve = {
+    proposal: "r1",
+    id: "build",
+    base,
+    target,
+    why: "owner",
+    strategy: "first",
+    catalog,
+  };
+  const approval = { proposal: "r1", reason: "owner confirmed" };
+  send("init", { goal: "trial" });
+  assert.throws(() => send("plan", { tasks }), /propose/);
+  assert.throws(
+    () => run("event", [event("propose", { tasks, catalog }), event("approve", approval)]),
+    /separately/,
+  );
+  send("propose", { tasks, catalog });
+  assert.throws(() => send("reserve", reserve), /approved/);
+  assert.throws(() => send("approve", { ...approval, proposal: "wrong" }), /Stale/);
+  send("approve", approval);
+  assert.throws(() => send("reserve", { ...reserve, catalog: { providers: [] } }), /unavailable/);
+  assert.throws(() => send("reserve", { ...reserve, base: newSha }), /differs/);
+  git("branch", "-m", "moved-after-approval");
+  assert.throws(() => send("reserve", reserve), /checkout changed/);
+  git("branch", "-m", tasks[0].branch);
+  send("reserve", reserve);
+  const result = { id: "build", attempt: "r3", commit: base };
+  send("observe", {
+    ...result,
+    state: "completed",
+    taskId: "worker",
+    childThreadId: "child",
+    result: "ready",
+  });
+  send("check", { ...result, proof: "verified", pass: true });
+  send("accept", { ...result, reason: "local" });
+  const capture = { ...result, integrationRepo: cwd, workerRepo: cwd };
+  assert.throws(() => send("delivery", { ...capture, snapshot: {} }), /Capture/);
+  const replay = event("delivery", capture);
+  send("delivery", capture);
+  assert.equal(run("event", replay).revision, rev);
+  const delivery = run("delivery").tasks[0];
+  assert.equal(delivery.integrated, true);
+  assert.equal(delivery.snapshot.worker.commit, base);
+  assert.equal(delivery.pushed, null);
+  assert.equal(delivery.installed, null);
+  assert.equal(run("handoff").deliveries[0].integration.commit, base);
+  assert.equal(run("handoff").proposal.status, "approved");
+  const board = run("show");
+  assert.ok(!JSON.stringify(board).includes("canRunChildTask"));
+  assert.equal(
+    fs.readFileSync(join(cwd, ".teamlead/v2/revision.txt"), "utf8"),
+    board.history[0].at + "/" + rev,
+  );
+  send("change", { ...result, commit: newSha });
+  assert.equal(run("delivery").tasks[0].snapshot, null);
 });

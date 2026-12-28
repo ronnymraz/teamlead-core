@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { memory, requireThat as check } from "./files.mjs";
 import { memoryHealth } from "./health.mjs";
+import { deliveryReport } from "./delivery.mjs";
 import { handoff } from "./handoff.mjs";
 
-function checkout(root) {
+export function checkout(root) {
   const status = execFileSync(
     "git",
     [
@@ -65,16 +66,51 @@ export function sessionReport(project, board, thread, mode) {
       "Checkout: " + (git.dirty ? "local changes" : "clean"),
       "Session: " + board.history[0].at,
       "Board: " + board.phase + " at revision " + board.revision,
+      ...(board.proposal
+        ? ["Proposal: " + board.proposal.key + " (" + board.proposal.status + ")"]
+        : []),
       "",
-      ...board.tasks.map(
-        (t) => "- " + t.id + " (" + t.state + ")" + (t.commit ? " " + t.commit : ""),
-      ),
+      ...deliveryReport(board).tasks.map((t) => {
+        const worker = t.worker.commit ? " " + t.worker.commit : "";
+        const integration = t.snapshot
+          ? " / checkout " +
+            t.snapshot.integration.repo +
+            " / " +
+            (t.snapshot.integration.branch ?? "detached") +
+            " @ " +
+            t.snapshot.integration.commit +
+            " / worker ancestry " +
+            (t.integrated ? "verified" : "unverified") +
+            " / published " +
+            (t.pushed ? "verified" : "unknown") +
+            " / installation unknown"
+          : "";
+        return "- " + t.id + " (" + t.state + ")" + worker + integration;
+      }),
     ].join("\n");
   }
   const entries = notes(project);
   const health = memoryHealth(entries);
   return {
     ...handoff({ board, notes: entries, git, thread }),
+    deliveries: deliveryReport(board).tasks.flatMap(
+      ({ id, snapshot, integrated, pushed, installed }) =>
+        snapshot
+          ? [
+              {
+                id,
+                capturedAt: snapshot.capturedAt,
+                integration: snapshot.integration,
+                integrated,
+                pushed,
+                installed,
+              },
+            ]
+          : [],
+    ),
+    ...(board?.proposal && {
+      proposal: { key: board.proposal.key, status: board.proposal.status },
+    }),
     memoryHealth: {
       counts: health.counts,
       findings: health.findings.slice(0, 8),
