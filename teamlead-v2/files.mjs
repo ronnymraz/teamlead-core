@@ -44,8 +44,10 @@ export function atomic(file, before, content, mode = 0o600) {
   fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temp = file + "." + randomUUID();
   try {
-    fs.writeFileSync(temp, content, { flag: "wx", mode, flush: true });
+    fs.writeFileSync(temp, content, { flag: "wx", mode: 0o600, flush: true });
     requireThat(read(file) === before, "Conflict: re-read and merge " + file);
+    // A restrictive umask must not strip the original settings file's permissions.
+    if (before !== null && mode !== 0o600) fs.chmodSync(temp, mode);
     fs.renameSync(temp, file);
   } finally {
     fs.rmSync(temp, { force: true });
