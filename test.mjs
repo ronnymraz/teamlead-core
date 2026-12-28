@@ -308,3 +308,11 @@ test("unassigned task stays on project limit when a temporary lower ceiling is l
   reserve("t0", { strategy: "fix" });
   assert.equal(s.tasks[0].corrections, 1);
 });
+test("a delayed pause never weakens halt, array options serialize as a portable record", () => {
+  const { s, send, reserve } = fixture();
+  reserve("t0", { target: { ...target, options: [{ id: "effort", value: "high" }] } });
+  assert.deepEqual(s.tasks[0].attempts[0].target, target);
+  send("halt", { reason: "stop" });
+  send("pause", { reason: "late" });
+  assert.equal(s.phase, "halt");
+});

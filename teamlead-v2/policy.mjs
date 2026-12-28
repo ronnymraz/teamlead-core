@@ -185,7 +185,12 @@ export function apply(s, e) {
       t.attempts.push({
         key: e.key,
         base: e.base,
-        target: e.target,
+        target: Array.isArray(e.target.options)
+          ? {
+              ...e.target,
+              options: Object.fromEntries(e.target.options.map((o) => [o.id, o.value])),
+            }
+          : e.target,
         strategy: e.strategy,
         why: e.why,
         state: "reserved",
@@ -364,7 +369,7 @@ export function apply(s, e) {
     case "pause":
     case "halt":
       check(str(e.reason), "Record owner direction");
-      s.phase = e.op;
+      if (s.phase !== "halt") s.phase = e.op;
       break;
     case "resume":
       check(str(e.reason), "Record explicit resume");
