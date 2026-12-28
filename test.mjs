@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { apply, occupancy, start, route } from "./teamlead-v2/policy.mjs";
 const bind = { lead: "lead", environment: "mac", project: "fixture" };
 const sha = "a".repeat(40),
@@ -204,4 +204,80 @@ test("team ceiling, identity, stale revision and separate follow-up run", () => 
   send("observe", { ...ev, state: "running", followup: { taskId: "answer", runId: "next" } });
   assert.equal(s.tasks[0].attempts[0].followups[0].taskId, "answer");
   assert.equal(s.tasks[0].attempts.length, 1);
+});
+test("a ceiling is not authority for unlisted tasks, halt forbids correction", () => {
+  const { s, send, reserve, finish } = fixture(2);
+  s.limit = 0;
+  const targets = s.tasks.map(({ id }) => {
+    reserve(id);
+    const ev = finish(id);
+    send("check", { ...ev, pass: false, proof: "broken" });
+    return ev;
+  });
+  send("permission", { limit: 5, reason: "only first" });
+  send("extend", { targets: [targets[0]], rounds: 2, reason: "first only" });
+  assert.throws(() => reserve("t1", { strategy: "second" }), /limit/);
+  send("halt", { reason: "stop" });
+  assert.throws(() => send("change", { ...targets[0], commit: newSha }));
+  send("resume", { reason: "go" });
+  send("change", { ...targets[0], commit: newSha });
+  assert.equal(s.tasks[0].corrections, 1);
+});
+test("independent objections survive a second opinion, no repeat escalation on clean revision", () => {
+  const { s, send, reserve, finish } = fixture();
+  reserve();
+  const ev = finish();
+  for (let i = 0; i < 4; i++)
+    send("review", { ...ev, reviewer: "r" + i, proof: "bug", reject: true, findings: ["bug"] });
+  send("assess", {
+    ...ev,
+    reviewer: "triage",
+    model: "gemini-4-neon",
+    hold: false,
+    proof: "low impact",
+  });
+  send("review", { ...ev, reviewer: "clean", proof: "ok", reject: false, findings: [] });
+  assert.throws(() => send("accept", { ...ev, reason: "must not clear" }));
+  const newer = { ...ev, commit: newSha };
+  send("change", newer);
+  send("review", { ...newer, reviewer: "new", proof: "ok", reject: false, findings: [] });
+  assert.equal(s.tasks[0].hold, false);
+});
+test("stock remote identity, no dispatch cancellation and release external seat", () => {
+  const { s, send, reserve } = fixture(2);
+  reserve("t0", { host: "windows" });
+  send("observe", {
+    id: "t0",
+    attempt: "e2",
+    taskId: "task",
+    childThreadId: null,
+    remoteChild: { environmentId: "windows", threadId: "remote" },
+    state: "running",
+  });
+  send("observe", { id: "t0", attempt: "e2", state: "cancelled" });
+  reserve("t1");
+  send("observe", { id: "t1", attempt: "e5", state: "cancelled", reason: "confirmed never sent" });
+  send("budget", { external: 1 });
+  assert.throws(() => send("close", { reason: "premature" }));
+  assert.equal(occupancy(s), 2);
+});
+test("recover a crashed writer, protect older notes, skip linked files", () => {
+  const cwd = fs.mkdtempSync(join(tmpdir(), "tl-recovery-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd });
+    const cli = join(process.cwd(), "teamlead-v2/tl.mjs");
+    const run = (args, input) =>
+      execFileSync("node", [cli, ...args], { cwd, input, encoding: "utf8", stdio: "pipe" });
+    assert.match(run(["board"]), /No team/);
+    const lock = join(cwd, ".git/teamlead-v2.lock");
+    fs.mkdirSync(lock);
+    fs.writeFileSync(join(lock, "9999999-interrupted"), hostname());
+    run(["memory", "write", "MEMORY.md", "new"], "index");
+    assert.throws(() => run(["memory", "digest", "sessions/2020-01-01-old.md", "new"], "bad"));
+    fs.mkdirSync(join(cwd, ".teamlead/memory/topics"));
+    fs.symlinkSync("../MEMORY.md", join(cwd, ".teamlead/memory/topics/link.md"));
+    assert.deepEqual(JSON.parse(run(["memory", "list"])), ["MEMORY.md"]);
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });

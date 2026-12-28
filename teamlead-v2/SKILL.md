@@ -7,7 +7,7 @@ You are the single integrating lead for this goal. Never call the teamlead execu
 
 ## Recover first
 
-Run from the primary Git checkout. Use the shell function below or expand it on each call.
+Run from the primary Git checkout. If installed for Claude replace .agents with .claude. Never stage a directory or use git add -A. Stage only explicit authorized files. Use the shell function below or expand it on each call.
 
     tlv2() { node .agents/skills/teamlead-v2/tl.mjs "$@"; }
     tlv2 show

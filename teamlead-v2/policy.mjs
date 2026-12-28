@@ -1,11 +1,15 @@
+import { isDeepStrictEqual } from "node:util";
 import { requireThat as check } from "./files.mjs";
 
 export function route(catalog, request) {
+  const options = Array.isArray(request.options)
+    ? Object.fromEntries(request.options.map((o) => [o.id, o.value]))
+    : (request.options ?? {});
   const p = catalog.providers.find((p) => p.providerInstanceId === request.providerInstanceId);
   check(p?.canRunChildTask, "Provider unavailable. Refresh the live catalog.");
   const model = p.models.find((m) => m.id === request.model);
   check(model, "Model missing. Search the full live catalog.");
-  for (const [key, value] of Object.entries(request.options ?? {})) {
+  for (const [key, value] of Object.entries(options)) {
     check(
       model.options?.some((o) => o.id === key && o.values.includes(value)),
       "Unsupported option: " + key,
@@ -14,7 +18,7 @@ export function route(catalog, request) {
   return {
     providerInstanceId: p.providerInstanceId,
     model: model.id,
-    options: request.options ?? {},
+    options,
   };
 }
 
@@ -36,7 +40,8 @@ function fresh(s, t) {
 }
 function invalidate(s) {
   for (const t of s.tasks) {
-    if (t.attempts.length && !fresh(s, t)) t.state = "stale";
+    t.stale = Boolean(t.attempts.length && !fresh(s, t));
+    if (t.stale && !active(current(t))) t.state = "stale";
   }
 }
 export function occupancy(s) {
@@ -65,11 +70,17 @@ export function start(e) {
     history: [],
   };
 }
+function charge(s, t) {
+  if (t.state !== "blocked") return;
+  const allowed = Math.min(full(t.allowance ?? s.limit), full(s.teamLimit ?? s.limit));
+  check(t.corrections < allowed, "Correction limit reached");
+  t.corrections++;
+}
 export function apply(s, e) {
   check(str(e.key), "Supply a stable unique event key");
   const seen = s.history.find((h) => h.key === e.key);
   if (seen) {
-    check(seen.payload === JSON.stringify(e), "Event key already used");
+    check(isDeepStrictEqual(JSON.parse(seen.payload), e), "Event key already used");
     return false;
   }
   check(
@@ -117,14 +128,17 @@ export function apply(s, e) {
         Number.isInteger(e.external) && e.external >= 0 && e.external < s.cap,
         "Invalid external count",
       );
+      check(occupancy(s) - s.external + e.external <= s.cap, "Existing reservations exceed budget");
       s.external = e.external;
-      check(occupancy(s) <= s.cap, "Existing reservations exceed budget");
       break;
     case "permission":
       check(e.limit === null || limit(e.limit), "Invalid team limit");
       check(str(e.reason), "Record owner direction");
       s.teamLimit = e.limit;
-      for (const t of s.tasks) delete t.allowance;
+      for (const t of s.tasks) {
+        if (e.limit === null) delete t.allowance;
+        else if (full(t.allowance ?? s.limit) > full(e.limit)) t.allowance = e.limit;
+      }
       break;
     case "extend":
       check(
@@ -160,18 +174,12 @@ export function apply(s, e) {
         "Missing base, strategy or routing",
       );
       check(!t.hold, "Fresh Gemini assessment required");
-      if (t.state === "blocked") {
-        check(
-          t.corrections < full(t.allowance ?? s.teamLimit ?? s.limit),
-          "Correction limit reached",
-        );
-        t.corrections++;
-      }
       if (a)
         check(
           !t.attempts.some((old) => old.strategy === e.strategy && old.base === e.base),
           "Change the failed strategy or document a changed condition",
         );
+      charge(s, t);
       t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
       t.attempts.push({
         key: e.key,
@@ -202,6 +210,18 @@ export function apply(s, e) {
           ].includes(e.state),
         "Attempt is terminal or bad state",
       );
+      if (e.remoteChild) {
+        const { environmentId, threadId } = e.remoteChild;
+        check(
+          environmentId === a.host &&
+            str(threadId) &&
+            (!a.remoteChild || a.remoteChild.threadId === threadId) &&
+            !a.childThreadId &&
+            !e.childThreadId,
+          "Remote child mismatch",
+        );
+        a.remoteChild = { environmentId, threadId };
+      }
       if (e.followup) {
         check(
           a.taskId && str(e.followup.taskId) && str(e.followup.runId),
@@ -216,7 +236,10 @@ export function apply(s, e) {
         }
       }
       check(
-        e.state === "unknown" || e.state === "failed" || (a.taskId && a.childThreadId),
+        e.state === "unknown" ||
+          e.state === "failed" ||
+          (e.state === "cancelled" && !a.taskId && str(e.reason)) ||
+          (a.taskId && (a.childThreadId || a.remoteChild)),
         "Need native identifiers",
       );
       for (const k of ["executedModel", "actualOptions", "branch", "result", "metrics", "question"])
@@ -228,15 +251,21 @@ export function apply(s, e) {
       }
       a.state = e.state;
       t.state = e.state;
-      t.question = e.state === "waiting" ? e.question : null;
+      t.question = e.state === "waiting" ? (e.question ?? t.question) : null;
       break;
     case "change":
       matches();
       check(
-        !t.hold && !active(a) && t.commit && sha(e.commit) && e.commit !== t.commit,
+        s.phase === "open" &&
+          !t.hold &&
+          !active(a) &&
+          t.commit &&
+          sha(e.commit) &&
+          e.commit !== t.commit,
         "Need changed result",
       );
-      t.commit = e.commit;
+      charge(s, t);
+      a.commit = t.commit = e.commit;
       t.state = "completed";
       break;
     case "check":
@@ -250,6 +279,7 @@ export function apply(s, e) {
       check(
         str(e.reviewer) &&
           e.reviewer !== a.childThreadId &&
+          e.reviewer !== a.remoteChild?.threadId &&
           e.reviewer !== s.lead &&
           str(e.proof) &&
           Array.isArray(e.findings) &&
@@ -270,7 +300,10 @@ export function apply(s, e) {
       const distinct = new Set(
         t.reviews.filter((r) => r.commit === e.commit).flatMap((r) => r.findings),
       );
-      if ((distinct.size > 3 || t.rejections >= 4) && !t.assessed?.includes(e.commit))
+      if (
+        (distinct.size > 3 || (e.reject && t.rejections === 4)) &&
+        !t.assessed?.includes(e.commit)
+      )
         t.hold = true;
       break;
     }
@@ -281,6 +314,7 @@ export function apply(s, e) {
           /^gemini-/.test(e.model) &&
           str(e.reviewer) &&
           e.reviewer !== a.childThreadId &&
+          e.reviewer !== a.remoteChild?.threadId &&
           !t.reviews.some((r) => r.reviewer === e.reviewer) &&
           e.reviewer !== s.lead &&
           str(e.proof) &&
@@ -292,6 +326,16 @@ export function apply(s, e) {
       t.assessment = e;
       if (e.hold) t.state = "blocked";
       break;
+    case "resolve": {
+      evidence();
+      const r = t.reviews.find((r) => r.key === e.review && r.commit === e.commit && r.reject);
+      check(
+        s.phase === "open" && r && str(e.reason) && str(e.proof) && e.reviewer === r.reviewer,
+        "Require original reviewer withdrawal with evidence",
+      );
+      (t.resolved ??= []).push(r.key);
+      break;
+    }
     case "accept":
       evidence();
       check(s.phase === "open", "Resume first");
@@ -303,14 +347,16 @@ export function apply(s, e) {
         "Missing checks, assessment or reason",
       );
       check(
-        t.reviews.findLast((r) => r.commit === e.commit && r.attempt === a.key)?.reject !== true,
+        !t.reviews.some((r) => r.commit === e.commit && r.reject && !t.resolved?.includes(r.key)),
         "Outstanding rejection",
       );
+      delete t.allowance;
       t.decisions.push(e);
       t.state = "accepted";
       break;
     case "pause":
     case "halt":
+      check(str(e.reason), "Record owner direction");
       s.phase = e.op;
       break;
     case "resume":
@@ -318,10 +364,7 @@ export function apply(s, e) {
       s.phase = "open";
       break;
     case "close":
-      check(
-        occupancy(s) === 1 + s.external && str(e.reason),
-        "Reconcile live attempts and record handoff",
-      );
+      check(occupancy(s) === 1 && str(e.reason), "Reconcile live attempts and record handoff");
       s.phase = "closed";
       break;
     case "note":

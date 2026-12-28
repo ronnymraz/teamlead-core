@@ -45,10 +45,13 @@ function board(s) {
           " | ran " +
           (a.executedModel ?? "unconfirmed"),
         a.why,
-        [a.branch, t.commit, a.taskId, a.childThreadId].filter(Boolean).join(" | "),
+        [a.branch, t.commit, a.taskId, a.childThreadId ?? a.remoteChild?.threadId]
+          .filter(Boolean)
+          .join(" | "),
         a.result ?? "",
       );
     for (const f of a?.followups ?? []) out.push("Follow-up: " + f.taskId + " | " + f.runId);
+    if (t.stale) out.push("Upstream changed. Revalidate this task.");
     if (t.question) out.push("Question: " + t.question);
     if (t.hold) out.push("Hold for fresh Gemini assessment");
     for (const e of [...t.checks, ...t.reviews, ...t.decisions])
@@ -103,12 +106,16 @@ function run() {
   if (cmd === "memory") {
     if (["list", "read"].includes(sub)) return memory(p, sub, path);
     const text = stdin();
+    if (sub === "preview") return memory(p, sub, path, expected, text);
     return locked(p, () => memory(p, sub, path, expected, text));
   }
   const file = safe(p.root, ".teamlead/v2/board.json");
   const md = safe(p.root, ".teamlead/v2/BOARD.md");
   if (cmd === "show") return JSON.parse(read(file) ?? "null") ?? { root: p.root, revision: 0 };
-  if (cmd === "board") return board(JSON.parse(read(file)));
+  if (cmd === "board") {
+    const data = read(file);
+    return data ? board(JSON.parse(data)) : "No team yet.";
+  }
   check(cmd === "event", "Use show, board, memory, route or event");
   const data = JSON.parse(sub ?? stdin());
   return locked(p, () => {
@@ -116,7 +123,10 @@ function run() {
     let s = JSON.parse(old);
     const events = Array.isArray(data) ? data : [data];
     for (const e of events) {
-      if (!s || (s.phase === "closed" && e.op === "init" && e.lead !== s.lead)) {
+      if (
+        !s ||
+        (s.phase === "closed" && e.op === "init" && !s.history.some((h) => h.key === e.key))
+      ) {
         check(e.op === "init", "Initialize first");
         if (s) {
           const archive = safe(

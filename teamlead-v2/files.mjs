@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import fs from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -51,17 +52,43 @@ export function atomic(file, before, content) {
   }
 }
 export function locked({ common }, fn) {
-  const lock = join(common, "teamlead-v2.lock");
+  const lock = safe(common, "teamlead-v2.lock");
+  const marker = process.pid + "-" + randomUUID();
+  const pending = fs.mkdtempSync(lock + "-");
+  // Atomic directory rename cannot replace a nonempty lock. Reapers remove only the exact dead owner's marker.
   try {
-    fs.writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-  } catch (e) {
-    if (e.code === "EEXIST") throw Error("Writer busy. Re-read and retry. Lock: " + lock);
-    throw e;
+    fs.writeFileSync(join(pending, marker), hostname(), { flag: "wx", mode: 0o600 });
+    if (fs.existsSync(lock)) {
+      const [owner] = fs.readdirSync(lock);
+      if (owner) {
+        const pid = Number(owner.split("-")[0]);
+        requireThat(
+          Number.isSafeInteger(pid) && pid > 0 && read(safe(lock, owner)) === hostname(),
+          "Unknown writer: " + lock,
+        );
+        try {
+          process.kill(pid, 0);
+          throw Error("Writer busy. Re-read and retry.");
+        } catch (e) {
+          if (e.code !== "ESRCH") throw e;
+        }
+        fs.unlinkSync(join(lock, owner));
+      }
+      fs.rmdirSync(lock);
+    }
+    fs.renameSync(pending, lock);
+  } finally {
+    fs.rmSync(pending, { recursive: true, force: true });
   }
   try {
     return fn();
   } finally {
-    fs.unlinkSync(lock);
+    fs.unlinkSync(join(lock, marker));
+    try {
+      fs.rmdirSync(lock);
+    } catch (e) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(e.code)) throw e;
+    }
   }
 }
 function note(root, path) {
@@ -75,19 +102,37 @@ export function memory(project, action, path = "MEMORY.md", expected, input) {
   const { root, common } = project,
     file = note(root, path),
     content = read(file);
-  const topic = Number(read(safe(root, ".teamlead/memory/.layout"))) >= 2;
+  const layout = safe(root, ".teamlead/memory/.layout");
+  const newLayout = !fs.existsSync(dirname(layout));
+  const topic = Number(read(layout)) >= 2;
   if (action === "read") return { path, topic, revision: rev(content), content };
   if (action === "list") {
     const files = ["MEMORY.md", "REFERENCE.md"];
     for (const sub of ["topics", "sessions", "archive"]) {
       const p = safe(root, ".teamlead/memory/" + sub);
       if (fs.existsSync(p))
-        for (const f of fs.readdirSync(p)) if (/^[\w. -]+\.md$/.test(f)) files.push(sub + "/" + f);
+        for (const entry of fs.readdirSync(p, { withFileTypes: true }))
+          if (entry.isFile() && /^[\w. -]+\.md$/.test(entry.name))
+            files.push(sub + "/" + entry.name);
     }
     return files.filter((f) => fs.existsSync(note(root, f)));
   }
   requireThat(expected === rev(content), "Conflict: edited since read. Re-read and merge " + path);
   requireThat(typeof input === "string" && input.trim(), "Missing text");
+  const dated = path.match(/^sessions\/(\d{4}-\d{2}-\d{2})/);
+  const now = new Date();
+  const today = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 10);
+  requireThat(
+    !path.startsWith("archive/") && (!dated || dated[1] === today),
+    "Historical note is read-only. Create a new digest.",
+  );
+  if (content !== null && path.startsWith("sessions/"))
+    requireThat(
+      action === "digest" || action === "preview",
+      "Use digest to preserve observations.",
+    );
   let next = input;
   if (action === "digest") {
     requireThat(path.startsWith("sessions/"), "Expected a session path");
@@ -121,6 +166,7 @@ export function memory(project, action, path = "MEMORY.md", expected, input) {
   if (content === next) return { path, revision: expected };
   const backup = content === null ? null : resolve(common, "teamlead-v2-backups", expected + ".md");
   if (backup && read(backup) === null) atomic(backup, null, content);
+  if (newLayout) atomic(layout, null, "2\n");
   atomic(file, content, next);
   return { path, revision: rev(next), backup };
 }

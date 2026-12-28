@@ -2,11 +2,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import { project, safe, hash, requireThat } from "./teamlead-v2/files.mjs";
-const [target, mode = "install"] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const [target, mode = "install"] = args.filter((a) => a !== "--claude");
 requireThat(target && ["install", "remove"].includes(mode), "node install.mjs PROJECT [remove]");
 const { root } = project(resolve(target));
 const source = join(dirname(fileURLToPath(import.meta.url)), "teamlead-v2");
-const dest = safe(root, ".agents/skills/teamlead-v2");
+const dest = safe(
+  root,
+  (args.includes("--claude") ? ".claude" : ".agents") + "/skills/teamlead-v2",
+);
 const manifest = (dir) =>
   Object.fromEntries(
     fs
