@@ -1,146 +1,337 @@
-import {requireThat as check} from './files.mjs'
+import { requireThat as check } from "./files.mjs";
 
-export function route(catalog,request){
-  const p=catalog.providers.find(p=>p.providerInstanceId===request.providerInstanceId)
-  check(p?.canRunChildTask,'Provider unavailable. Refresh the live catalog.')
-  const model=p.models.find(m=>m.id===request.model)
-  check(model,'Model missing. Search the full live catalog.')
-  for(const [key,value] of Object.entries(request.options??{})){
-    check(model.options?.some(o=>o.id===key&&o.values.includes(value)),'Unsupported option: '+key)
+export function route(catalog, request) {
+  const p = catalog.providers.find((p) => p.providerInstanceId === request.providerInstanceId);
+  check(p?.canRunChildTask, "Provider unavailable. Refresh the live catalog.");
+  const model = p.models.find((m) => m.id === request.model);
+  check(model, "Model missing. Search the full live catalog.");
+  for (const [key, value] of Object.entries(request.options ?? {})) {
+    check(
+      model.options?.some((o) => o.id === key && o.values.includes(value)),
+      "Unsupported option: " + key,
+    );
   }
-  return {providerInstanceId:p.providerInstanceId,model:model.id,options:request.options??{}}
+  return {
+    providerInstanceId: p.providerInstanceId,
+    model: model.id,
+    options: request.options ?? {},
+  };
 }
 
-const limit=n=>n==='unlimited'||(Number.isSafeInteger(n)&&n>=0)
-const active=a=>['reserved','running','waiting','unknown','stopping'].includes(a?.state)
-export const current=t=>t.attempts.at(-1)
-const str=x=>typeof x==='string'&&x.trim()
-const sha=x=>/^[a-f0-9]{40}$/.test(x)
-const full=x=>x==='unlimited'?Infinity:x
-const task=(s,id)=>{
-  const t=s.tasks.find(t=>t.id===id)
-  check(t,'Unknown task '+id)
-  return t
+const limit = (n) => n === "unlimited" || (Number.isSafeInteger(n) && n >= 0);
+const active = (a) => ["reserved", "running", "waiting", "unknown", "stopping"].includes(a?.state);
+export const current = (t) => t.attempts.at(-1);
+const str = (x) => typeof x === "string" && x.trim();
+const sha = (x) => typeof x === "string" && /^[a-f0-9]{40}$/.test(x);
+const full = (x) => (x === "unlimited" ? Infinity : x);
+const task = (s, id) => {
+  const t = s.tasks.find((t) => t.id === id);
+  check(t, "Unknown task " + id);
+  return t;
+};
+function fresh(s, t) {
+  return t.deps.every(
+    (id) => task(s, id).state === "accepted" && t.pins[id] === task(s, id).commit,
+  );
 }
-function fresh(s,t){
-  return t.deps.every(id=>task(s,id).state==='accepted'&&t.pins[id]===task(s,id).commit)
-}
-function invalidate(s){
-  for(const t of s.tasks){
-    if(t.attempts.length&&!fresh(s,t)) t.state='stale'
+function invalidate(s) {
+  for (const t of s.tasks) {
+    if (t.attempts.length && !fresh(s, t)) t.state = "stale";
   }
 }
-export function occupancy(s){
-  return 1+s.external+s.tasks.filter(t=>active(current(t))).length
+export function occupancy(s) {
+  return 1 + s.external + s.tasks.filter((t) => active(current(t))).length;
 }
-export function start(e){
-  check([e.environment,e.project,e.lead,e.goal].every(str),'Missing environment/project/lead/goal')
-  check(limit(e.limit??2),'Invalid project limit')
-  return {version:2,environment:e.environment,project:e.project,lead:e.lead,goal:e.goal,
-    phase:'open',limit:e.limit??2,teamLimit:null,external:0,cap:10,revision:0,tasks:[],history:[]}
+export function start(e) {
+  check(
+    [e.environment, e.project, e.lead, e.goal].every(str),
+    "Missing environment/project/lead/goal",
+  );
+  check(limit(e.limit ?? 2), "Invalid project limit");
+  check(Number.isInteger(e.cap ?? 10) && (e.cap ?? 10) > 0 && (e.cap ?? 10) <= 10, "Invalid cap");
+  return {
+    version: 2,
+    environment: e.environment,
+    project: e.project,
+    lead: e.lead,
+    goal: e.goal,
+    phase: "open",
+    limit: e.limit ?? 2,
+    teamLimit: null,
+    external: 0,
+    cap: e.cap ?? 10,
+    revision: 0,
+    tasks: [],
+    history: [],
+  };
 }
-export function apply(s,e){
-  check(str(e.key),'Supply a stable unique event key')
-  const seen=s.history.find(h=>h.key===e.key)
-  if(seen){check(seen.payload===JSON.stringify(e),'Event key already used');return false}
-  check(s.lead===e.lead&&s.environment===e.environment&&s.project===e.project,'Different lead or project')
-  check(e.rev===s.revision,'Board changed. Reconcile before continuing.')
-  check(s.phase!=='closed','Session closed')
-  const t=e.id?task(s,e.id):null,a=t&&current(t)
-  const matches=()=>check(a&&a.key===e.attempt,'Stale attempt')
-  const evidence=()=>{matches();check(sha(t.commit)&&t.commit===e.commit&&fresh(s,t)&&!active(a),'Stale result')}
-  switch(e.op){
-    case 'init':check(!s.revision,'Already initialized');break
-    case 'plan':
-      for(const item of e.tasks){
-        const {id,title,deps=[]}=item
-        check(str(id)&&/^[\w-]+$/.test(id)&&str(title)&&!s.tasks.some(t=>t.id===id),'Bad/duplicate task')
-        for(const d of deps)task(s,d)
-        s.tasks.push({id,title,deps,state:'planned',attempts:[],reviews:[],checks:[],decisions:[],pins:{},corrections:0,rejections:0})
-      }break
-    case 'budget':
-      check(Number.isInteger(e.external)&&e.external>=0&&e.external<10,'Invalid external count')
-      s.external=e.external;break
-    case 'permission':
-      check(e.limit===null||limit(e.limit),'Invalid team limit')
-      check(str(e.reason),'Record owner direction')
-      s.teamLimit=e.limit
-      for(const t of s.tasks)delete t.allowance
-      break
-    case 'extend':
-      check(limit(e.rounds)&&e.targets.length&&str(e.reason),'Missing scope, count or decision')
-      for(const {id,attempt} of e.targets){
-        const t=task(s,id)
-        check(t.state==='blocked'&&current(t)?.key===attempt,'Task changed: '+id)
-        const n=full(e.rounds)+t.corrections
-        check(n<=full(s.teamLimit??s.limit),'Need one explicit team-only permission decision')
-        t.allowance=n===Infinity?'unlimited':n
-      }break
-    case 'reserve':{
-      check(s.phase==='open'&&!active(a)&&['planned','blocked','stale','failed','cancelled'].includes(t.state),'Cannot dispatch')
-      check(occupancy(s)<s.cap,'Queue until a slot frees')
-      check(t.deps.every(id=>task(s,id).state==='accepted'),'Dependency pending')
-      check(sha(e.base)&&str(e.strategy)&&str(e.why)&&str(e.target?.model)&&str(e.target?.providerInstanceId),'Missing base, strategy or routing')
-      check(!t.hold,'Fresh Gemini assessment required')
-      if(t.state==='blocked'){
-        check(t.corrections<full(t.allowance??s.teamLimit??s.limit),'Correction limit reached')
-        t.corrections++
-      }
-      if(a)check(a.strategy!==e.strategy,'Change the failed strategy or document a changed condition')
-      t.pins=Object.fromEntries(t.deps.map(id=>[id,task(s,id).commit]))
-      t.attempts.push({key:e.key,base:e.base,target:e.target,strategy:e.strategy,why:e.why,state:'reserved',host:e.host??s.environment})
-      t.state='reserved';delete t.commit;delete t.question
-      break
-    }
-    case 'observe':
-      matches()
-      check(active(a)&&['running','waiting','stopping','unknown','failed','cancelled','completed'].includes(e.state),'Attempt is terminal or bad state')
-      for(const k of ['taskId','childThreadId','runId']){
-        if(e[k]){check(!a[k]||a[k]===e[k],'Native ID mismatch');a[k]=e[k]}
-      }
-      check(e.state==='unknown'||e.state==='failed'||(a.taskId&&a.childThreadId),'Need native identifiers')
-      for(const k of ['executedModel','actualOptions','branch','result','metrics','question'])if(e[k]!=null)a[k]=e[k]
-      if(e.state==='completed'){
-        check(sha(e.commit)&&str(e.result),'Need exact result and commit')
-        t.commit=e.commit;a.commit=e.commit
-      }
-      a.state=e.state;t.state=e.state
-      t.question=e.state==='waiting'?e.question:null
-      break
-    case 'change':
-      matches();check(!active(a)&&t.commit&&sha(e.commit)&&e.commit!==t.commit,'Need changed result')
-      t.commit=e.commit;t.state='completed';break
-    case 'check':
-      evidence();check(typeof e.pass==='boolean'&&str(e.proof),'Missing check evidence')
-      t.checks.push(e)
-      if(!e.pass)t.state='blocked'
-      break
-    case 'review':{
-      evidence();check(str(e.reviewer)&&e.reviewer!==a.childThreadId&&str(e.proof)&&Array.isArray(e.findings)&&typeof e.reject==='boolean','Need independent review evidence')
-      t.reviews.push(e)
-      if(e.reject){t.rejections++;t.state='blocked'}
-      const distinct=new Set(t.reviews.filter(r=>r.commit===e.commit).flatMap(r=>r.findings))
-      if((distinct.size>3||t.rejections>=4)&&!t.assessed?.includes(e.commit))t.hold=true
-      break
-    }
-    case 'assess':
-      evidence();check(t.hold&&/^gemini-/.test(e.model)&&str(e.reviewer)&&e.reviewer!==a.childThreadId&&!t.reviews.some(r=>r.reviewer===e.reviewer)&&str(e.proof)&&typeof e.hold==='boolean','Need fresh Gemini evidence')
-      ;(t.assessed??=[]).push(e.commit);t.hold=false;t.assessment=e
-      if(e.hold)t.state='blocked'
-      break
-    case 'accept':
-      evidence()
-      check(!t.hold&&!(t.assessment?.commit===e.commit&&t.assessment.hold)&&t.checks.findLast(c=>c.commit===e.commit&&c.attempt===a.key)?.pass&&str(e.reason),'Missing checks, assessment or reason')
-      check(t.reviews.findLast(r=>r.commit===e.commit&&r.attempt===a.key)?.reject!==true,'Outstanding rejection')
-      t.decisions.push(e);t.state='accepted';break
-    case 'pause':case 'halt':s.phase=e.op;break
-    case 'resume':check(str(e.reason),'Record explicit resume');s.phase='open';break
-    case 'close':check(occupancy(s)===1+s.external&&str(e.reason),'Reconcile live attempts and record handoff');s.phase='closed';break
-    case 'note':check(str(e.reason),'Missing note');break
-    default:throw Error('Unknown event')
+export function apply(s, e) {
+  check(str(e.key), "Supply a stable unique event key");
+  const seen = s.history.find((h) => h.key === e.key);
+  if (seen) {
+    check(seen.payload === JSON.stringify(e), "Event key already used");
+    return false;
   }
-  invalidate(s)
-  s.history.push({key:e.key,at:new Date().toISOString(),payload:JSON.stringify(e)})
-  s.revision++
-  return true
+  check(
+    s.lead === e.lead && s.environment === e.environment && s.project === e.project,
+    "Different lead or project",
+  );
+  check(e.rev === s.revision, "Board changed. Reconcile before continuing.");
+  check(s.phase !== "closed", "Session closed");
+  const t = e.id ? task(s, e.id) : null,
+    a = t && current(t);
+  const matches = () => check(a && a.key === e.attempt, "Stale attempt");
+  const evidence = () => {
+    matches();
+    check(sha(t.commit) && t.commit === e.commit && fresh(s, t) && !active(a), "Stale result");
+  };
+  switch (e.op) {
+    case "init":
+      check(!s.revision, "Already initialized");
+      break;
+    case "plan":
+      for (const item of e.tasks) {
+        const { id, title, deps = [] } = item;
+        check(
+          str(id) && /^[\w-]+$/.test(id) && str(title) && !s.tasks.some((t) => t.id === id),
+          "Bad/duplicate task",
+        );
+        for (const d of deps) task(s, d);
+        s.tasks.push({
+          id,
+          title,
+          deps,
+          state: "planned",
+          attempts: [],
+          reviews: [],
+          checks: [],
+          decisions: [],
+          pins: {},
+          corrections: 0,
+          rejections: 0,
+        });
+      }
+      break;
+    case "budget":
+      check(
+        Number.isInteger(e.external) && e.external >= 0 && e.external < s.cap,
+        "Invalid external count",
+      );
+      s.external = e.external;
+      check(occupancy(s) <= s.cap, "Existing reservations exceed budget");
+      break;
+    case "permission":
+      check(e.limit === null || limit(e.limit), "Invalid team limit");
+      check(str(e.reason), "Record owner direction");
+      s.teamLimit = e.limit;
+      for (const t of s.tasks) delete t.allowance;
+      break;
+    case "extend":
+      check(
+        limit(e.rounds) && e.targets.length && str(e.reason),
+        "Missing scope, count or decision",
+      );
+      for (const { id, attempt } of e.targets) {
+        const t = task(s, id);
+        check(t.state === "blocked" && current(t)?.key === attempt, "Task changed: " + id);
+        const n = full(e.rounds) + t.corrections;
+        check(n <= full(s.teamLimit ?? s.limit), "Need one explicit team-only permission decision");
+        t.allowance = n === Infinity ? "unlimited" : n;
+      }
+      break;
+    case "reserve": {
+      check(
+        s.phase === "open" &&
+          !active(a) &&
+          ["planned", "blocked", "stale", "failed", "cancelled"].includes(t.state),
+        "Cannot dispatch",
+      );
+      check(occupancy(s) < s.cap, "Queue until a slot frees");
+      check(
+        t.deps.every((id) => task(s, id).state === "accepted"),
+        "Dependency pending",
+      );
+      check(
+        sha(e.base) &&
+          str(e.strategy) &&
+          str(e.why) &&
+          str(e.target?.model) &&
+          str(e.target?.providerInstanceId),
+        "Missing base, strategy or routing",
+      );
+      check(!t.hold, "Fresh Gemini assessment required");
+      if (t.state === "blocked") {
+        check(
+          t.corrections < full(t.allowance ?? s.teamLimit ?? s.limit),
+          "Correction limit reached",
+        );
+        t.corrections++;
+      }
+      if (a)
+        check(
+          !t.attempts.some((old) => old.strategy === e.strategy && old.base === e.base),
+          "Change the failed strategy or document a changed condition",
+        );
+      t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
+      t.attempts.push({
+        key: e.key,
+        base: e.base,
+        target: e.target,
+        strategy: e.strategy,
+        why: e.why,
+        state: "reserved",
+        host: e.host ?? s.environment,
+      });
+      t.state = "reserved";
+      delete t.commit;
+      delete t.question;
+      break;
+    }
+    case "observe":
+      matches();
+      check(
+        active(a) &&
+          [
+            "running",
+            "waiting",
+            "stopping",
+            "unknown",
+            "failed",
+            "cancelled",
+            "completed",
+          ].includes(e.state),
+        "Attempt is terminal or bad state",
+      );
+      if (e.followup) {
+        check(
+          a.taskId && str(e.followup.taskId) && str(e.followup.runId),
+          "Missing follow-up identity",
+        );
+        (a.followups ??= []).push({ taskId: e.followup.taskId, runId: e.followup.runId });
+      }
+      for (const k of ["taskId", "childThreadId", "runId"]) {
+        if (e[k]) {
+          check(!a[k] || a[k] === e[k], "Native ID mismatch");
+          a[k] = e[k];
+        }
+      }
+      check(
+        e.state === "unknown" || e.state === "failed" || (a.taskId && a.childThreadId),
+        "Need native identifiers",
+      );
+      for (const k of ["executedModel", "actualOptions", "branch", "result", "metrics", "question"])
+        if (e[k] != null) a[k] = e[k];
+      if (e.state === "completed") {
+        check(sha(e.commit) && str(e.result), "Need exact result and commit");
+        t.commit = e.commit;
+        a.commit = e.commit;
+      }
+      a.state = e.state;
+      t.state = e.state;
+      t.question = e.state === "waiting" ? e.question : null;
+      break;
+    case "change":
+      matches();
+      check(
+        !t.hold && !active(a) && t.commit && sha(e.commit) && e.commit !== t.commit,
+        "Need changed result",
+      );
+      t.commit = e.commit;
+      t.state = "completed";
+      break;
+    case "check":
+      evidence();
+      check(typeof e.pass === "boolean" && str(e.proof), "Missing check evidence");
+      t.checks.push(e);
+      if (!e.pass) t.state = "blocked";
+      break;
+    case "review": {
+      evidence();
+      check(
+        str(e.reviewer) &&
+          e.reviewer !== a.childThreadId &&
+          e.reviewer !== s.lead &&
+          str(e.proof) &&
+          Array.isArray(e.findings) &&
+          typeof e.reject === "boolean",
+        "Need independent review evidence",
+      );
+      check(
+        !t.reviews.some(
+          (r) => r.reviewer === e.reviewer && r.commit === e.commit && r.proof === e.proof,
+        ),
+        "Duplicate review",
+      );
+      t.reviews.push(e);
+      if (e.reject) {
+        t.rejections++;
+        t.state = "blocked";
+      }
+      const distinct = new Set(
+        t.reviews.filter((r) => r.commit === e.commit).flatMap((r) => r.findings),
+      );
+      if ((distinct.size > 3 || t.rejections >= 4) && !t.assessed?.includes(e.commit))
+        t.hold = true;
+      break;
+    }
+    case "assess":
+      evidence();
+      check(
+        t.hold &&
+          /^gemini-/.test(e.model) &&
+          str(e.reviewer) &&
+          e.reviewer !== a.childThreadId &&
+          !t.reviews.some((r) => r.reviewer === e.reviewer) &&
+          e.reviewer !== s.lead &&
+          str(e.proof) &&
+          typeof e.hold === "boolean",
+        "Need fresh Gemini evidence",
+      );
+      (t.assessed ??= []).push(e.commit);
+      t.hold = false;
+      t.assessment = e;
+      if (e.hold) t.state = "blocked";
+      break;
+    case "accept":
+      evidence();
+      check(s.phase === "open", "Resume first");
+      check(
+        !t.hold &&
+          !(t.assessment?.commit === e.commit && t.assessment.hold) &&
+          t.checks.findLast((c) => c.commit === e.commit && c.attempt === a.key)?.pass &&
+          str(e.reason),
+        "Missing checks, assessment or reason",
+      );
+      check(
+        t.reviews.findLast((r) => r.commit === e.commit && r.attempt === a.key)?.reject !== true,
+        "Outstanding rejection",
+      );
+      t.decisions.push(e);
+      t.state = "accepted";
+      break;
+    case "pause":
+    case "halt":
+      s.phase = e.op;
+      break;
+    case "resume":
+      check(str(e.reason), "Record explicit resume");
+      s.phase = "open";
+      break;
+    case "close":
+      check(
+        occupancy(s) === 1 + s.external && str(e.reason),
+        "Reconcile live attempts and record handoff",
+      );
+      s.phase = "closed";
+      break;
+    case "note":
+      check(str(e.reason), "Missing note");
+      break;
+    default:
+      throw Error("Unknown event");
+  }
+  invalidate(s);
+  s.history.push({ key: e.key, at: new Date().toISOString(), payload: JSON.stringify(e) });
+  s.revision++;
+  return true;
 }
