@@ -1,3 +1,4 @@
+import { hash } from "./files.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 
 function check(ok, message) {
@@ -72,12 +73,19 @@ function assignments(s, tasks) {
 export function propose(s, e) {
   check(s.phase === "open", "Resume before proposing");
   check(text(e.key) && e.key !== s.proposal?.key, "Supply a new proposal key");
-  s.proposal = { key: e.key, status: "pending", tasks: assignments(s, e.tasks) };
+  const tasks = assignments(s, e.tasks);
+  s.proposal = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
 }
 
 export function decideProposal(s, e) {
   const p = s.proposal;
   check(p?.status === "pending" && e.proposal === p.key, "Stale or missing pending proposal");
+  const digest = hash(JSON.stringify(p.tasks));
+  check(
+    (p.digest === undefined || p.digest === digest) &&
+      (e.proposalDigest === undefined || e.proposalDigest === digest),
+    "Proposal contents changed",
+  );
   check(["approve", "reject"].includes(e.op) && text(e.reason), "Record explicit owner decision");
   check(e.tasks === undefined, "Amend tasks with a new proposal");
   if (e.op === "approve") {

@@ -3,7 +3,16 @@ import fs from "node:fs";
 import { selectModel } from "./selection.mjs";
 import { captureDelivery, deliveryReport } from "./delivery.mjs";
 import { healthReport, sessionReport, checkout } from "./reports.mjs";
-import { project, safe, read, atomic, locked, memory, requireThat as check } from "./files.mjs";
+import {
+  hash,
+  project,
+  safe,
+  read,
+  atomic,
+  locked,
+  memory,
+  requireThat as check,
+} from "./files.mjs";
 import { apply, start, current, occupancy, route } from "./policy.mjs";
 
 function board(s) {
@@ -88,7 +97,16 @@ function board(s) {
         "Worker ancestry " +
           (integrated ? "verified" : "unverified") +
           " | destination " +
-          (pushed ? "verified" : "unverified") +
+          (pushed
+            ? snapshot.destination.repo +
+              " @ " +
+              snapshot.destination.branch +
+              " " +
+              snapshot.destination.head +
+              " verified"
+            : "unverified") +
+          " | captured " +
+          snapshot.capturedAt +
           " | installation unverified",
       );
     }
@@ -110,7 +128,12 @@ function board(s) {
                   : " rejected"
                 : " advisory"
               : "") +
-          (e.commit === t.commit && e.attempt === a?.key && t.state !== "stale" ? "" : " (stale)") +
+          (e.commit === t.commit &&
+          (e.attempt === a?.key || (e.reject && !t.resolved?.includes(e.key))) &&
+          !t.stale &&
+          t.state !== "stale"
+            ? ""
+            : " (stale)") +
           ": " +
           (e.reason ?? e.proof),
       );
@@ -121,6 +144,30 @@ function board(s) {
     if (e.reason) out.push("- " + e.op + ": " + e.reason);
   }
   return out.join("\n") + "\n";
+}
+
+// Stock T3 streams only the first MiB of a project file. Keep board.json authoritative
+// and bind any continuation pages to that exact text, including across interrupted writes.
+function serializeBoard(root, state) {
+  delete state.pageHash;
+  const body = JSON.stringify(state, null, 2) + "\n";
+  const size = 1024 * 1024;
+  if (Buffer.byteLength(body) <= size) return body;
+  const text = '{"pageHash":"' + hash(body) + '",' + body.slice(1);
+  const bytes = Buffer.from(text);
+  check(bytes.length <= 8 * size, "Board exceeds recovery limit of 8 MiB");
+  for (let start = 0, page = 0; start < bytes.length; page++) {
+    let end = Math.min(start + size, bytes.length);
+    while ((bytes[end] & 0xc0) === 0x80) end--;
+    if (page) {
+      const path = safe(root, ".teamlead/v2/board-" + page + ".txt");
+      const content = bytes.toString("utf8", start, end);
+      const old = read(path);
+      if (old !== content) atomic(path, old, content);
+    }
+    start = end;
+  }
+  return text;
 }
 
 function run() {
@@ -183,21 +230,21 @@ function run() {
       }
       apply(s, e, {
         catalog,
-        captureDelivery,
+        captureDelivery: (input) => captureDelivery({ ...input, primaryRepo: p.root }),
         verifyBase(assignment) {
           if (assignment.host !== s.environment || assignment.role === "review") return;
           const git = checkout(p.root);
           check(
-            fs.realpathSync(assignment.repository) === fs.realpathSync(p.root) &&
+            fs.existsSync(assignment.repository) &&
+              fs.realpathSync(assignment.repository) === fs.realpathSync(p.root) &&
               git.branch === assignment.branch &&
               git.head === assignment.base,
-            "Dispatch checkout changed. Propose the new base for approval.",
+            "Dispatch checkout changed. Propose the new base for approval. Replace started tasks using new IDs.",
           );
         },
       });
     }
-    const out = JSON.stringify(s, null, 2) + "\n";
-    check(Buffer.byteLength(out) <= 8 * 1024 * 1024, "Board exceeds recovery limit of 8 MiB");
+    const out = serializeBoard(p.root, s);
     if (out !== old) atomic(file, old, out);
     const marker = safe(p.root, ".teamlead/v2/revision.txt");
     const stamp = s.history[0].at + "/" + s.revision;

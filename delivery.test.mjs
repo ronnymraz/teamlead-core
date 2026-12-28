@@ -274,3 +274,16 @@ test("reports only the current task, attempt and commit, even across retries at 
   assert.equal(report({ id: "pending", state: "planned" }).worker.commit, null);
   assert.deepEqual(deliveryReport(null), { tasks: [] });
 });
+
+test("unresolved objections follow the same commit through retries, checks do not", (t) => {
+  const repo = fixture(t)("work");
+  const commit = record(repo, "file");
+  const snapshot = captureDelivery({ commit, workerRepo: repo, integrationRepo: repo });
+  const entry = task(snapshot);
+  entry.resolved = [];
+  entry.attempts.push({ ...entry.attempts[0], key: "next" });
+  const result = report(entry);
+  assert.equal(result.reviews[0].reject, true);
+  assert.deepEqual(result.checks, []);
+  assert.equal(report(task(snapshot)).integrated, null);
+});

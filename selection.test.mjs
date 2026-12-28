@@ -270,3 +270,18 @@ test("a first-pass acceptance outweighs an equally experienced corrected result"
   assert.equal(result.target.model, "gpt-5.6-sol");
   assert.ok(result.alternatives.some((a) => a.why.includes("after corrections")));
 });
+
+test("unrelated historical upgrades cannot crowd out the selected model's successor", () => {
+  const names = ["alpha", "beta", "gamma"];
+  const { target, alternatives } = pick({
+    catalog: catalog(
+      provider("claudeAgent", [...names.map((n) => model(n + "-5-6")), ...claude().models]),
+    ),
+    history: [
+      ...names.map((n) => outcome(n + "-5-5", "rejected", { role: "review" })),
+      outcome("claude-opus-5-5"),
+    ],
+  });
+  assert.equal(target.model, "claude-opus-5-5");
+  assert.equal(alternatives[0].target.model, "claude-opus-5-6");
+});

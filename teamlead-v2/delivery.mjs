@@ -51,6 +51,7 @@ function git(repo, args, optional = false) {
       stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf8",
       timeout: 15000,
+      maxBuffer: 32 * 1024 * 1024,
     },
   );
   if (!error && status === 0) return stdout.replace(/\n$/, "");
@@ -84,6 +85,9 @@ function clean(repo) {
     "--no-renames",
     "--untracked-files=normal",
     "--ignore-submodules=dirty",
+    "--",
+    ".",
+    ":(exclude).teamlead",
   ]);
   if (changes) return false;
   return git(repo, ["ls-files", "--", ".gitmodules"]) ? null : true;
@@ -154,15 +158,19 @@ export function captureDelivery({
   integrationCommit,
   destinationRepo,
   destinationBranch,
+  primaryRepo,
 }) {
   if (!sha(commit)) throw Error("Supply the full worker commit");
   if (destinationBranch !== undefined && destinationRepo === undefined)
     throw Error("Supply a local bare destination root");
   const worker = workerRepo === undefined ? null : checkout(workerRepo, commit);
   const integration = checkout(integrationRepo, integrationCommit);
-  integration.containsWorker = hasCommit(integration.repo, commit)
-    ? contains(integration.repo, integration.commit, commit)
-    : null;
+  const workerOnly =
+    worker?.repo === integration.repo && (!primaryRepo || root(primaryRepo) !== integration.repo);
+  integration.containsWorker =
+    !workerOnly && hasCommit(integration.repo, commit)
+      ? contains(integration.repo, integration.commit, commit)
+      : null;
   const target =
     destinationRepo === undefined
       ? null
@@ -218,7 +226,15 @@ function summarize(task) {
       .filter(current)
       .map(({ key, pass, proof }) => ({ key, pass, proof })),
     reviews: (task.reviews ?? [])
-      .filter(current)
+      .filter(
+        (r) =>
+          current(r) ||
+          (fresh &&
+            r.id === task.id &&
+            r.commit === commit &&
+            r.reject &&
+            !task.resolved?.includes(r.key)),
+      )
       .map(({ key, reviewer, reject, findings, proof }) => ({
         key,
         reviewer,

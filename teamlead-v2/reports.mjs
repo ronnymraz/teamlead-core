@@ -81,8 +81,17 @@ export function sessionReport(project, board, thread, mode) {
             t.snapshot.integration.commit +
             " / worker ancestry " +
             (t.integrated ? "verified" : "unverified") +
-            " / published " +
-            (t.pushed ? "verified" : "unknown") +
+            " / captured " +
+            t.snapshot.capturedAt +
+            " / destination " +
+            (t.pushed
+              ? t.snapshot.destination.repo +
+                " @ " +
+                t.snapshot.destination.branch +
+                " " +
+                t.snapshot.destination.head +
+                " verified"
+              : "unverified") +
             " / installation unknown"
           : "";
         return "- " + t.id + " (" + t.state + ")" + worker + integration;
@@ -101,6 +110,7 @@ export function sessionReport(project, board, thread, mode) {
                 id,
                 capturedAt: snapshot.capturedAt,
                 integration: snapshot.integration,
+                destination: snapshot.destination,
                 integrated,
                 pushed,
                 installed,

@@ -787,7 +787,11 @@ test("a session requires a separate decision and fresh catalog, then reports onl
   send("propose", { tasks, catalog });
   assert.throws(() => send("reserve", reserve), /approved/);
   assert.throws(() => send("approve", { ...approval, proposal: "wrong" }), /Stale/);
-  send("approve", approval);
+  assert.throws(
+    () => send("approve", { ...approval, proposalDigest: "wrong" }),
+    /contents changed/,
+  );
+  send("approve", { ...approval, proposalDigest: run("show").proposal.digest });
   assert.throws(() => send("reserve", { ...reserve, catalog: { providers: [] } }), /unavailable/);
   assert.throws(() => send("reserve", { ...reserve, base: newSha }), /differs/);
   git("branch", "-m", "moved-after-approval");
@@ -811,6 +815,7 @@ test("a session requires a separate decision and fresh catalog, then reports onl
   assert.equal(run("event", replay).revision, rev);
   const delivery = run("delivery").tasks[0];
   assert.equal(delivery.integrated, true);
+  assert.equal(delivery.snapshot.integration.clean, true);
   assert.equal(delivery.snapshot.worker.commit, base);
   assert.equal(delivery.pushed, null);
   assert.equal(delivery.installed, null);
@@ -824,4 +829,13 @@ test("a session requires a separate decision and fresh catalog, then reports onl
   );
   send("change", { ...result, commit: newSha });
   assert.equal(run("delivery").tasks[0].snapshot, null);
+  send("note", { reason: "🧩".repeat(270000) });
+  const path = join(cwd, ".teamlead/v2");
+  const bytes = fs.readFileSync(join(path, "board.json"));
+  const prefix = new TextDecoder().decode(bytes.subarray(0, 1024 * 1024), { stream: true });
+  assert.equal(prefix + fs.readFileSync(join(path, "board-1.txt"), "utf8"), bytes.toString());
+  assert.match(
+    JSON.parse(prefix + fs.readFileSync(join(path, "board-1.txt"), "utf8")).pageHash,
+    /^[a-f0-9]{64}$/,
+  );
 });

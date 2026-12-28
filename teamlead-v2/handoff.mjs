@@ -1,6 +1,8 @@
 import { active } from "./policy.mjs";
 
 const decisionOps = new Set([
+  "approve",
+  "reject",
   "permission",
   "extend",
   "resolve",
@@ -174,6 +176,10 @@ function nextActions({
       `Stop here. Return to the owning T3 thread ${board.lead} and verify the project and environment.`,
     ];
   const actions = ["Verify the T3 project and environment against the board."];
+  if (board.proposalStatus === "pending")
+    actions.push("Wait for the owner to decide the current proposal.");
+  if (board.proposalStatus === "rejected")
+    actions.push("Propose the remaining queue again before any dispatch.");
   if (board.phase !== "open")
     actions.push("Keep scheduling suspended pending explicit owner resume.");
   if (reconcile.length)
@@ -206,6 +212,7 @@ export function handoff({ board, notes = [], git, thread }) {
       phase: identifier(board.phase),
       revision: Number.isSafeInteger(board.revision) ? board.revision : null,
       goal: brief(board.goal, 300),
+      ...(board.proposal && { proposalStatus: board.proposal.status }),
       threadMatches: thread ? thread === board.lead : null,
     },
     git: { head: identifier(git.head), branch: identifier(git.branch), dirty: git.dirty },

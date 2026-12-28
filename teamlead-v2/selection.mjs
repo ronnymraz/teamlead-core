@@ -344,7 +344,9 @@ export function selectModel({
     if (!chosen && c.model.id === wanted.model) return 1;
     // An upgrade does not lead when it would cost a review its independence.
     const keepsIndependence = independence(c.provider) >= independence((chosen ?? c).provider);
-    return predecessor(c) && keepsIndependence ? 2 : 3;
+    if (!keepsIndependence || !predecessor(c)) return 3;
+    const reference = wanted.model ?? chosen?.model.id;
+    return reference && isNewer(c.model.id, reference) ? 1 : 2;
   };
   const alternatives = ranked
     .filter((c) => waiting || c !== chosen)
