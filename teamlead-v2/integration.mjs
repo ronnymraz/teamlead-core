@@ -186,8 +186,16 @@ export function integrationStatus(board, id) {
       "Address failed checks and objections in one changed result, then recheck and review it.",
     );
   }
-  if (t.assignment?.role === "review")
-    return result("record", "Record the verdict against the exact implementation attempt.");
+  if (t.assignment?.role === "review") {
+    const recorded = t.deps.some((id) =>
+      find(board, id)?.reviews.some(
+        (event) => event.reviewerAttempt === a.key && independentReview(board, event),
+      ),
+    );
+    return recorded
+      ? result("recorded", "The verified verdict is recorded on the implementation.")
+      : result("record", "Record the verdict against the exact implementation attempt.");
+  }
   if (checkEvent?.pass !== true || !text(checkEvent.proof))
     return result("check", "Run the required checks on this exact result and record proof.");
   if (!localAccepted) return result("accept", "Record local acceptance to unlock dependencies.");

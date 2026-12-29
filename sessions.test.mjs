@@ -119,8 +119,8 @@ test("legacy and new leads with identical keys and task IDs recover independentl
   assert.deepEqual(index, {
     version: 2,
     sessions: [
-      { id: "legacy", ...alpha },
-      { id, ...beta },
+      { id: "legacy", ...alpha, phase: "pause" },
+      { id, ...beta, phase: "open" },
     ],
   });
   assert.deepEqual(
@@ -279,6 +279,8 @@ test("a closed binding stays inspectable without blocking the new lead", (t) => 
   assert.match(recover(alpha).content[0].text, /Phase open/);
   send(replacement, 1, "close", { reason: "done" });
   assert.throws(() => get(alpha, "show"), /Ambiguous/);
+  assert.match(recover(alpha).content[0].text, /No active/);
+  assert.equal(hook(alpha), undefined);
 });
 
 test("a broken peer cannot prevent a targeted halt or permit a new reservation", (t) => {
@@ -296,6 +298,11 @@ test("a broken peer cannot prevent a targeted halt or permit a new reservation",
   assert.match(recover(beta).content[0].text, /Phase halt/);
   assert.match(recover(alpha).content[0].text, /Cannot verify/);
   assert.equal(send(beta, 4, "close", { reason: "owner" }).phase, "closed");
+  const listing = get(beta, "sessions");
+  assert.equal(listing.find((entry) => entry.id === id).phase, "closed");
+  assert.match(listing.find((entry) => entry.id === "legacy").error, /board.json/);
   assert.equal(read("board.json"), "torn");
-  assert.equal(read("sessions.json"), before);
+  const expected = JSON.parse(before);
+  expected.sessions.find((entry) => entry.id === id).phase = "closed";
+  assert.deepEqual(JSON.parse(read("sessions.json")), expected);
 });

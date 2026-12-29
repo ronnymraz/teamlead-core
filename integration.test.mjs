@@ -88,9 +88,10 @@ test("local acceptance unlocks reviewer dispatch without implying independent re
   assert.equal(status().ready, false);
   worker.reviews.push({ ...verdict, reviewerAttempt: undefined });
   assert.equal(status().ready, false);
+  assert.equal(integrationStatus(board, "R").action, "record");
   worker.reviews.push(verdict);
   assert.equal(status().action, "preflight");
-  assert.equal(integrationStatus(board, "R").action, "record");
+  assert.equal(integrationStatus(board, "R").action, "recorded");
   assert.equal(status().review, verdict.key);
   const b = reviewer.attempts[0];
   b.remoteChild = { environmentId: "remote", threadId: b.childThreadId };

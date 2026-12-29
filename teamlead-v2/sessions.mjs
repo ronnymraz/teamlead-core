@@ -60,21 +60,24 @@ function local(root, project) {
 
 // Only board.json commits state. A crash can leave an empty directory or stale
 // dashboard metadata. Discover the files directly, including pre-index boards.
-export function* sessions(root, thread) {
+export function* sessions(root, thread, onError) {
   const skip = otherLeads(root, thread);
   const path = safe(root, base + "/sessions");
   const names = fs.existsSync(path) ? fs.readdirSync(path).sort() : [];
   const seen = new Set();
   for (const id of [legacy, ...names.filter(isId)]) {
     if (id !== legacy && skip.has(id)) continue;
+    const file = sessionFile(root, id, "board.json");
     let entry;
     try {
-      entry = readEntry(root, id);
+      entry = parseEntry(file, id);
     } catch (error) {
       // A readable legacy board always outranks the index. Only thread-scoped
       // recovery can bypass a broken one identified as a different lead.
       if (id === legacy && skip.has(id)) continue;
-      throw error;
+      if (!onError) throw error;
+      onError(id, error);
+      continue;
     }
     if (!entry) continue;
     const key = bindingId(entry.state);
@@ -85,7 +88,10 @@ export function* sessions(root, thread) {
 }
 
 function readEntry(root, id) {
-  const file = sessionFile(root, id, "board.json");
+  return parseEntry(sessionFile(root, id, "board.json"), id);
+}
+
+function parseEntry(file, id) {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return;
   check(stat.isFile() && stat.size <= 8 * size, "Invalid board file");
@@ -134,6 +140,7 @@ export function selectBoard(root, thread, id, strict = true) {
     }
     (state.phase === "closed" ? closed : live).push(state);
   }
+  if (!strict && !live.length && closed.length > 1) return;
   const matches = live.length ? live : closed;
   check(
     !strict || !moved || matches.length,
@@ -145,16 +152,15 @@ export function selectBoard(root, thread, id, strict = true) {
 }
 
 function location(id, state) {
-  return { id, ...binding(state) };
+  return { id, ...binding(state), phase: state.phase };
 }
 
 export function listSessions(root) {
-  return Array.from(sessions(root), ({ id, state }) => ({
-    ...location(id, state),
-    session: state.history[0].at,
-    phase: state.phase,
-    revision: state.revision,
-  }));
+  const rows = [];
+  const unavailable = (id, error) => rows.push({ id, error: error.message });
+  for (const { id, state } of sessions(root, undefined, unavailable))
+    rows.push({ ...location(id, state), session: state.history[0].at, revision: state.revision });
+  return rows;
 }
 
 // Called under the project writer lock. Keep the first binding in place
@@ -179,8 +185,7 @@ export function writer(root, event, { includePeers, targetOnly }) {
   const id = existing?.id ?? (rows.length ? key : legacy);
   if (!existing) rows.push(location(id, event));
   rows.sort((a, b) => (a.id === legacy ? -1 : b.id === legacy ? 1 : a.id.localeCompare(b.id)));
-  const index = JSON.stringify({ version: 2, sessions: rows }) + "\n";
-  check(Buffer.byteLength(index) <= indexLimit, "Session index exceeds 256 KiB");
+  const oldPhase = existing?.state.phase;
   return {
     id,
     state: existing?.state,
@@ -198,13 +203,38 @@ export function writer(root, event, { includePeers, targetOnly }) {
       }
       // Publish the location and invalidate the old marker before the commit.
       // An interrupted write can never leave a new board behind an old stamp.
-      if (!targetOnly) update(safe(root, base + "/sessions.json"), index);
+      if (!targetOnly) {
+        rows.find((row) => row.id === id).phase = state.phase;
+        const index = JSON.stringify({ version: 2, sessions: rows }) + "\n";
+        check(Buffer.byteLength(index) <= indexLimit, "Session index exceeds 256 KiB");
+        update(safe(root, base + "/sessions.json"), index);
+      }
       update(file("revision.txt"), state.history[0].at + "/" + state.revision);
       writePages(file, output);
       if (output !== old) atomic(file("board.json"), old, output);
+      if (targetOnly && oldPhase !== state.phase) updatePhaseHint(root, id, state);
       update(file("BOARD.md"), markdown);
     },
   };
+}
+
+// A phase hint is for display only. A damaged index must never block a stop.
+function updatePhaseHint(root, id, state) {
+  try {
+    const file = safe(root, base + "/sessions.json");
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size > indexLimit) return;
+    const old = read(file);
+    const index = JSON.parse(old);
+    if (index?.version !== 2 || !Array.isArray(index.sessions)) return;
+    const row = index.sessions.find((item) => item?.id === id);
+    if (!row || bindingId(row) !== bindingId(state)) return;
+    row.phase = state.phase;
+    const next = JSON.stringify(index) + "\n";
+    if (Buffer.byteLength(next) <= indexLimit) atomic(file, old, next);
+  } catch {
+    // The next full board write rebuilds the index.
+  }
 }
 
 function update(file, content) {
