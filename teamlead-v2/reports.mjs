@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { memoryCommand } from "./memory.mjs";
 import { memory, requireThat as check } from "./files.mjs";
 import { memoryHealth } from "./health.mjs";
 import { deliveryReport } from "./delivery.mjs";
@@ -94,7 +95,8 @@ export function sessionReport(project, board, thread, mode) {
                 t.snapshot.destination.head +
                 " verified"
               : "unverified") +
-            " / installation unknown"
+            (t.installed ? " / installation verified" : " / installation unknown") +
+            (t.running ? " / reload verified" : "")
           : "";
         return "- " + t.id + " (" + t.state + ")" + worker + integration;
       }),
@@ -102,10 +104,17 @@ export function sessionReport(project, board, thread, mode) {
   }
   const entries = notes(project);
   const health = memoryHealth(entries);
+  let incidentStatus;
+  try {
+    incidentStatus = memoryCommand(project, "status");
+  } catch {
+    // Losing access to incident evidence must not hide cancellation or recovery state.
+  }
   return {
-    ...handoff({ board, notes: entries, git, thread }),
+    ...handoff({ board, notes: entries, git, thread, incidentStatus }),
+    ...(!incidentStatus && {incidents:{unavailable:true, reason:"Check the memory lock and run memory incident list before using incident evidence."}}),
     deliveries: deliveryReport(board).tasks.flatMap(
-      ({ id, snapshot, integrated, pushed, installed }) =>
+      ({ id, snapshot, integrated, transferred, pushed, installed, running }) =>
         snapshot
           ? [
               {
@@ -116,6 +125,8 @@ export function sessionReport(project, board, thread, mode) {
                 integrated,
                 pushed,
                 installed,
+                transferred,
+                running,
               },
             ]
           : [],

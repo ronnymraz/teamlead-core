@@ -1,7 +1,7 @@
-import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { devNull } from "node:os";
-import { isAbsolute } from "node:path";
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { hash, requireThat as check } from "./files.mjs";
+import { git as localGit, verifyTransfer } from "./integration.mjs";
 
 const sha = (s) => typeof s === "string" && /^[a-f0-9]{40}$/.test(s);
 const local = (s) =>
@@ -22,42 +22,7 @@ function root(path) {
   throw Error("Supply an explicit local repository root");
 }
 
-// Ignore inherited repository selectors, replacement history and user Git configuration.
-// Even a read can otherwise fetch objects from a partial clone or refresh the index.
-function git(repo, args, optional = false) {
-  const { status, stdout, error } = spawnSync(
-    "git",
-    [
-      "--no-optional-locks",
-      "--no-replace-objects",
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "core.untrackedCache=false",
-      ...args,
-    ],
-    {
-      cwd: repo,
-      env: {
-        PATH: process.env.PATH,
-        SystemRoot: process.env.SystemRoot,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: devNull,
-        GIT_GRAFT_FILE: devNull,
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_ALLOW_PROTOCOL: "",
-        GIT_NO_LAZY_FETCH: "1",
-      },
-      stdio: ["ignore", "pipe", "ignore"],
-      encoding: "utf8",
-      timeout: 15000,
-      maxBuffer: 32 * 1024 * 1024,
-    },
-  );
-  if (!error && status === 0) return stdout.replace(/\n$/, "");
-  if (optional && !error && status === 1) return null;
-  throw Error("Cannot verify local Git evidence (" + args[0] + ")");
-}
+const git = (repo, args, optional = false) => localGit(repo, args, { allowOne: optional });
 
 function hasCommit(repo, commit) {
   return git(repo, ["rev-parse", "--verify", "--quiet", commit + "^{commit}"], true) === commit;
@@ -151,6 +116,19 @@ function destination(path, branch, commit) {
   return { repo, branch, head, containsIntegration };
 }
 
+function separateInstallation(path, worker, integration) {
+  return (
+    local(path) &&
+    isAbsolute(path) &&
+    [worker, integration].every((checkout) => {
+      if (!checkout) return true;
+      const fold = (value) => value.normalize("NFD").toLowerCase();
+      const fromRoot = relative(fold(checkout.repo), fold(path));
+      return isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(".." + sep);
+    })
+  );
+}
+
 export function captureDelivery({
   commit,
   workerRepo,
@@ -159,6 +137,10 @@ export function captureDelivery({
   destinationRepo,
   destinationBranch,
   primaryRepo,
+  assignedBase,
+  transfer,
+  installation,
+  runtime,
 }) {
   if (!sha(commit)) throw Error("Supply the full worker commit");
   if (destinationBranch !== undefined && destinationRepo === undefined)
@@ -175,7 +157,22 @@ export function captureDelivery({
     destinationRepo === undefined
       ? null
       : destination(destinationRepo, destinationBranch ?? integration.branch, integration.commit);
-  return { capturedAt: new Date().toISOString(), commit, worker, integration, destination: target };
+  const snapshot = { commit, worker, integration, destination: target };
+  if (transfer !== undefined) {
+    check(
+      sha(assignedBase) && transfer?.base === assignedBase,
+      "Transfer differs from assigned base",
+    );
+    snapshot.transfer = verifyTransfer(worker, integration, transfer);
+  }
+  if (installation !== undefined) {
+    check(
+      separateInstallation(installation.root, worker, integration),
+      "Supply an installation separate from the checkout",
+    );
+    snapshot.installation = verifyInstallation(integration.commit, installation, runtime);
+  } else check(runtime === undefined, "Verify installed files before reporting runtime evidence");
+  return { capturedAt: new Date().toISOString(), ...snapshot };
 }
 
 // Reports never reopen a saved path. Only the CLI capture can establish Git evidence.
@@ -222,6 +219,32 @@ function summarize(task) {
       ? recorded(task.delivery.snapshot, commit)
       : null;
   const integrated = snapshot?.integration.containsWorker === true ? true : null;
+  const transfer = snapshot?.transfer;
+  const transferred =
+    transfer &&
+    snapshot.worker &&
+    snapshot.worker.repo !== snapshot.integration.repo &&
+    transfer.commit === snapshot.integration.commit &&
+    sha(transfer.base) &&
+    transfer.base === a.base &&
+    (!task.assignment || task.assignment.base === a.base) &&
+    sha(transfer.expectedHead) &&
+    sha(transfer.tree) &&
+    sha(transfer.actualTree)
+      ? transfer.tree === transfer.actualTree
+      : null;
+  const observed = snapshot?.installation;
+  const linked = integrated || transferred === true;
+  const installed =
+    linked &&
+    observed?.commit === snapshot.integration.commit &&
+    digest(observed.manifestDigest) &&
+    separateInstallation(observed.root, snapshot.worker, snapshot.integration) &&
+    Number.isSafeInteger(observed.fileCount) &&
+    observed.fileCount > 0 &&
+    typeof observed.matches === "boolean"
+      ? observed.matches
+      : null;
   return {
     id: task.id,
     state: task.state,
@@ -250,11 +273,104 @@ function summarize(task) {
       })),
     snapshot,
     integrated,
-    pushed: integrated && snapshot.destination?.containsIntegration === true ? true : null,
-    installed: null,
+    transferred,
+    pushed: linked && snapshot.destination?.containsIntegration === true ? true : null,
+    installed,
+    running: installed ? runtimeMatch(observed, observed.runtime) : null,
   };
 }
 
 export function deliveryReport(board) {
   return { tasks: (board?.tasks ?? []).map(summarize) };
+}
+
+const digest = (s) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+
+// The trusted release manifest comes from packaging, independently of the observed
+// installation. Never run the installed code or open paths from a saved manifest.
+export function manifestDigest(files) {
+  check(files && typeof files === "object" && !Array.isArray(files), "Supply a release manifest");
+  const names = Object.keys(files).sort();
+  check(
+    names.length &&
+      names.every(
+        (name) =>
+          name
+            .split("/")
+            .every(
+              (part) => part && part !== "." && part !== ".." && !/[\\:\x00-\x1f]/.test(part),
+            ) && digest(files[name]),
+      ),
+    "Invalid release manifest",
+  );
+  return hash(JSON.stringify(names.map((name) => [name, files[name]])));
+}
+
+function runtimeMatch(installation, runtime) {
+  if (
+    !runtime ||
+    typeof runtime.proof !== "string" ||
+    !runtime.proof.trim() ||
+    !sha(runtime.commit) ||
+    !digest(runtime.manifestDigest) ||
+    !local(runtime.root) ||
+    !isAbsolute(runtime.root) ||
+    typeof runtime.reloaded !== "boolean"
+  )
+    return null;
+  return (
+    runtime.reloaded &&
+    runtime.commit === installation.commit &&
+    runtime.manifestDigest === installation.manifestDigest &&
+    runtime.root === installation.root
+  );
+}
+
+export function verifyInstallation(commit, { root: directory, commit: release, files }, runtime) {
+  check(sha(commit) && release === commit, "Manifest must match the exact integration commit");
+  const expected = manifestDigest(files);
+  check(
+    local(directory) &&
+      isAbsolute(directory) &&
+      root(directory) === directory &&
+      lstatSync(directory).isDirectory(),
+    "Supply the canonical installed directory",
+  );
+  const remaining = new Set(Object.keys(files));
+  const directories = new Set();
+  for (const name of remaining) {
+    let prefix = "";
+    for (const part of name.split("/").slice(0, -1)) {
+      prefix += part + "/";
+      directories.add(prefix);
+    }
+  }
+  function matches(dir, prefix) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      const name = prefix + entry.name;
+      if (entry.isDirectory()) {
+        if (!directories.has(name + "/") || !matches(path, name + "/")) return false;
+      } else if (
+        !entry.isFile() ||
+        !remaining.delete(name) ||
+        hash(readFileSync(path)) !== files[name]
+      )
+        return false;
+    }
+    return true;
+  }
+  const observed = {
+    root: directory,
+    commit,
+    manifestDigest: expected,
+    fileCount: Object.keys(files).length,
+    matches: matches(directory, "") && remaining.size === 0,
+    runtime: null,
+  };
+  if (runtimeMatch(observed, runtime) !== null) {
+    const { root, commit, manifestDigest, reloaded, proof } = runtime;
+    observed.runtime = { root, commit, manifestDigest, reloaded, proof };
+  }
+  return observed;
 }

@@ -8,11 +8,18 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
-import { captureDelivery, deliveryReport } from "./teamlead-v2/delivery.mjs";
+import { hash } from "./teamlead-v2/files.mjs";
+import {
+  captureDelivery,
+  deliveryReport,
+  manifestDigest,
+  verifyInstallation,
+} from "./teamlead-v2/delivery.mjs";
 
 function git(cwd, ...args) {
   return execFileSync(
@@ -58,7 +65,9 @@ function task(snapshot) {
     id: "W4",
     state: "accepted",
     commit,
-    attempts: [{ key: "run", branch: "feature", commit, state: "completed" }],
+    attempts: [
+      { key: "run", branch: "feature", commit, base: snapshot.transfer?.base, state: "completed" },
+    ],
     checks: [{ ...binding, key: "test", pass: true, proof: "12 tests passed" }],
     reviews: [
       {
@@ -286,4 +295,165 @@ test("unresolved objections follow the same commit through retries, checks do no
   assert.equal(result.reviews[0].reject, true);
   assert.deepEqual(result.checks, []);
   assert.equal(report(task(snapshot)).integrated, null);
+});
+
+test("only the exact single-parent transfer tree links a separate history to the worker", (t) => {
+  const init = fixture(t);
+  const workerRepo = init("worker");
+  const base = record(workerRepo, "original");
+  const commit = record(workerRepo, "addition");
+  const integrationRepo = init("integration");
+  const expectedHead = record(integrationRepo, "unrelated");
+  const integrationCommit = record(integrationRepo, "addition");
+  const options = { workerRepo, integrationRepo, commit, integrationCommit, assignedBase: base };
+  assert.equal(report(task(captureDelivery(options))).transferred, null);
+  const transfer = { base, expectedHead };
+  const exact = report(task(captureDelivery({ ...options, transfer })));
+  assert.equal(exact.integrated, null);
+  assert.equal(exact.transferred, true);
+  assert.equal(exact.snapshot.transfer.commit, integrationCommit);
+  assert.equal(exact.installed, null);
+  assert.throws(
+    () => captureDelivery({ ...options, transfer: { base, expectedHead: base } }),
+    /parent/,
+  );
+  const other = init("wrong");
+  const parent = record(other, "separate");
+  const wrong = record(other, "other");
+  const mismatch = captureDelivery({
+    ...options,
+    integrationRepo: other,
+    integrationCommit: wrong,
+    transfer: { base, expectedHead: parent },
+  });
+  assert.equal(report(task(mismatch)).transferred, false);
+  assert.equal(report(task(mismatch)).integrated, null);
+});
+
+test("a build, installed manifest and observed runtime reload are separate evidence", (t) => {
+  const integrationRepo = fixture(t)("release");
+  const commit = record(integrationRepo, "code");
+  const root = join(integrationRepo, "..", "installed");
+  mkdirSync(root);
+  const files = { code: hash("code") };
+  const installation = { root, commit, files };
+  const runtime = {
+    root,
+    commit,
+    manifestDigest: manifestDigest(files),
+    reloaded: true,
+    proof: "provider reload observed",
+  };
+  const capture = (extra = {}) =>
+    report(task(captureDelivery({ integrationRepo, commit, ...extra })));
+  assert.equal(capture().running, null);
+  assert.equal(capture().installed, null);
+  assert.throws(() => capture({ runtime }), /installed/);
+  assert.equal(capture({ installation, runtime }).installed, false);
+  writeFileSync(join(root, "code"), "code");
+  const installed = capture({ installation });
+  assert.equal(installed.installed, true);
+  assert.equal(installed.running, null);
+  for (const patch of [
+    { commit: "a".repeat(40) },
+    { manifestDigest: "b".repeat(64) },
+    { root: integrationRepo },
+    { reloaded: false },
+  ]) {
+    const stale = capture({ installation, runtime: { ...runtime, ...patch } });
+    assert.equal(stale.installed, true);
+    assert.equal(stale.running, false);
+  }
+  assert.equal(capture({ installation, runtime: { ...runtime, proof: "" } }).running, null);
+  const verified = capture({ installation, runtime });
+  assert.equal(verified.running, true);
+  assert.equal(verified.pushed, null);
+  writeFileSync(join(root, "code"), "different");
+  const edited = capture({ installation, runtime });
+  assert.equal(edited.installed, false);
+  assert.equal(edited.running, null);
+  rmSync(root, { recursive: true });
+  assert.equal(report(task(verified.snapshot)).running, true);
+});
+
+test("installation checks refuse empty, stale, escaping or symlinked manifests and extra files", (t) => {
+  const repo = fixture(t)("source");
+  const commit = record(repo, "code");
+  const root = join(repo, "..", "install");
+  mkdirSync(root);
+  const files = { code: hash("code") };
+  mkdirSync(join(repo, "dist"));
+  writeFileSync(join(repo, "dist", "code"), "code");
+  const alias = join(repo, "..", "SOURCE", "dist");
+  assert.throws(
+    () =>
+      captureDelivery({
+        integrationRepo: repo,
+        commit,
+        installation: { root: alias, files, commit },
+      }),
+    /separate/,
+  );
+  const verify = (patch = {}) => verifyInstallation(commit, { root, commit, files, ...patch });
+  for (const patch of [
+    { commit: "b".repeat(40) },
+    { files: {} },
+    { files: { code: "unknown" } },
+    { files: { "../source/code": hash("code") } },
+    { root: "." },
+  ])
+    assert.throws(() => verify(patch));
+  symlinkSync(join(repo, "code"), join(root, "code"));
+  assert.equal(verify().matches, false);
+  rmSync(join(root, "code"));
+  writeFileSync(join(root, "code"), "code");
+  writeFileSync(join(root, "other"), "extra");
+  assert.equal(verify().matches, false);
+  assert.throws(
+    () =>
+      captureDelivery({
+        integrationRepo: repo,
+        commit,
+        installation: { root: repo, files, commit },
+      }),
+    /separate/,
+  );
+});
+
+test("a partial transfer cannot be linked by moving the assigned base", (t) => {
+  const init = fixture(t);
+  const workerRepo = init("worker");
+  const assignedBase = record(workerRepo, "base");
+  const intermediate = record(workerRepo, "missing");
+  const commit = record(workerRepo, "last");
+  const integrationRepo = init("integration");
+  const expectedHead = record(integrationRepo, "independent");
+  const integrationCommit = record(integrationRepo, "last");
+  const transfer = { base: intermediate, expectedHead };
+  const options = { workerRepo, integrationRepo, commit, integrationCommit, transfer };
+  const snapshot = captureDelivery({ ...options, assignedBase: intermediate });
+  const work = task(snapshot);
+  work.attempts[0].base = assignedBase;
+  assert.equal(report(work).transferred, null);
+  assert.throws(() => captureDelivery({ ...options, assignedBase }), /assigned base/);
+  const partial = captureDelivery({
+    ...options,
+    assignedBase,
+    transfer: { base: assignedBase, expectedHead },
+  });
+  assert.equal(partial.transfer.matches, false);
+  for (const repo of [workerRepo, integrationRepo]) {
+    const root = join(repo, "dist");
+    mkdirSync(root);
+    writeFileSync(join(root, "app"), "package");
+    assert.throws(
+      () =>
+        captureDelivery({
+          ...options,
+          transfer: undefined,
+          installation: { root, commit: integrationCommit, files: { app: hash("package") } },
+        }),
+      /separate/,
+    );
+  }
 });

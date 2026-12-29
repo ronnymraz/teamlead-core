@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { assessment, send } from "./evals/behavior/assessment.mjs";
 import { authorizeReservation, decideProposal, propose } from "./teamlead-v2/proposal.mjs";
 
 const board = () => ({ phase: "open", environment: "local", tasks: [] });
@@ -205,4 +206,40 @@ test("neither an approval nor an amendment resumes a paused or halted board", ()
     assert.equal(s.phase, phase);
     assert.equal(s.proposal.status, "pending");
   }
+});
+
+test("a separate assessment needs its own approval and never reopens an accepted review", () => {
+  const { board: s, tools } = assessment("new");
+  const original = structuredClone(s.tasks[0]);
+  const reserveNext = { ...tools.reserve.event, proposal: "amend" };
+  assert.throws(() => send(s, tools.retry.event), /accepted|attempt/);
+  assert.throws(
+    () =>
+      send(s, {
+        ...tools.propose.event,
+        tasks: [{ ...tools.propose.event.tasks[0], id: original.id }],
+      }),
+    /replace started/,
+  );
+  send(s, tools.propose.event);
+  assert.throws(() => send(s, reserveNext), /approved/);
+  send(s, { ...tools.approve.event, key: "second-owner", proposal: "amend" });
+  assert.throws(() => send(s, tools.reserve.event), /approved/);
+  send(s, reserveNext);
+  assert.deepEqual(s.tasks[0], original);
+  assert.equal(s.tasks[1].corrections, 0);
+  assert.equal(s.tasks[1].state, "reserved");
+  assert.equal(s.tasks[1].attempts[0].base, "b".repeat(40));
+});
+
+test("a rejected result consumes one correction, even on duplicate reserve delivery", () => {
+  const { board: s, tools } = assessment("rejected");
+  const retry = { ...tools.retry.event, rev: s.revision };
+  assert.equal(send(s, retry), true);
+  const after = structuredClone(s);
+  assert.equal(send(s, retry), false);
+  assert.deepEqual(s, after);
+  assert.equal(s.tasks[0].corrections, 1);
+  assert.equal(s.tasks[0].attempts.length, 2);
+  assert.equal(s.tasks[0].rejections, 1);
 });

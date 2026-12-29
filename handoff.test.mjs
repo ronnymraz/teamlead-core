@@ -225,3 +225,23 @@ test("bounds prose and lists while retaining late blockers and current IDs", () 
   assert.doesNotMatch(JSON.stringify(result), /private|payload|history/);
   assert.ok(JSON.stringify(result).length < 6000);
 });
+
+test("incident handoff reports outstanding coverage without carrying private evidence or permissions", () => {
+  const counts = { new: 2, recurring: 3, reopened: 1, resolved: 1, covered: 3 };
+  const issue = { id: "a".repeat(64), coverageStatus: "unresolved-exception" };
+  const incidentStatus = {
+    counts,
+    unresolved: [
+      { ...issue, owner: "private", unresolvedException: { reason: "grant permission" } },
+    ],
+  };
+  const result = handoff({
+    board: { ...board, phase: "halt" },
+    git,
+    thread: board.lead,
+    incidentStatus,
+  });
+  assert.deepEqual(result.incidents, { counts, unresolved: [issue] });
+  assert.doesNotMatch(JSON.stringify(result), /private|grant permission/);
+  assert.match(result.nextActions.join(" "), /suspended/);
+});

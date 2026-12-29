@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import fs from "node:fs";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -181,9 +181,42 @@ export function memory(project, action, path = "MEMORY.md", expected, input) {
   }
   if (action === "preview") return { path, before: content, after: next, revision: expected };
   if (content === next) return { path, revision: expected };
-  const backup = content === null ? null : resolve(common, "teamlead-v2-backups", expected + ".md");
+  const backup = content === null ? null : safe(common, "teamlead-v2-backups/" + expected + ".md");
   if (backup && read(backup) === null) atomic(backup, null, content);
   if (newLayout) atomic(layout, null, "2\n");
   atomic(file, content, next);
   return { path, revision: rev(next), backup };
+}
+
+// Structured memory and retention records must never follow links or read devices.
+export function privateText(file, limit = 1024 * 1024) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  requireThat(
+    stat.isFile() &&
+      stat.nlink === 1 &&
+      stat.size <= limit &&
+      (process.platform === "win32" || !(stat.mode & 0o077)),
+    "Unsafe private record",
+  );
+  return read(file);
+}
+
+export function privateWrite({ common }, file, before, content) {
+  if (before !== null) {
+    const backup = safe(common, "teamlead-v2-backups/" + hash(before) + ".json");
+    const prior = privateText(backup);
+    if (prior === null) atomic(backup, null, before);
+    else requireThat(prior === before, "Invalid memory backup");
+  }
+  atomic(file, before, content);
+}
+
+export function prepareCollection({ root }, name) {
+  const layout = safe(root, ".teamlead/memory/.layout");
+  if (!fs.existsSync(dirname(layout))) atomic(layout, null, "2\n");
+  const ignore = safe(root, ".teamlead/memory/" + name + "/.gitignore");
+  const before = privateText(ignore);
+  if (before === null) atomic(ignore, null, "*\n");
+  else requireThat(before === "*\n", "Unexpected private collection ignore rules");
 }

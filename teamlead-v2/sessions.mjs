@@ -1,3 +1,4 @@
+import { retainedBoard } from "./retention.mjs";
 import fs from "node:fs";
 import { isAbsolute } from "node:path";
 import { atomic, hash, read, requireThat as check, safe } from "./files.mjs";
@@ -10,7 +11,7 @@ const isId = (id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id);
 export const bindingId = ({ environment, project, lead }) =>
   hash(JSON.stringify([environment, project, lead]));
 
-function sessionFile(root, id, name) {
+export function sessionFile(root, id, name) {
   check(id === legacy || isId(id), "Invalid session ID");
   return safe(root, base + (id === legacy ? "" : "/sessions/" + id) + "/" + name);
 }
@@ -185,7 +186,6 @@ export function writer(root, event, { includePeers, targetOnly }) {
   const id = existing?.id ?? (rows.length ? key : legacy);
   if (!existing) rows.push(location(id, event));
   rows.sort((a, b) => (a.id === legacy ? -1 : b.id === legacy ? 1 : a.id.localeCompare(b.id)));
-  const oldPhase = existing?.state.phase;
   return {
     id,
     state: existing?.state,
@@ -193,7 +193,7 @@ export function writer(root, event, { includePeers, targetOnly }) {
     save(state, markdown) {
       check(bindingId(state) === key, "Different lead or project");
       const file = (name) => sessionFile(root, id, name);
-      const output = serializeBoard(state);
+      const output = retainedBoard(state, existing) ?? serializeBoard(state);
       const old = existing?.text ?? null;
       if (existing && existing.state !== state) {
         check(existing.state.history[0].at !== state.history[0].at, "Duplicate session timestamp");
@@ -212,7 +212,7 @@ export function writer(root, event, { includePeers, targetOnly }) {
       update(file("revision.txt"), state.history[0].at + "/" + state.revision);
       writePages(file, output);
       if (output !== old) atomic(file("board.json"), old, output);
-      if (targetOnly && oldPhase !== state.phase) updatePhaseHint(root, id, state);
+      if (targetOnly) updatePhaseHint(root, id, state);
       update(file("BOARD.md"), markdown);
     },
   };
@@ -229,6 +229,7 @@ function updatePhaseHint(root, id, state) {
     if (index?.version !== 2 || !Array.isArray(index.sessions)) return;
     const row = index.sessions.find((item) => item?.id === id);
     if (!row || bindingId(row) !== bindingId(state)) return;
+    if (row.phase === state.phase) return;
     row.phase = state.phase;
     const next = JSON.stringify(index) + "\n";
     if (Buffer.byteLength(next) <= indexLimit) atomic(file, old, next);

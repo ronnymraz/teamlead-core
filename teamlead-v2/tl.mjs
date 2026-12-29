@@ -1,8 +1,17 @@
+import { land, landingRequest } from "./landing.mjs";
+import { refreshSupervision, incidentSession } from "./supervision.mjs";
+import { memoryCommand } from "./memory.mjs";
+import { retention } from "./retention.mjs";
+import { grokReadiness } from "./grok.mjs";
 import { readBoard, restore } from "./recovery.mjs";
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { independentReview, integrationStatus, preflight } from "./integration.mjs";
-import { assertBudget, assertReservation, readiness } from "./scheduling.mjs";
+import { controlStatus, recoveryPlan } from "./controls.mjs";
+import { hostStatus, updateHost } from "./claims.mjs";
+import { selectCases } from "./cases.mjs";
+import { assertAvailable } from "./selection.mjs";
+import { assertBudget, assertDispatch, reserve, readiness } from "./scheduling.mjs";
 import { listSessions, projectBoards, selectBoard, writer } from "./sessions.mjs";
 import { selectModel } from "./selection.mjs";
 import { captureDelivery, deliveryReport } from "./delivery.mjs";
@@ -80,7 +89,7 @@ function board(s) {
         a.result ?? "",
       );
     for (const f of a?.followups ?? []) out.push("Follow-up: " + f.taskId + " | " + f.runId);
-    const { snapshot, integrated, pushed } = deliveries[index];
+    const { snapshot, integrated, pushed, installed, running } = deliveries[index];
     if (snapshot) {
       const { integration: git } = snapshot;
       out.push(
@@ -103,7 +112,8 @@ function board(s) {
             : "unverified") +
           " | captured " +
           snapshot.capturedAt +
-          " | installation unverified",
+          (installed ? " | installation verified" : " | installation unverified") +
+          (running ? " | reload verified" : " | reload unverified"),
       );
     }
     if (t.stale) out.push("Upstream changed. Revalidate this task.");
@@ -172,12 +182,27 @@ function run() {
     };
   };
   const stdin = () => fs.readFileSync(0, "utf8");
+  if (cmd === "cases") {
+    const { matches, projectCaseIds } = JSON.parse(stdin());
+    return selectCases(matches, projectCaseIds);
+  }
+  if (cmd === "grok") return grokReadiness(JSON.parse(stdin()));
   if (cmd === "select") return selectModel(JSON.parse(stdin()));
   if (cmd === "route") {
     const { catalog, target } = JSON.parse(stdin());
+    assertAvailable(catalog, target);
     return route(catalog, target);
   }
+  if (cmd === "retention") {
+    const input = JSON.parse(stdin());
+    check(!id || id === input.id, "Session does not match retention request");
+    return retention(p, sub, input, thread);
+  }
   if (cmd === "memory") {
+    if (sub === "incident")
+      return memoryCommand(p, path, JSON.parse(stdin() || "{}"), refreshSupervision);
+    if (["brief", "lesson", "retire"].includes(sub))
+      return memoryCommand(p, sub, JSON.parse(stdin()));
     if (sub === "health") return healthReport(p);
     if (["list", "read"].includes(sub)) return memory(p, sub, path);
     const text = stdin();
@@ -185,8 +210,27 @@ function run() {
     return locked(p, () => memory(p, sub, path, expected, text));
   }
   if (cmd === "sessions") return listSessions(p.root);
+  if (cmd === "land" || cmd === "landing-request") {
+    const input = JSON.parse(stdin());
+    return locked(p, () => {
+      const state = selectBoard(p.root, thread, id);
+      check(state && thread && thread === state.lead, "Landing requires owning lead");
+      return cmd === "land" ? land(state, input) : landingRequest(state, input);
+    });
+  }
   if (cmd !== "event") {
     const state = selectBoard(p.root, thread, id);
+    if (cmd === "controls" || cmd === "reconcile" || cmd === "host") {
+      check(state, "No matching team");
+      if (cmd === "controls")
+        return { ...controlStatus(state), incidentSession: incidentSession(state) };
+      const input = JSON.parse(stdin());
+      if (cmd === "reconcile") return recoveryPlan(state, input);
+      check(input.environment === state.environment, "Host environment mismatch");
+      if (sub === "status") return hostStatus(p, input);
+      check(sub === "update" && thread === state.lead, "Host update requires owning lead");
+      return updateHost(p, input);
+    }
     if (cmd === "integration") {
       check(state, "No matching team");
       return sub
@@ -211,6 +255,7 @@ function run() {
         projectBoards(p.root),
         sub ? JSON.parse(stdin()) : {},
         verifyBase(state),
+        p,
       );
     }
     if (cmd === "delivery") return state ? deliveryReport(state) : { tasks: [] };
@@ -218,7 +263,7 @@ function run() {
     if (cmd === "show") return state ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
-      "Use sessions, show, board, ready, integration, preflight, handoff, memory, select, route, delivery or event",
+      "Use sessions, show, board, controls, reconcile, host, cases, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
     );
   }
   const data = JSON.parse(sub ?? stdin());
@@ -229,7 +274,17 @@ function run() {
       events.length === 1 || !events.some((e) => e.op === "approve" || e.op === "reject"),
       "Record the owner decision separately",
     );
+    check(
+      events.length === 1 || !events.some((e) => ["launch", "cancel"].includes(e.op)),
+      "Record each launch or cancellation separately",
+    );
+    check(
+      events.length === 1 || !events.some((e) => e.op === "approve-landing"),
+      "Record local landing approval separately",
+    );
     const first = events[0];
+    if (first.op === "approve-landing")
+      check(thread && thread === first.lead, "Landing requires owning lead");
     if (thread) check(thread === first.lead, "Only the owning T3 thread may update this board");
     check(
       events.every(
@@ -242,7 +297,9 @@ function run() {
     );
     const store = writer(p.root, first, {
       includePeers: events.some((e) => e.op === "reserve" || e.op === "budget"),
-      targetOnly: events.every((e) => ["pause", "halt", "observe", "close"].includes(e.op)),
+      targetOnly: events.every((e) =>
+        ["pause", "halt", "observe", "cancel", "reconcile", "close"].includes(e.op),
+      ),
     });
     check(id === undefined || store.id === id, "Session does not match event");
     let s = store.state;
@@ -258,7 +315,16 @@ function run() {
         s = start(e);
         if (store.state) s.previousSession = store.state.history[0].at;
       }
-      if (e.op === "reserve") assertReservation(s, e, store.peers, { catalog, capacity });
+      const resources = { catalog, capacity, verifyBase: verifyBase(s) };
+      if (e.op === "reserve") {
+        reserve(s, e, store.peers, resources, p);
+        continue;
+      }
+      if (e.op === "launch" && !s.history.some((item) => item.key === e.key)) {
+        check(e.rev === s.revision, "Board changed. Reconcile before continuing.");
+        check(s.phase === "open", "Cannot dispatch while suspended");
+        assertDispatch(s, e, resources, p);
+      }
       if (e.op === "budget") assertBudget(s, e, store.peers);
       apply(s, e, {
         catalog,
@@ -267,8 +333,12 @@ function run() {
       });
     }
     store.save(s, board(s));
+    refreshSupervision(p, [{ id: store.id, state: s }]);
     return {
       revision: s.revision,
+      ...(first.op === "launch"
+        ? { clientRequestId: current(s.tasks.find((t) => t.id === first.id)).clientRequestId }
+        : {}),
       phase: s.phase,
       occupied: occupancy(s),
       tasks: s.tasks.map((t) => [t.id, t.state, current(t)?.key]),

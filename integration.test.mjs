@@ -357,3 +357,27 @@ test("untracked board state beside a tracked note is harmless but tracked edits 
   git(integrationRepo, "add", "--", ".teamlead/guide.md");
   assert.throws(() => run({ expectedHead }), /Dirty checkout.*guide\.md/);
 });
+
+test("a later invalidated bound verdict cannot silently revive an older approval", () => {
+  const { board, worker, reviewer, verdict, status } = fixture();
+  const another = structuredClone(reviewer);
+  another.id = "replacement";
+  Object.assign(another.attempts[0], {
+    key: "new-attempt",
+    childThreadId: "replacement-thread",
+    taskId: "replacement-native",
+    resultRev: 12,
+  });
+  board.tasks.push(another);
+  worker.reviews.push({
+    ...verdict,
+    key: "recheck",
+    rev: 13,
+    reviewerAttempt: "new-attempt",
+    reviewer: "replacement-thread",
+  });
+  assert.equal(status().review, "recheck");
+  another.stale = true;
+  assert.equal(status().action, "review");
+  assert.equal(status().review, null);
+});

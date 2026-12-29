@@ -5,7 +5,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { atomic, locked, read } from "./teamlead-v2/files.mjs";
 import { apply, current, start } from "./teamlead-v2/policy.mjs";
-import { assertBudget, assertReservation, readiness } from "./teamlead-v2/scheduling.mjs";
+import {
+  assertBudget,
+  assertReservation,
+  readiness,
+  reserve as admit,
+} from "./teamlead-v2/scheduling.mjs";
 
 const base = "a".repeat(40);
 const target = { providerInstanceId: "p", model: "exact", options: { effort: "high" } };
@@ -30,7 +35,7 @@ function event(s, op, fields) {
 }
 
 function send(s, op, fields) {
-  return apply(s, event(s, op, fields), { catalog });
+  return apply(s, event(s, op, fields), { catalog, verifyBase: () => {} });
 }
 
 function board(lead, items = [{}], settings = {}) {
@@ -72,13 +77,20 @@ function reservation(s, i = 0) {
 
 function reserve(s, i = 0, boards = [s], resources = { catalog }) {
   const e = reservation(s, i);
-  assertReservation(s, e, boards, resources);
-  return apply(s, e, resources);
+  return admit(s, e, boards, resources);
 }
 
 function observe(s, i, state, fields = {}) {
   const t = s.tasks[i];
-  send(s, "observe", { id: t.id, attempt: current(t).key, state, ...fields });
+  const a = current(t);
+  const work = { id:t.id,attempt:a.key,session:s.history[0].at };
+  if (a.state === "reserved" && state !== "cancelled")
+    send(s,"launch",{...work,proposal:s.proposal.key});
+  if (fields.taskId && ["completed","failed"].includes(state)) {
+    const {taskId,childThreadId, ...result} = fields;
+    send(s,"reconcile",{...work, source:"wake", clientRequestId:a.clientRequestId, ...result,
+      native:{ taskId,childThreadId,status:state,workState:"result_available",hasPendingChildRuns:false }});
+  } else send(s, "observe", { ...work, clientRequestId:a.clientRequestId, state, ...fields });
 }
 
 test("two leads see one slot, but only the first locked reservation can take it", (t) => {
@@ -131,15 +143,16 @@ test("count a live team once, including remote uncertainty, until reconciliation
   reserve(s, 0, boards);
   assert.deepEqual(seats(), { occupied: 3, limit: 10, local: 3, cap: 3, free: 0 });
   assert.throws(() => reserve(s, 1, boards), /team/);
-  reserve(remote, 0, [s, ...boards]);
+  // Recover a pre-fence remote attempt from an earlier board.
+  apply(remote, reservation(remote), { catalog });
+  observe(remote, 0, "unknown");
   send(remote, "pause", { reason: "wait" });
   assert.equal(seats().occupied, 5);
-  observe(remote, 0, "unknown");
   send(remote, "halt", { reason: "stop" });
   assert.equal(seats().occupied, 5);
   assert.equal(readiness(remote, boards).seats.free, 0);
-  send(remote, "resume", { reason: "owner" });
-  assert.throws(() => reserve(remote), /unknown/);
+  assert.throws(() => send(remote, "resume", { reason: "owner" }), /Reconcile/);
+  assert.throws(() => reserve(remote), /suspended/);
   observe(remote, 0, "running", {
     taskId: "native",
     remoteChild: { environmentId: "windows", threadId: "worker" },
@@ -148,7 +161,22 @@ test("count a live team once, including remote uncertainty, until reconciliation
     observe(remote, 0, state);
     assert.equal(seats().occupied, 5);
   }
-  observe(remote, 0, "failed");
+  assert.throws(() => observe(remote, 0, "failed"), /Reconcile/);
+  send(remote, "reconcile", {
+    session: remote.history[0].at,
+    source: "recovery",
+    id: "t0",
+    attempt: current(remote.tasks[0]).key,
+    remoteStop:{taskId:"native",environmentId:"windows",threadId:"worker",active:false,queued:false,evidence:"remote thread idle"},
+    native: {
+      taskId: "native",
+      remoteChild: { environmentId: "windows", threadId: "worker" },
+      status: "failed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+    },
+  });
+  send(remote, "resume", { reason: "owner" });
   assert.equal(seats().occupied, 3);
 });
 
@@ -215,6 +243,7 @@ test("a stale dependent must wait for renewed upstream acceptance before retryin
 test("provider outages, missing options and changed targets never trigger substitution", () => {
   const s = board("owner", [{}, { host: "remote" }]);
   const before = structuredClone(s);
+  assert.deepEqual(readiness(s, [s], { capacity: { freeSlots: 0 } }).ready, []);
   const missing = { providers: [catalog.providers[1]] };
   const noOptions = { providers: [{ ...catalog.providers[0], models: [{ id: target.model }] }] };
   for (const resources of [
@@ -224,7 +253,7 @@ test("provider outages, missing options and changed targets never trigger substi
     { catalog, capacity: { providers: { p: { available: false } } } },
     { catalog, capacity: { providers: { p: { remaining: 0 } } } },
   ]) {
-    assert.deepEqual(readiness(s, [s], resources).ready, ["t1"]);
+    assert.deepEqual(readiness(s, [s], resources).ready, []);
     assert.throws(() => reserve(s, 0, [s], resources), /unavailable|option|slots/);
   }
   assert.deepEqual(readiness(s, [s], { catalog, byHost: { remote: { catalog: missing } } }).ready, [
@@ -250,7 +279,7 @@ test("two changed-strategy retries, exact replay only, and no correction charges
   const changed = { ...e, why: "different" };
   assertReservation(s, changed, [s]);
   assert.throws(() => apply(s, changed), /already used/);
-  observe(s, 0, "failed");
+  observe(s, 0, "failed", { taskId: "failure-1", childThreadId: "thread-1" });
   assert.throws(
     () => apply(s, { ...reservation(s), strategy: e.strategy }, { catalog }),
     /strategy/,
@@ -258,7 +287,7 @@ test("two changed-strategy retries, exact replay only, and no correction charges
   reserve(s);
   observe(s, 0, "cancelled", { reason: "confirmed no launch" });
   reserve(s);
-  observe(s, 0, "failed");
+  observe(s, 0, "failed", { taskId: "failure-2", childThreadId: "thread-2" });
   assert.equal(s.tasks[0].corrections, 0);
   assert.match(readiness(s, [s]).blocked[0].reason, /retry limit/);
   assert.throws(() => reserve(s), /retry limit/);
@@ -294,7 +323,7 @@ test("literal claims cover ancestors and local aliases, while review and legacy 
     ].map((item) => ({ repository, ...item })),
   );
   const before = structuredClone(peer);
-  assert.deepEqual(readiness(s, [peer]).ready, ["t4", "t5", "t6", "t7", "t8"]);
+  assert.deepEqual(readiness(s, [peer]).ready, ["t4", "t5", "t6", "t8"]);
   assert.throws(() => reserve(s, 0, [peer]), /Overlapping/);
   if (process.platform === "darwin") {
     const other = board("third", [{ repository, writePaths: ["src/New/File"] }]);
@@ -303,7 +332,12 @@ test("literal claims cover ancestors and local aliases, while review and legacy 
   reserve(s, 5, [peer]);
   reserve(s, 6, [peer]);
   assert.deepEqual(peer, before);
-  observe(peer, 0, "cancelled", { reason: "no launch" });
+  assert.throws(() => observe(peer, 0, "cancelled", { reason: "no launch" }), /Reconcile/);
+  observe(peer, 0, "cancelled", {
+    reason: "no launch",
+    notLaunched: true,
+    proof: "fixture launcher was never called",
+  });
   assert.throws(
     () => assertReservation(s, { ...reservation(s), writePaths: ["other"] }, [peer], { catalog }),
     /differs/,
@@ -312,14 +346,11 @@ test("literal claims cover ancestors and local aliases, while review and legacy 
   assert.throws(() => reserve(s, 1, [peer]), /Overlapping/);
 });
 
-test("remote Windows claims are host-specific and never resolve against the local disk", () => {
+test("legacy Windows claims overlap a local checkout without resolving remote paths on disk", () => {
   const remote = { host: "windows", repository: "C:\\Project", writePaths: ["Src"] };
   const peer = board("left", [remote]);
-  reserve(peer);
-  const s = board("right", [
-    { ...remote, repository: "c:/project/", writePaths: ["src/a"] },
-    { ...remote, host: "different" },
-  ]);
+  apply(peer, reservation(peer), { catalog });
+  const s = board("right", [{ writePaths: ["src/a"] }, { writePaths: ["src2"] }]);
   assert.deepEqual(readiness(s, [peer]).ready, ["t1"]);
 });
 
@@ -367,4 +398,89 @@ test("budget increases include the waking lead, reductions and replays can drain
   assertBudget(peer, decrease, boards);
   apply(peer, decrease);
   assert.equal(readiness(s, boards).seats.occupied, 2);
+});
+
+test("reservation pins existing aliases even if a link is retargeted during a partition", (t) => {
+  const repository = temp(t);
+  for (const name of ["one", "two"]) fs.mkdirSync(join(repository, name));
+  const alias = join(repository, "alias");
+  fs.symlinkSync(join(repository, "one"), alias, "junction");
+  const first = board("A", [{ repository, writePaths: ["alias/new"] }]);
+  const other = board(
+    "B",
+    ["one/new", "two/new", "three"].map((name) => ({
+      repository,
+      writePaths: [name],
+    })),
+  );
+  reserve(first);
+  observe(first, 0, "unknown");
+  fs.unlinkSync(alias);
+  fs.symlinkSync(join(repository, "two"), alias, "junction");
+  const recovered = JSON.parse(JSON.stringify(first));
+  assert.deepEqual(readiness(other, [recovered]).ready, ["t2"]);
+  assert.throws(() => reserve(other, 0, [recovered]), /Overlapping/);
+  assert.throws(() => reserve(other, 1, [recovered]), /Overlapping/);
+});
+
+test("hard links, nested roots and Unicode names cannot bypass ownership", (t) => {
+  const repository = temp(t);
+  fs.mkdirSync(join(repository, "nested"));
+  fs.writeFileSync(join(repository, "nested", "a"), "");
+  fs.linkSync(join(repository, "nested", "a"), join(repository, "b"));
+  const first = board("A", [{ repository, writePaths: ["nested/a", "café"] }]);
+  reserve(first);
+  const other = board("B", [
+    { repository, writePaths: ["b"] },
+    { repository: join(repository, "nested"), writePaths: ["."] },
+    { repository, writePaths: ["CAFE\u0301/new"] },
+    { repository, writePaths: ["nested/ab"] },
+  ]);
+  assert.deepEqual(readiness(other, [first]).ready, ["t3"]);
+});
+
+test("a stale project view or catalog cannot replace approved identity", () => {
+  const s = board("A");
+  const other = board("B");
+  const before = structuredClone(s);
+  const ticket = readiness(s, [other], { catalog }).tickets.t0;
+  const e = { ...reservation(s), ticket };
+  send(other, "note", { reason: "progress" });
+  assert.throws(() => admit(s, e, [other], { catalog }), /Stale reservation ticket/);
+  assert.throws(() => admit(s, reservation(s), [other, board("B")], { catalog }), /conflicting/);
+  const updated = { ...e, ticket: readiness(s, [other], { catalog }).tickets.t0 };
+  for (const alter of [
+    (p) => {
+      p.driverKind = "replacement";
+    },
+    (p) => {
+      p.enabled = false;
+    },
+    (p) => {
+      p.models[0].disabled = true;
+    },
+    (p) => {
+      p.models[0].available = false;
+    },
+    (p) => {
+      p.models[0].options[0].values = ["low"];
+    },
+    (p) => {
+      p.models.push(p.models[0]);
+    },
+    (p) => {
+      p.models[0].options.push(p.models[0].options[0]);
+    },
+  ]) {
+    const changed = structuredClone(catalog);
+    alter(changed.providers[0]);
+    assert.throws(
+      () => admit(s, updated, [other], { catalog: changed }),
+      /Stale|driver changed|unavailable|option/,
+    );
+    assert.deepEqual(s, before);
+  }
+  assert.throws(() => admit(s, { ...updated, session: "old" }, [other], { catalog }), /Stale/);
+  assert.equal(admit(s, updated, [other], { catalog }), true);
+  assert.equal(admit(s, updated, [other], {}), false);
 });

@@ -216,7 +216,7 @@ function nextActions({
   return actions;
 }
 
-export function handoff({ board, notes = [], git, thread }) {
+export function handoff({ board, notes = [], git, thread, incidentStatus }) {
   const report = {
     board: board && {
       lead: identifier(board.lead),
@@ -230,6 +230,15 @@ export function handoff({ board, notes = [], git, thread }) {
     },
     git: { head: identifier(git.head), branch: identifier(git.branch), dirty: git.dirty },
     latestDigest: latestDigest(notes, git.head, board),
+    ...(incidentStatus && {
+      incidents: {
+        counts: incidentStatus.counts,
+        unresolved: incidentStatus.unresolved.map(({ id, coverageStatus }) => ({
+          id,
+          coverageStatus,
+        })),
+      },
+    }),
     decisions: decisions(board?.history ?? []),
     ...summarize(board?.tasks ?? []),
   };

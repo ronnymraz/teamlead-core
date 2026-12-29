@@ -1,3 +1,4 @@
+import { reviewIdentity } from "./grok.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
@@ -76,7 +77,7 @@ function provider(t) {
     text(a.result) &&
     Number.isSafeInteger(a.resultRev)
   )
-    return { id, driver: a.driverKind.trim().toLowerCase() };
+    return { id, driver: reviewIdentity(a.driverKind) };
 }
 
 // Bind the verdict to the reserved route and observed child, never to provider claims on review.
@@ -131,7 +132,8 @@ export function integrationStatus(board, id) {
   const objections = unresolved.filter((r) => r.commit === t.commit).map((r) => r.key);
   const priorObjections = unresolved.filter((r) => r.commit !== t.commit).map((r) => r.key);
   const checkEvent = lastCheck(t);
-  const review = t.reviews.findLast((r) => independentReview(board, r));
+  const latest = t.reviews.findLast((r) => current(t, r) && text(r.reviewerAttempt));
+  const review = latest && independentReview(board, latest) ? latest : null;
   const localAccepted = t.state === "accepted" && completed(t) && fresh(board, t);
   const result = (action, next) => ({
     id,
@@ -215,7 +217,7 @@ export function integrationStatus(board, id) {
   );
 }
 
-function git(cwd, args, { alternatives, allowOne = false } = {}) {
+export function git(cwd, args, { alternatives, allowOne = false, input, stdin, stdoutFile } = {}) {
   const { status, stdout, error } = spawnSync(
     "git",
     [
@@ -242,7 +244,8 @@ function git(cwd, args, { alternatives, allowOne = false } = {}) {
         GIT_NO_LAZY_FETCH: "1",
         GIT_ALTERNATE_OBJECT_DIRECTORIES: alternatives,
       },
-      stdio: ["ignore", "pipe", "ignore"],
+      input,
+      stdio: [stdin ?? (input === undefined ? "ignore" : "pipe"), stdoutFile ?? "pipe", "ignore"],
       encoding: "utf8",
       timeout: 15000,
       maxBuffer: 32 * 1024 * 1024,
@@ -250,10 +253,10 @@ function git(cwd, args, { alternatives, allowOne = false } = {}) {
   );
   if (!error && allowOne && status === 1) return null;
   check(!error && status === 0, "Cannot verify local Git evidence (" + args[0] + ")");
-  return stdout.replace(/\n$/, "");
+  return stdoutFile !== undefined ? undefined : stdout.replace(/\n$/, "");
 }
 
-function root(path) {
+export function root(path) {
   const local = (p) => text(p) && isAbsolute(p) && !/[\x00-\x1f]|^[\\/]{2}|:\/\//.test(p);
   try {
     if (local(path) && lstatSync(path).isDirectory()) {
@@ -271,16 +274,26 @@ function root(path) {
   throw Error("Supply an explicit absolute local checkout root");
 }
 
-function inspect(repo, expected, branch) {
+export function inspect(repo, expected, branch) {
   check(
     git(repo, ["rev-parse", "--verify", "HEAD^{commit}"]) === expected,
     "Checkout HEAD changed",
   );
-  if (branch !== undefined)
+  if (branch !== undefined) {
+    const ref = "refs/heads/" + branch;
     check(
-      git(repo, ["symbolic-ref", "-q", "HEAD"], { allowOne: true }) === "refs/heads/" + branch,
+      git(repo, ["symbolic-ref", "-q", "--no-recurse", "HEAD"], { allowOne: true }) === ref,
       "Integration branch changed",
     );
+    git(repo, ["check-ref-format", ref]);
+    check(
+      git(repo, ["symbolic-ref", "-q", ref], { allowOne: true }) === null &&
+        !existsSync(
+          git(repo, ["rev-parse", "--path-format=absolute", "--git-path", ref + ".lock"]),
+        ),
+      "Finish pending Git operation or select a direct branch",
+    );
+  }
   check(git(repo, ["rev-parse", "--is-shallow-repository"]) === "false", "Need complete history");
   const dir = git(repo, ["rev-parse", "--absolute-git-dir"]);
   check(
@@ -292,11 +305,12 @@ function inspect(repo, expected, branch) {
       "rebase-merge",
       "sequencer",
       "index.lock",
+      "HEAD.lock",
     ].some((name) => existsSync(join(dir, name))),
     "Finish pending Git operation",
   );
   check(
-    git(repo, ["config", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process)$"], {
+    git(repo, ["config", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|smudge)$"], {
       allowOne: true,
     }) === null,
     "Cannot safely inspect configured Git filters",
@@ -360,7 +374,7 @@ function simulate(worker, destination, base, commit, head, transfer) {
         ancestor(base, commit),
       "Worker result must advance the assigned base",
     );
-    if (ancestor(commit, head)) return "contained";
+    if (ancestor(commit, head)) return { mode: "contained" };
     const shared = ancestor(base, head);
     check(
       shared || transfer === true,
@@ -382,10 +396,35 @@ function simulate(worker, destination, base, commit, head, transfer) {
       tree !== null && sha(tree),
       "Integration conflict. Resolve separately and review the changed result.",
     );
-    return shared ? "merge" : "transfer";
+    return {
+      mode: shared ? "merge" : "transfer",
+      tree,
+      fastForward: shared && ancestor(head, commit),
+    };
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+}
+
+// A single-parent copy can be checked against the independently simulated tree.
+// This neither proves ancestry nor approves the different destination commit.
+export function verifyTransfer(worker, integration, { base, expectedHead }) {
+  check(
+    worker && worker.repo !== integration.repo && sha(worker.commit) && sha(integration.commit),
+    "Supply a separate worker checkout",
+  );
+  check(sha(base) && sha(expectedHead), "Pin the transfer base and destination parent");
+  for (const { repo } of [worker, integration])
+    check(git(repo, ["rev-parse", "--is-shallow-repository"]) === "false", "Need complete history");
+  const { repo, commit } = integration;
+  check(
+    git(repo, ["rev-list", "--parents", "-n", "1", commit]) === commit + " " + expectedHead,
+    "Transfer parent changed",
+  );
+  const { mode, tree } = simulate(worker.repo, repo, base, worker.commit, expectedHead, true);
+  check(mode === "transfer", "Need separate transfer history");
+  const actualTree = git(repo, ["rev-parse", commit + "^{tree}"]);
+  return { base, expectedHead, commit, tree, actualTree, matches: tree === actualTree };
 }
 
 // Only explicitly supplied paths are opened. The board and previous deliveries are data.
@@ -420,7 +459,14 @@ export function preflight(
     inspect(destination, expectedHead, expectedBranch);
   };
   verify();
-  const mode = simulate(worker, destination, base, commit, expectedHead, transfer);
+  const { mode, fastForward = false } = simulate(
+    worker,
+    destination,
+    base,
+    commit,
+    expectedHead,
+    transfer,
+  );
   verify();
   return {
     id,
@@ -432,12 +478,15 @@ export function preflight(
     expectedHead,
     expectedBranch,
     mode,
+    fastForward,
     integrationCommit: mode === "contained" ? expectedHead : null,
     next:
       mode === "contained"
         ? "Verify the integrated result and capture delivery."
         : mode === "transfer"
           ? "Separate history. Inspect the transfer, then review and test its distinct integration SHA."
-          : "Recheck HEAD before an authorized merge. Verify the result and capture delivery.",
+          : fastForward
+            ? "Obtain explicit landing approval and recheck HEAD. Capture delivery separately."
+            : "Prepare, check and independently review the exact destination commit before landing.",
   };
 }

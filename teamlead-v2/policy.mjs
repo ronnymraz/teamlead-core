@@ -1,5 +1,17 @@
+import { assertAvailable } from "./selection.mjs";
+import {
+  active,
+  cancel,
+  checkNativeId,
+  checkRevision,
+  claimLaunch,
+  reconcile,
+  requestId,
+  resume,
+} from "./controls.mjs";
 import { independentReview, lastCheck, remainingCorrections } from "./integration.mjs";
 import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
+import { validateLandingApproval } from "./landing.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { requireThat as check } from "./files.mjs";
 
@@ -31,8 +43,7 @@ export function route(catalog, request) {
 }
 
 const limit = (n) => n === "unlimited" || (Number.isSafeInteger(n) && n >= 0);
-export const active = (a) =>
-  ["reserved", "running", "waiting", "unknown", "stopping"].includes(a?.state);
+export { active };
 export const current = (t) => t.attempts.at(-1);
 const str = (x) => typeof x === "string" && x.trim();
 const sha = (x) => typeof x === "string" && /^[a-f0-9]{40}$/.test(x);
@@ -97,13 +108,17 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
   const seen = s.history.find((h) => h.key === e.key);
   if (seen) {
     check(isDeepStrictEqual(JSON.parse(seen.payload), e), "Event key already used");
+    check(
+      e.op !== "launch" && !(e.op === "cancel" && e.status === "requested"),
+      "Request already claimed. Reconcile with T3.",
+    );
     return false;
   }
   check(
     s.lead === e.lead && s.environment === e.environment && s.project === e.project,
     "Different lead or project",
   );
-  check(e.rev === s.revision, "Board changed. Reconcile before continuing.");
+  checkRevision(s, e);
   check(s.phase !== "closed", "Session closed");
   if (e.op === "reserve") authorizeReservation(s, e);
   const t = e.id ? task(s, e.id) : null,
@@ -119,10 +134,16 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       break;
     case "plan":
       throw Error("Use propose and record explicit owner approval before dispatch");
-    case "propose":
-      for (const item of e.tasks) route(catalog, item.target);
-      propose(s, e);
+    case "propose": {
+      const tasks = e.tasks.map((item) => {
+        assertAvailable(catalog, item.target);
+        const { driverKind } = reservationRoute(catalog, item.target);
+        check(!item.driverKind || item.driverKind === driverKind, "Provider driver changed");
+        return { ...item, driverKind };
+      });
+      propose(s, { ...e, tasks });
       break;
+    }
     case "approve":
     case "reject":
       decideProposal(s, e);
@@ -160,6 +181,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       break;
     case "reserve": {
       const { target, driverKind } = reservationRoute(catalog, e.target);
+      check(
+        !t.assignment.driverKind || driverKind === t.assignment.driverKind,
+        "Provider driver changed",
+      );
       verifyBase?.(t.assignment);
       check(
         s.phase === "open" &&
@@ -190,6 +215,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
       t.attempts.push({
         key: e.key,
+        proposal: e.proposal,
+        clientRequestId: requestId(s, e.key),
         base: e.base,
         target,
         driverKind,
@@ -204,6 +231,19 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       delete t.question;
       break;
     }
+    case "launch":
+      matches();
+      check(fresh(s, t), "Dependency changed");
+      claimLaunch(s, t, a, e, reservationRoute(catalog, a.target), verifyBase);
+      break;
+    case "cancel":
+      matches();
+      cancel(s, a, e);
+      break;
+    case "reconcile":
+      matches();
+      reconcile(s, t, a, e);
+      break;
     case "observe":
       matches();
       check(
@@ -219,6 +259,34 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
           ].includes(e.state),
         "Attempt is terminal or bad state",
       );
+      if (["failed", "cancelled", "completed"].includes(e.state)) {
+        const absent =
+          e.state === "cancelled" &&
+          str(e.reason) &&
+          ![
+            a.taskId,
+            a.runId,
+            a.childThreadId,
+            a.remoteChild,
+            e.taskId,
+            e.runId,
+            e.childThreadId,
+            e.remoteChild,
+          ].some(Boolean) &&
+          ((a.state === "reserved" && a.clientRequestId) ||
+            (e.notLaunched === true && str(e.proof)));
+        check(absent && !e.followup, "Reconcile native outcome or confirm no launch");
+      } else {
+        check(!a.clientRequestId || a.launch, "Claim launch before observing work");
+        if (!a.clientRequestId && !a.taskId)
+          check(
+            ![e.taskId, e.runId, e.childThreadId, e.remoteChild, e.followup].some(Boolean),
+            "Reconcile original legacy request before attaching IDs",
+          );
+      }
+      if (a.launch && !a.taskId && (e.taskId || e.childThreadId || e.remoteChild || e.runId))
+        check(e.clientRequestId === a.clientRequestId, "Verify original launch request");
+      if (e.taskId != null) checkNativeId(s, a, e.taskId);
       if (e.remoteChild) {
         const { environmentId, threadId } = e.remoteChild;
         check(
@@ -236,11 +304,13 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
           a.taskId && str(e.followup.taskId) && str(e.followup.runId),
           "Missing follow-up identity",
         );
+        checkNativeId(s, null, e.followup.taskId);
         (a.followups ??= []).push({ taskId: e.followup.taskId, runId: e.followup.runId });
       }
       check(!a.remoteChild || !e.childThreadId, "Remote child mismatch");
       for (const k of ["taskId", "childThreadId", "runId"]) {
-        if (e[k]) {
+        if (e[k] != null) {
+          check(str(e[k]), "Invalid native ID");
           check(
             !a[k] || a[k] === e[k],
             "Native ID mismatch for " +
@@ -252,19 +322,12 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       }
       check(
         e.state === "unknown" ||
-          e.state === "failed" ||
-          (e.state === "cancelled" && str(e.reason) && (!a.taskId || a.state === "unknown")) ||
+          (e.state === "cancelled" && !a.taskId && str(e.reason)) ||
           (a.taskId && (a.childThreadId || a.remoteChild)),
         "Need native identifiers",
       );
       for (const k of ["executedModel", "actualOptions", "branch", "result", "metrics", "question"])
         if (e[k] != null) a[k] = e[k];
-      if (e.state === "completed") {
-        check(sha(e.commit) && str(e.result), "Need exact result and commit");
-        t.commit = e.commit;
-        a.commit = e.commit;
-        a.resultRev = e.rev;
-      }
       a.state = e.state;
       t.state = e.state;
       t.question = e.state === "waiting" ? (e.question ?? t.question) : null;
@@ -286,6 +349,9 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       a.resultRev = e.rev;
       t.state = "completed";
       break;
+    case "approve-landing":
+      validateLandingApproval(s, e);
+      break;
     case "delivery": {
       evidence();
       check(
@@ -299,6 +365,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         workerRepo: e.workerRepo,
         destinationRepo: e.destinationRepo,
         destinationBranch: e.destinationBranch,
+        assignedBase: a.base,
+        transfer: e.transfer,
+        installation: e.installation,
+        runtime: e.runtime,
       });
       check(snapshot.commit === e.commit, "Worker commit mismatch");
       t.delivery = { ...e, snapshot };
@@ -401,8 +471,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       if (s.phase !== "halt") s.phase = e.op;
       break;
     case "resume":
-      check(str(e.reason), "Record explicit resume");
-      s.phase = "open";
+      resume(s, e);
       break;
     case "close":
       check(occupancy(s) === 1 && str(e.reason), "Reconcile live attempts and record handoff");

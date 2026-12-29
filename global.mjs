@@ -183,7 +183,9 @@ export function globalInstall(source, mode) {
   };
   console.log(
     [
-      "TeamLead files installed for Codex, Claude Code and Antigravity. Status checks files only.",
+      "TeamLead files installed for Codex, Grok Build, Claude Code and Antigravity. Status checks files only.",
+      "Grok Build checks .cursor/skills before .agents/skills. An older copy can take precedence. No Cursor hooks or settings are changed.",
+      "Check teamlead_recover in the owning thread. If unavailable or missing thread identity, invoke $teamlead-v2 and verify the binding in T3 before scheduling.",
       "Paste this once in a trusted full-access stock T3 chat on this host:",
       "Check t3_mcp_servers_read. Register my installed read-only TeamLead tool for this environment using t3_mcp_server_update with " +
         JSON.stringify(registration) +

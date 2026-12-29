@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { dirname, join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
+import { controlStatus } from "./controls.mjs";
 import { selectBoard, sessions } from "./sessions.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -29,6 +30,9 @@ export function restore(s, thread, dir = here) {
   if (!thread || s?.lead !== thread || s.phase === "closed") return "";
   if (!validBoard(s))
     return "TeamLead V2 board cannot be verified. Suspend scheduling and report the recovery error.";
+  const { status, pending } = controlStatus(s);
+  const unidentified = pending.filter((item) => !item.taskId).length;
+  const failed = pending.filter((item) => item.cancellation?.status === "failed").length;
   return [
     "TeamLead V2 recovery. You are the existing integrating lead. Phase " +
       s.phase +
@@ -42,8 +46,26 @@ export function restore(s, thread, dir = here) {
       " show and handoff before work.",
     "Verify the current T3 environment, project and thread against the board. On any mismatch stop and report it.",
     "Reconcile saved reservations and native IDs with stock T3 first. Treat completion wakes as observations. Preserve the recorded proposal decision. Never redispatch an uncertain attempt or infer approval.",
+    ...(pending.length
+      ? [
+          pending.length +
+            " unresolved native tasks or reservations, " +
+            unidentified +
+            " without task IDs, " +
+            failed +
+            " cancellation failures.",
+          "Compare saved native signals with each attempt and follow-up for missed wakes. Record matching terminal evidence with reconcile. Do not poll or retry from silence.",
+        ]
+      : []),
+    ...(s.phase === "halt"
+      ? [
+          status === "stopping"
+            ? "Halt acknowledged, still stopping. Track each task_cancel separately. A request is not confirmation."
+            : "Halt acknowledged. No outstanding assignments.",
+        ]
+      : []),
     s.phase === "open"
-      ? "Continue only previously authorized work."
+      ? "Continue only previously authorized work. Claim launch once immediately before delegation."
       : "Scheduling is suspended until explicit owner resume. Preserve this restriction.",
   ].join(" ");
 }

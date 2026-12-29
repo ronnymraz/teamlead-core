@@ -1,3 +1,4 @@
+import { controlStatus, recoveryPlan } from "./teamlead-v2/controls.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -190,17 +191,24 @@ test("a lost write reply and stale metadata never duplicate a reservation", (t) 
   assert.equal(send(beta, 3, "reserve", reserve).revision, 4);
   assert.equal(JSON.parse(read("sessions.json")).sessions.length, 2);
   assert.match(read("sessions", id, "revision.txt"), /\/4$/);
-  send(beta, 4, "observe", { id: "work", attempt: "k3", state: "unknown" });
+  send(beta, 4, "launch", {
+    id: "work",
+    attempt: "k3",
+    proposal: "k1",
+    catalog,
+    session: get(beta, "show").history[0].at,
+  });
   assert.throws(() => send(beta, 5, "reserve", { ...reserve, attempt: "k3" }), /attempt/);
   send(beta, 5, "halt", { reason: "owner" });
   assert.match(recover(beta).content[0].text, /Phase halt/);
   assert.equal(get(beta, "handoff").reconcile[0].recordedState, "unknown");
-  send(beta, 6, "resume", { reason: "owner resumed" });
-  assert.throws(() => send(beta, 7, "reserve", { ...reserve, attempt: "k3" }), /attempt/);
-  send(beta, 7, "observe", {
+  assert.throws(() => send(beta, 6, "resume", { reason: "owner resumed" }), /Reconcile/);
+  assert.throws(() => send(beta, 6, "reserve", { ...reserve, attempt: "k3" }), /suspended/);
+  send(beta, 6, "observe", {
     id: "work",
     attempt: "k3",
     state: "running",
+    clientRequestId: get(beta, "show").tasks[0].attempts[0].clientRequestId,
     taskId: "native",
     childThreadId: "child",
   });
@@ -305,4 +313,276 @@ test("a broken peer cannot prevent a targeted halt or permit a new reservation",
   const expected = JSON.parse(before);
   expected.sessions.find((entry) => entry.id === id).phase = "closed";
   assert.deepEqual(JSON.parse(read("sessions.json")), expected);
+});
+
+test("a local owner can stop a reserved launch while the lead is offline", (t) => {
+  const { init, approve, send, run, event, get, recover } = fixture(t);
+  for (const lead of [alpha, beta]) {
+    init(lead);
+    approve(lead);
+    send(lead, 3, "reserve", reserve);
+  }
+  const before = get(alpha, "show");
+  const peer = get(beta, "show");
+  const session = before.history[0].at;
+  const launch = { session, proposal: "k1", id: "work", attempt: "k3", catalog };
+  const stop = event(alpha, 3, "pause", { session, key: "owner-stop", reason: "owner" });
+  assert.throws(() => run(beta, ["event"], JSON.stringify(stop)), /owning/);
+  assert.throws(() => send(alpha, 3, "pause", { ...stop, session: "old" }), /Session changed/);
+  assert.throws(() => send(alpha, 3, "pause", { ...stop, session: undefined }), /changed/);
+  assert.equal(JSON.parse(run(null, ["event"], JSON.stringify(stop))).phase, "pause");
+  assert.throws(() => send(alpha, 4, "launch", launch), /changed/);
+  assert.throws(() => send(alpha, 5, "launch", launch), /suspended/);
+  assert.equal(controlStatus(get(alpha, "show")).pending[0].cancellation, undefined);
+  assert.equal(get(alpha, "show").tasks[0].state, "reserved");
+  assert.match(recover(alpha).content[0].text, /Phase pause/);
+  assert.equal(run({ lead: "chat" }, ["recover"]), "");
+  assert.deepEqual(get(beta, "show"), peer);
+  const peerSession = peer.history[0].at;
+  assert.throws(
+    () => send(beta, 4, "launch", { ...launch, session: peerSession, catalog: { providers: [] } }),
+    /unavailable/,
+  );
+  assert.equal(send(beta, 4, "launch", { ...launch, session: peerSession }).occupied, 2);
+  const peerAttempt = get(beta, "show").tasks[0].attempts[0];
+  assert.notEqual(peerAttempt.clientRequestId, before.tasks[0].attempts[0].clientRequestId);
+  assert.equal(peerAttempt.state, "unknown");
+  const work = { id: "work", attempt: "k3", session: peerSession };
+  send(beta, 5, "reconcile", {
+    ...work,
+    source: "reply",
+    clientRequestId: peerAttempt.clientRequestId,
+    native: { taskId: "n", childThreadId: "child", status: "running" },
+  });
+  send(beta, 6, "halt", { session: peerSession, reason: "owner" });
+  send(beta, 7, "cancel", { ...work, taskId: "n", status: "requested" });
+  const receipt = { ...work, source: "cancel", native: { taskId: "n", status: "cancelled" } };
+  assert.throws(() => send(beta, 8, "reconcile", { ...receipt, request: "wrong" }), /receipt/);
+  assert.throws(() => send(beta, 8, "reconcile", { ...receipt, request: "k7" }), /receipt/);
+  assert.equal(
+    send(beta, 8, "cancel", { ...work, taskId: "n", request: "k7", status: "cancel_requested" })
+      .occupied,
+    2,
+  );
+  assert.equal(
+    send(beta, 9, "reconcile", {
+      ...work,
+      source: "recovery",
+      native: {
+        ...receipt.native,
+        childThreadId: "child",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+      },
+    }).occupied,
+    1,
+  );
+  assert.equal(get(alpha, "show").phase, "pause");
+});
+
+test("a lost launch reply cannot dispatch twice, even after a delayed halt and restart", (t) => {
+  const { init, approve, send, get, path, recover } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const { session, pending } = controlStatus(get(alpha, "show"));
+  const work = { session, id: "work", attempt: "k3" };
+  const launch = { ...work, proposal: "k1", catalog };
+  const md = path("BOARD.md");
+  fs.unlinkSync(md);
+  fs.symlinkSync(path("missing"), md);
+  assert.throws(() => send(alpha, 4, "launch", launch), /symbolic link/);
+  fs.unlinkSync(md);
+  assert.equal(get(alpha, "show").tasks[0].state, "unknown");
+  assert.throws(() => send(alpha, 4, "launch", launch), /already claimed/);
+  assert.throws(() => send(alpha, 5, "launch", launch), /already claimed/);
+  assert.throws(() => send(alpha, 5, "observe", { ...work, state: "failed" }), /Reconcile/);
+  assert.throws(
+    () => send(alpha, 5, "observe", { ...work, state: "cancelled", reason: "silence" }),
+    /Reconcile/,
+  );
+  const stop = { session, key: "stop", reason: "owner" };
+  assert.equal(send(alpha, 4, "halt", stop).phase, "halt");
+  assert.equal(send(alpha, 4, "halt", stop).revision, 6);
+  assert.equal(send(alpha, 4, "pause", { ...stop, key: "late" }).phase, "halt");
+  assert.match(recover(alpha).content[0].text, /1 without task IDs.*still stopping/);
+  assert.throws(() => send(alpha, 7, "resume", stop), /already used/);
+  assert.throws(() => send(alpha, 7, "resume", { session, reason: "owner" }), /Reconcile/);
+  assert.throws(
+    () => send(alpha, 7, "cancel", { ...work, taskId: "invented", status: "requested" }),
+    /mismatch/,
+  );
+  const native = { taskId: "n", childThreadId: "child", childRunId: "run", status: "running" };
+  const reply = { ...work, source: "reply", native };
+  assert.throws(() => send(alpha, 7, "reconcile", reply), /original launch/);
+  send(alpha, 7, "reconcile", { ...reply, clientRequestId: pending[0].clientRequestId });
+  assert.equal(controlStatus(get(alpha, "show")).pending[0].cancellation.status, "needed");
+  const cancel = { ...work, taskId: "n", status: "requested" };
+  send(alpha, 8, "cancel", cancel);
+  assert.throws(() => send(alpha, 8, "cancel", cancel), /already claimed/);
+  assert.throws(() => send(alpha, 9, "cancel", cancel), /already requested/);
+  send(alpha, 9, "cancel", { ...cancel, status: "failed", request: "k8", reason: "offline" });
+  assert.match(recover(alpha).content[0].text, /1 cancellation failures/);
+  assert.throws(() => send(alpha, 10, "cancel", cancel), /already requested/);
+  send(alpha, 10, "cancel", { ...cancel, request: "k8", reason: "link restored" });
+  send(alpha, 11, "cancel", { ...cancel, request: "k10", status: "cancel_requested" });
+  assert.throws(() => send(alpha, 12, "observe", { ...work, state: "cancelled" }), /Reconcile/);
+  assert.equal(controlStatus(get(alpha, "show")).status, "stopping");
+  const terminal = {
+    ...native,
+    status: "interrupted",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+  };
+  const missed = { ...work, source: "recovery", native: terminal };
+  const snapshot = get(alpha, "show");
+  const plan = (signals) => recoveryPlan(snapshot, { ...alpha, session, signals });
+  assert.deepEqual(plan([]).missed, []);
+  assert.deepEqual(plan([native]).missed, []);
+  assert.deepEqual(plan([{ ...terminal, taskId: "other" }]).missed, []);
+  assert.match(plan([{ ...terminal, childRunId: "other" }]).conflicts[0].reason, /mismatch/);
+  assert.throws(
+    () => recoveryPlan(snapshot, { ...beta, session, signals: [terminal] }),
+    /mismatch/,
+  );
+  assert.deepEqual(plan([terminal]).missed, [
+    { id: "work", attempt: "k3", taskId: "n", status: "interrupted" },
+  ]);
+  assert.deepEqual(get(alpha, "show"), snapshot);
+  for (const wrong of [
+    { taskId: "other" },
+    { childThreadId: "other" },
+    { childRunId: "other" },
+    { workState: "waiting_for_children" },
+    { hasPendingChildRuns: true },
+    { status: "cancel_requested" },
+  ])
+    assert.throws(() =>
+      send(alpha, 12, "reconcile", { ...missed, native: { ...terminal, ...wrong } }),
+    );
+  assert.equal(send(alpha, 12, "reconcile", missed).occupied, 1);
+  assert.equal(send(alpha, 12, "reconcile", missed).revision, 13);
+  const stopped = get(alpha, "show");
+  assert.equal(controlStatus(stopped).status, "stopped");
+  assert.deepEqual(recoveryPlan(stopped, { ...alpha, session, signals: [terminal] }).missed, []);
+  assert.equal(stopped.tasks[0].attempts[0].outcome.status, "interrupted");
+  assert.throws(() => send(alpha, 13, "reconcile", { ...missed, source: "wake" }), /live attempt/);
+  assert.throws(
+    () => send(alpha, 12, "resume", { session, key: "stale", reason: "owner" }),
+    /changed/,
+  );
+  assert.equal(send(alpha, 13, "resume", { session, reason: "owner" }).phase, "open");
+  assert.throws(() => send(alpha, 14, "launch", launch), /already claimed/);
+  assert.equal(get(alpha, "show").tasks[0].attempts.length, 1);
+});
+
+test("an older terminal wake cannot settle a live follow-up or discard its result", (t) => {
+  const { init, approve, send, get } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const session = get(alpha, "show").history[0].at;
+  const work = { session, id: "work", attempt: "k3" };
+  const ids = { taskId: "original", childThreadId: "child", runId: "first" };
+  send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  ids.clientRequestId = get(alpha, "show").tasks[0].attempts[0].clientRequestId;
+  send(alpha, 5, "observe", { ...work, ...ids, state: "waiting", question: "go?" });
+  send(alpha, 6, "observe", {
+    ...work,
+    state: "running",
+    followup: { taskId: "next", runId: "second" },
+  });
+  send(alpha, 7, "halt", { session, reason: "owner" });
+  const pending = () => controlStatus(get(alpha, "show")).pending.map((r) => r.taskId);
+  assert.deepEqual(pending(), ["original", "next"]);
+  send(alpha, 8, "cancel", { ...work, taskId: "next", status: "requested" });
+  const native = {
+    taskId: "original",
+    childRunId: "first",
+    childThreadId: "child",
+    status: "cancelled",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+  };
+  assert.equal(send(alpha, 9, "reconcile", { ...work, source: "wake", native }).occupied, 2);
+  assert.deepEqual(pending(), ["next"]);
+  assert.throws(() => send(alpha, 10, "resume", { session, reason: "owner" }), /Reconcile/);
+  const latest = { ...native, taskId: "next", childRunId: "second", status: "completed" };
+  const event = { ...work, source: "recovery", native: latest };
+  assert.throws(() => send(alpha, 10, "reconcile", event), /exact result/);
+  send(alpha, 10, "reconcile", { ...event, result: "finished before cancellation", commit: base });
+  assert.deepEqual(pending(), []);
+  assert.equal(get(alpha, "show").tasks[0].state, "completed");
+  assert.equal(get(alpha, "show").phase, "halt");
+});
+
+test("pre-gate reservations require reconciliation, including evidence of a verified non-launch", (t) => {
+  const { init, approve, send, get, path } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const old = get(alpha, "show");
+  delete old.tasks[0].attempts[0].clientRequestId;
+  delete old.tasks[0].attempts[0].proposal;
+  fs.writeFileSync(path("board.json"), JSON.stringify(old));
+  const work = { session: old.history[0].at, id: "work", attempt: "k3" };
+  assert.throws(() => send(alpha, 4, "launch", { ...work, proposal: "k1", catalog }), /Uncertain/);
+  send(alpha, 4, "halt", { reason: "owner" });
+  assert.throws(
+    () =>
+      send(alpha, 5, "observe", {
+        ...work,
+        taskId: "wrong",
+        childThreadId: "wrong",
+        state: "running",
+      }),
+    /legacy request/,
+  );
+  const absence = { ...work, state: "cancelled", reason: "unconfirmed" };
+  assert.throws(() => send(alpha, 5, "observe", absence), /Reconcile/);
+  send(alpha, 5, "observe", {
+    ...absence,
+    reason: "never sent",
+    notLaunched: true,
+    proof: "original request refused before submission",
+  });
+  assert.equal(send(alpha, 6, "resume", { session: work.session, reason: "owner" }).phase, "open");
+});
+
+test("an unused reservation can resume but cannot observe a launch that never happened", (t) => {
+  const { init, approve, send, get } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const session = get(alpha, "show").history[0].at;
+  const work = { session, id: "work", attempt: "k3" };
+  const ids = { taskId: "task", childThreadId: "thread", runId: "run" };
+  for (const state of ["running", "completed"]) {
+    assert.throws(
+      () => send(alpha, 4, "observe", { ...work, ...ids, state, commit: base, result: "done" }),
+      /launch/i,
+    );
+  }
+  send(alpha, 4, "pause", { session, reason: "owner paused" });
+  send(alpha, 5, "resume", { session, reason: "owner resumed" });
+  send(alpha, 6, "launch", { ...work, proposal: "k1", catalog });
+  assert.equal(get(alpha, "show").tasks[0].attempts[0].launch, "k6");
+});
+
+test("proposals and first dispatch bind the enabled provider driver", (t) => {
+  const { init, send, approve } = fixture(t);
+  init(alpha);
+  const disabled = structuredClone(catalog);
+  disabled.providers[0].models[0].enabled = false;
+  assert.throws(
+    () => send(alpha, 1, "propose", { catalog: disabled, tasks: [task] }),
+    /unavailable/,
+  );
+  approve(alpha);
+  const changed = structuredClone(catalog);
+  changed.providers[0].driverKind = "replacement";
+  assert.throws(
+    () => send(alpha, 3, "reserve", { ...reserve, catalog: changed }),
+    /driver changed/,
+  );
 });

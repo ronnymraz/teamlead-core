@@ -14,6 +14,7 @@ import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { hostStatus, updateHost } from "./teamlead-v2/claims.mjs";
 
 const cli = fileURLToPath(new URL("./teamlead-v2/tl.mjs", import.meta.url));
 const env = {
@@ -180,18 +181,33 @@ async function cycle(t, reverse) {
     assert.deepEqual(report.ready, ["W"]);
   }
 
-  const first = a.reserve(),
+  const scheduler = { root: project, common: join(project, ".git") };
+  const link = { environment: "local", host: "simulated" };
+  const connected = updateHost(scheduler, {
+    ...link,
+    link: { environmentId: link.host, epoch: null, status: "reachable" },
+    epoch: null,
+    connected: true,
+    attempts: [],
+  });
+  const disconnect = () => updateHost(scheduler, { ...connected, connected: false });
+  const first = { ...a.reserve(), ticket: a.ready().tickets.W },
     other = b.reserve();
   await interrupt(a.options, ["event"], JSON.stringify(first), () => {
     b.run(["event"], other, /Writer busy/);
+    assert.throws(disconnect, /Writer busy/);
   });
+  assert.equal(hostStatus(scheduler, link).epoch, connected.epoch);
+  disconnect();
+  assert.throws(disconnect, /Stale host epoch/);
+  assert.equal(hostStatus(scheduler, link).connected, false);
   assert.match(a.run(["recover"]), /Reconcile saved reservations/);
   assert.equal(a.run(["handoff"]).reconcile[0].attempt, first.key);
   assert.equal(b.ready().seats.occupied, 10);
   b.run(["event"], other, /project slot/);
   assert.equal(a.send(first).revision, first.rev + 1);
   const work = { id: "W", attempt: first.key };
-  a.send(a.event("observe", { ...work, state: "unknown" }));
+  const {clientRequestId} = a.send(a.event("launch", { ...work, proposal:first.proposal,catalog }));
   assert.equal(a.run(["handoff"]).reconcile[0].recordedState, "unknown");
   a.run(["event"], { ...a.reserve(), ...work }, /Unresolved attempt/);
   a.send(a.event("budget", { external: 1 }));
@@ -212,7 +228,7 @@ async function cycle(t, reverse) {
   assert.equal(b.run(["memory", "read"]).content, "peer+mine");
 
   const launch = a.event("observe", {
-    ...work,
+    ...work,clientRequestId,
     state: "running",
     taskId: "worker",
     childThreadId: "author",
@@ -230,8 +246,9 @@ async function cycle(t, reverse) {
   const commit = git(workerRepo, "rev-parse", "HEAD");
   git(workerRepo, "diff", "--check", base, commit);
   const result = { ...work, commit };
-  const completed = { state: "completed", commit, result: "inspected" };
-  a.send(a.event("observe", { ...completed, ...work }));
+  const completed = { source:"wake", commit, result: "inspected" };
+  const terminal = { status:"completed",workState:"result_available",hasPendingChildRuns:false };
+  a.send(a.event("reconcile", { ...completed, ...work,native:{...terminal,taskId:launch.taskId,childThreadId:launch.childThreadId} }));
   assert.deepEqual(b.ready().ready, ["W"]);
   a.send(a.event("check", { ...result, pass: true, proof: "git diff --check" }));
   a.send(a.event("accept", { ...result, reason: "checked" }));
@@ -246,13 +263,13 @@ async function cycle(t, reverse) {
   a.run(["preflight"], input, /clean review/);
   const review = a.reserve("R");
   a.send(review);
+  const claimed = a.send(a.event("launch",{id:"R",attempt:review.key,proposal:review.proposal,catalog}));
   a.send(
-    a.event("observe", {
-      ...completed,
+    a.event("reconcile", {
+      ...completed,clientRequestId:claimed.clientRequestId,
       id: "R",
       attempt: review.key,
-      taskId: "review",
-      childThreadId: "reader",
+      native:{...terminal,taskId: "review",childThreadId: "reader"},
     }),
   );
   const verdict = a.event("review", {

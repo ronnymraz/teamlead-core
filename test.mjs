@@ -1,3 +1,4 @@
+import { recoveryPlan } from "./teamlead-v2/controls.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
@@ -38,7 +39,7 @@ function fixture(n = 1, remoteCount = 0) {
     op,
     ...fields,
   });
-  const send = (...args) => apply(s, event(...args), { catalog });
+  const send = (...args) => apply(s, event(...args), { catalog, verifyBase: () => {} });
   send("init");
   send("propose", {
     tasks: Array.from({ length: n }, (_, i) => ({
@@ -62,43 +63,92 @@ function fixture(n = 1, remoteCount = 0) {
       ...extra,
     });
   };
+  const launch = (id = "t0") => {
+    const a = s.tasks.find((t) => t.id === id).attempts.at(-1);
+    send("launch", { id, attempt: a.key, session: s.history[0].at, proposal: s.proposal.key });
+    return a.clientRequestId;
+  };
   const finish = (id = "t0") => {
     const attempt = s.tasks.find((t) => t.id === id).attempts.at(-1).key;
     const evidence = { id, attempt, commit: sha };
-    send("observe", {
+    send("reconcile", {
       ...evidence,
-      state: "completed",
-      taskId: "task" + id,
-      childThreadId: "child" + id,
+      source: "wake",
+      session: s.history[0].at,
+      clientRequestId: launch(id),
+      native: {
+        status: "completed",
+        taskId: "task" + id,
+        childThreadId: "child" + id,
+        workState: "result_available",
+        hasPendingChildRuns: false,
+      },
       result: "done",
     });
     send("check", { ...evidence, proof: "node --test", pass: true });
     return evidence;
   };
-  return { s, send, event, reserve, finish };
+  return { s, send, event, reserve, launch, finish };
 }
 test("one-way link: reservations survive lost replies, late delivery, halt and duplicate wake", () => {
-  const { s, send, reserve, event } = fixture(11, 8);
+  const { s, send, reserve, event, launch } = fixture(11, 8);
   send("budget", { external: 1 });
   for (let i = 0; i < 8; i++) reserve("t" + i, { host: "windows" });
   const a = { id: "t0", attempt: s.tasks[0].attempts[0].key };
-  send("observe", { ...a, state: "unknown" });
+  const clientRequestId = launch();
   assert.equal(occupancy(s), 10);
   assert.throws(() => reserve("t8"), /Queue/);
   const reply = event("observe", {
     ...a,
     state: "running",
+    clientRequestId,
     taskId: "remote",
-    childThreadId: "worker",
+    remoteChild: { environmentId: "windows", threadId: "worker" },
   });
   apply(s, reply);
   send("halt", { reason: "owner" });
   assert.equal(apply(s, reply), false);
-  send("observe", { ...a, state: "cancelled" });
+  const native = {
+    taskId: reply.taskId,
+    remoteChild: reply.remoteChild,
+    status: "cancelled",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+  };
+  const outcome = { ...a, native, session: s.history[0].at, source: "wake" };
+  const completed = { ...native, status: "completed" };
+  assert.throws(
+    () => send("reconcile", { ...outcome, native: completed, commit: sha, result: "done" }),
+    /remote thread/,
+  );
+  assert.equal(
+    recoveryPlan(s, { ...bind, session: outcome.session, signals: [completed] }).conflicts.length,
+    1,
+  );
+  assert.throws(() => send("reconcile", outcome), /remote thread/);
+  assert.equal(occupancy(s), 10);
+  send("reconcile", {
+    ...outcome,
+    remoteStop: {
+      ...reply.remoteChild,
+      taskId: "remote",
+      active: false,
+      queued: false,
+      evidence: "peer thread idle",
+    },
+  });
   assert.throws(() => reserve("t8"), /dispatch/);
+  assert.throws(() => send("resume", { reason: "owner" }), /Reconcile/);
+  for (const t of s.tasks.slice(1, 8))
+    send("observe", {
+      id: t.id,
+      attempt: t.attempts[0].key,
+      state: "cancelled",
+      reason: "confirmed never sent",
+    });
   send("resume", { reason: "owner" });
   reserve("t8");
-  assert.equal(occupancy(s), 10);
+  assert.equal(occupancy(s), 3);
   assert.throws(() => send("observe", { ...a, state: "running" }), /terminal/);
 });
 test("scope, grants, revocation and rejected retries", () => {
@@ -226,7 +276,7 @@ test("CLI adoption, conflict, digest preservation and clean removal", async (t) 
 });
 
 test("team ceiling, identity, stale revision and separate follow-up run", () => {
-  const { s, send, reserve } = fixture(2);
+  const { s, send, reserve, launch } = fixture(2);
   s.cap = 2;
   reserve();
   assert.throws(() => reserve("t1"), /Queue/);
@@ -235,6 +285,7 @@ test("team ceiling, identity, stale revision and separate follow-up run", () => 
   const ev = {
     id: "t0",
     attempt: s.tasks[0].attempts[0].key,
+    clientRequestId: launch(),
     taskId: "initial",
     childThreadId: "child",
   };
@@ -282,17 +333,33 @@ test("independent objections survive a second opinion, no repeat escalation on c
   assert.equal(s.tasks[0].hold, false);
 });
 test("stock remote identity, no dispatch cancellation and release external seat", () => {
-  const { s, send, reserve } = fixture(2, 1);
+  const { s, send, reserve, launch } = fixture(2, 1);
   reserve("t0", { host: "windows" });
   send("observe", {
     id: "t0",
     attempt: s.tasks[0].attempts.at(-1).key,
     taskId: "task",
     childThreadId: null,
+    clientRequestId: launch(),
     remoteChild: { environmentId: "windows", threadId: "remote" },
     state: "running",
   });
-  send("observe", { id: "t0", attempt: s.tasks[0].attempts.at(-1).key, state: "cancelled" });
+  const work = { id: "t0", attempt: s.tasks[0].attempts.at(-1).key };
+  assert.throws(() => send("observe", { ...work, state: "cancelled" }), /Reconcile/);
+  send("observe", { ...work, state: "running", followup: { taskId: "next", runId: "next-run" } });
+  const remoteChild = { environmentId: "windows", threadId: "remote" };
+  const native = {
+    remoteChild,
+    childRunId: null,
+    workState: "result_available",
+    hasPendingChildRuns: false,
+    status: "completed",
+  };
+  const complete = { ...work, session: s.history[0].at, source: "wake", commit: sha, result: "ok" };
+  send("reconcile", { ...complete, native: { ...native, taskId: "next" } });
+  assert.equal(occupancy(s), 2);
+  send("reconcile", { ...complete, native: { ...native, taskId: "task" } });
+  assert.equal(occupancy(s), 1);
   reserve("t1");
   send("observe", {
     id: "t1",
@@ -336,19 +403,38 @@ test("recover a crashed writer, protect older notes, skip linked files", () => {
   }
 });
 test("native ID mismatch fails closed and recovers without copying encoded identifiers", () => {
-  const { s, send, reserve } = fixture();
+  const { s, send, reserve, launch } = fixture();
   reserve();
   const ids = { id: "t0", attempt: s.tasks[0].attempts.at(-1).key };
   send("observe", {
     ...ids,
     state: "running",
+    clientRequestId: launch(),
     taskId: "node%3At",
     childThreadId: "thread%3Achild",
     runId: "r%253A1",
   });
-  const done = { ...ids, state: "completed", commit: sha, result: "verified" };
-  assert.throws(() => send("observe", { ...done, runId: "r%3A1" }), /mismatch/);
-  send("observe", done);
+  const native = {
+    taskId: "node%3At",
+    childThreadId: "thread%3Achild",
+    childRunId: "r%253A1",
+    status: "completed",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+  };
+  const done = {
+    ...ids,
+    source: "wake",
+    session: s.history[0].at,
+    native,
+    commit: sha,
+    result: "verified",
+  };
+  assert.throws(
+    () => send("reconcile", { ...done, native: { ...native, childRunId: "r%3A1" } }),
+    /mismatch/,
+  );
+  send("reconcile", done);
   assert.equal(s.tasks[0].attempts.length, 1);
   assert.equal(s.tasks[0].state, "completed");
 });
@@ -810,11 +896,20 @@ test("a session requires a separate decision and fresh catalog, then reports onl
   );
   send("reserve", reserve);
   const result = { id: "build", attempt: "r3", commit: base };
-  send("observe", {
+  const session = run("show").history[0].at;
+  send("launch", { id: result.id, attempt: result.attempt, proposal: "r1", session, catalog });
+  send("reconcile", {
     ...result,
-    state: "completed",
-    taskId: "worker",
-    childThreadId: "child",
+    session,
+    source: "wake",
+    clientRequestId: run("show").tasks[0].attempts[0].clientRequestId,
+    native: {
+      taskId: "worker",
+      childThreadId: "child",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+    },
     result: "ready",
   });
   send("check", { ...result, proof: "verified", pass: true });
@@ -849,4 +944,52 @@ test("a session requires a separate decision and fresh catalog, then reports onl
     JSON.parse(prefix + fs.readFileSync(join(path, "board-1.txt"), "utf8")).pageHash,
     /^[a-f0-9]{64}$/,
   );
+});
+
+test("legacy repeated task IDs require exact run evidence and isolate ambiguous wakes", () => {
+  const { s, send, reserve } = fixture();
+  reserve();
+  const a = s.tasks[0].attempts[0];
+  delete a.clientRequestId;
+  const work = { id: "t0", attempt: a.key, session: s.history[0].at };
+  const native = { taskId: "legacy", childThreadId: "child", childRunId: "one", status: "running" };
+  assert.throws(() => send("reconcile", { ...work, native, source: "recovery" }), /legacy request/);
+  send("reconcile", {
+    ...work,
+    native,
+    source: "recovery",
+    proof: "verified original request and task",
+  });
+  a.followups = [{ taskId: "legacy", runId: "two" }];
+  send("halt", { reason: "owner" });
+  const cancel = { ...work, taskId: "legacy", status: "requested" };
+  assert.throws(() => send("cancel", cancel), /Ambiguous/);
+  send("cancel", { ...cancel, runId: "one" });
+  const terminal = {
+    ...native,
+    status: "cancelled",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+  };
+  const second = { ...terminal, latestTerminalRunId: "two", latestTerminalStatus: "cancelled" };
+  assert.throws(
+    () =>
+      send("reconcile", {
+        ...work,
+        source: "wake",
+        native: { ...second, latestTerminalStatus: "completed" },
+      }),
+    /terminal/,
+  );
+  const plan = recoveryPlan(s, {
+    ...bind,
+    session: work.session,
+    signals: [{ ...terminal, childThreadId: "wrong" }, second],
+  });
+  assert.equal(plan.conflicts.length, 1);
+  assert.equal(plan.missed[0].runId, "two");
+  send("reconcile", { ...work, source: "wake", native: second });
+  assert.equal(occupancy(s), 2);
+  send("reconcile", { ...work, source: "wake", native: terminal });
+  assert.equal(occupancy(s), 1);
 });

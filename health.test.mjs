@@ -160,7 +160,52 @@ test("only declared active lessons conflict, without leaking claims, evidence or
     ["missing-evidence", "topics/a.md", 3],
     ["missing-evidence", "topics/b.md", 1],
     ["conflicting-lessons", "topics/b.md", 1],
+    ["conflicting-lessons", "topics/b.md", 2],
     ["invalid-lesson", "topics/b.md", 4],
   ]);
   assert.deepEqual(report.findings[2].related, { path: "topics/a.md", line: 2 });
+});
+
+test("disjoint versions, providers and path segments do not conflict", () => {
+  const rule = (value, scope) =>
+    "<!-- tl:lesson " +
+    JSON.stringify({
+      key: "export",
+      value,
+      evidence: "check",
+      scope: { taskType: "code", version: "2", paths: ["src/a"], provider: "one", ...scope },
+    }) +
+    " -->";
+  const content = [
+    rule("keep"),
+    rule("drop", { paths: ["src/ab"] }),
+    rule("drop", { version: "3" }),
+    rule("drop", { provider: "two" }),
+    rule("drop", { paths: ["src/a/index.ts"] }),
+  ].join("\n");
+  assert.deepEqual(locations([index("topics/rules.md"), note("topics/rules.md", content)]), [
+    ["conflicting-lessons", "topics/rules.md", 5],
+  ]);
+});
+
+test("a matching first scope cannot mask a conflict in a second scope", () => {
+  const rules = [
+    ["one", ["p1"]],
+    ["two", ["p2"]],
+    ["one", ["p1", "p2"]],
+  ];
+  const body = rules
+    .map(
+      ([value, paths]) =>
+        "<!-- tl:lesson " +
+        JSON.stringify({ key: "rule", value, scope: { paths }, evidence: "fixture" }) +
+        " -->",
+    )
+    .join("\n");
+  assert.deepEqual(locations([index(body)]), [["conflicting-lessons", "MEMORY.md", 3]]);
+});
+
+test("identical values do not conflict across overlapping scopes", () => {
+  const marker = '<!-- tl:lesson {"key":"rule","value":"same","evidence":"local"} -->';
+  assert.deepEqual(locations([index(marker + "\n" + marker)]), []);
 });

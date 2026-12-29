@@ -67,7 +67,26 @@ function parseLesson(text) {
   }
 }
 
-export function memoryHealth(notes) {
+function sameArea(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const x = a.replace(/\/$/, ""),
+    y = b.replace(/\/$/, "");
+  return x === "." || y === "." || x === y || x.startsWith(y + "/") || y.startsWith(x + "/");
+}
+
+export function overlap(a, b) {
+  if (!a || !b) return true;
+  if (
+    (a.taskType && b.taskType && a.taskType !== b.taskType) ||
+    (a.version && b.version && a.version !== b.version) ||
+    (a.provider && b.provider && a.provider !== b.provider)
+  )
+    return false;
+  if (!Array.isArray(a.paths) || !Array.isArray(b.paths)) return true;
+  return a.paths.some((x) => b.paths.some((y) => sameArea(x, y)));
+}
+
+export function memoryHealth(notes, onLesson) {
   const files = new Map();
   for (const note of notes) {
     const content = historical(note.path) ? "" : note.content;
@@ -128,9 +147,14 @@ export function memoryHealth(notes) {
         activeLessons++;
         if (!nonempty(lesson.evidence))
           warn("missing-evidence", "Add an evidence string citing a check, commit or observation.");
-        const prior = lessons.get(lesson.key);
-        if (!prior) lessons.set(lesson.key, { value: lesson.value, location: { path, line } });
-        else if (prior.value !== lesson.value)
+        onLesson?.(lesson, { path, line });
+        const group = lessons.get(lesson.key) ?? [];
+        const prior = group.find(
+          ({ rule }) => rule.value !== lesson.value && overlap(rule.scope, lesson.scope),
+        );
+        group.push({ rule: lesson, location: { path, line } });
+        lessons.set(lesson.key, group);
+        if (prior)
           warn(
             "conflicting-lessons",
             "Resolve different active values for this key or narrow its scope.",

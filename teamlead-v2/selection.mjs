@@ -1,3 +1,5 @@
+import { MIN_SAMPLES, outcomeIndex, outcomeRank } from "./outcomes.mjs";
+
 // Proposes a delegate target from a raw orchestrator_capabilities result. It never dispatches,
 // and a proposal is not permission to start work or evidence of a review.
 //
@@ -5,14 +7,15 @@
 //   { providerInstanceId, model, effort, options }
 //   effort is matched to the model's advertised effort key. options is {id: value} or
 //   [{id, value}] with exact advertised ids.
-// history (comparable means same role and complexity; pass only outcomes still worth weighing):
-//   [{ providerInstanceId?, model, role, complexity, outcome }]
-//   model is the executed model. Only "accepted" and "rejected" count toward its record.
+// history: see outcomes.mjs for verified execution fields and deduplication.
+// taskType, when supplied, must match the outcome's taskType.
 // capacity (anything omitted is unknown, not full):
 //   { freeSlots?, providers?: { [providerInstanceId]: { available?, remaining?, reason? } } }
 //   remaining is the unused fraction of the provider's usage limit, from 0 to 1.
 
-const ROLES = ["implementation", "review"];
+import { reviewIdentity } from "./grok.mjs";
+
+const ROLES = ["implementation", "review", "advisory"];
 const COMPLEXITIES = ["low", "medium", "high"];
 const EFFORT_KEYS = [
   "reasoningEffort",
@@ -52,7 +55,7 @@ function readPreferred(preferred) {
       new Set(entries.map(([key]) => key)).size === entries.length,
     "preferred.options needs one value per option id",
   );
-  return { providerInstanceId, model, effort, options: entries };
+  return { providerInstanceId, model, effort, options: entries, exact: options != null };
 }
 
 function readCapacity(capacity) {
@@ -75,12 +78,21 @@ function readCapacity(capacity) {
   return { freeSlots, limits };
 }
 
+function disabled(entry) {
+  return (
+    (Object.hasOwn(entry, "enabled") && entry.enabled !== true) ||
+    (Object.hasOwn(entry, "available") && entry.available !== true) ||
+    entry.disabled === true
+  );
+}
+
 function blocked(catalog, provider, limit) {
   const constraints = list(provider.constraints).filter(isText).join(" ");
-  if (provider.canRunChildTask !== true)
+  if (disabled(provider) || provider.canRunChildTask !== true)
     return constraints || "The catalog does not report that it can run child tasks.";
   if (
-    provider.canRunCrossProviderChildTask === false &&
+    provider.canRunCrossProviderChildTask !== undefined &&
+    provider.canRunCrossProviderChildTask !== true &&
     provider.providerInstanceId !== catalog.inheritedProviderInstanceId
   )
     return constraints || "It cannot run child tasks for a lead on another provider.";
@@ -89,28 +101,59 @@ function blocked(catalog, provider, limit) {
   return null;
 }
 
+// Duplicate identifiers make the advertised capabilities ambiguous. Never
+// union their options or let catalog order choose an identity.
+function unique(items, field) {
+  const byId = new Map();
+  for (const item of list(items)) {
+    const id = item?.[field];
+    if (isText(id)) byId.set(id, byId.has(id) ? null : item);
+  }
+  return [...byId.values()].filter(Boolean);
+}
+
 function readProviders(catalog, limits) {
-  const seen = new Set();
-  return list(catalog?.providers).flatMap((provider) => {
-    const id = provider?.providerInstanceId;
-    if (!isText(id) || seen.has(id)) return [];
-    seen.add(id);
-    const models = new Map();
-    for (const model of list(provider.models)) {
-      if (!isText(model?.id) || models.has(model.id)) continue;
-      const options = list(model.options).filter((o) => isText(o?.id) && Array.isArray(o.values));
-      models.set(model.id, { id: model.id, favorite: model.favorite === true, options });
-    }
+  return unique(catalog?.providers, "providerInstanceId").map((provider) => {
+    const id = provider.providerInstanceId;
+    const models = unique(provider.models, "id")
+      .filter((model) => !disabled(model))
+      .map((model) => ({
+        id: model.id,
+        favorite: model.favorite === true,
+        options: unique(model.options, "id").filter((o) => !disabled(o) && Array.isArray(o.values)),
+      }));
     const limit = limits.get(id);
     return {
       id,
       driver: isText(provider.driverKind) ? provider.driverKind : null,
-      models: [...models.values()],
+      models,
       omitted: provider.omittedModels > 0 ? provider.omittedModels : 0,
       blocked: blocked(catalog, provider, limit),
       low: limit?.remaining != null && limit.remaining <= LOW_CAPACITY,
     };
   });
+}
+
+export function assertCapacity(capacity, id) {
+  const { limits, freeSlots } = readCapacity(capacity);
+  const limit = limits.get(id);
+  check(freeSlots !== 0, "No free provider slots");
+  check(limit?.available !== false && limit?.remaining !== 0, "Provider unavailable: " + id);
+  return limits;
+}
+
+export function assertAvailable(catalog, target, capacity) {
+  check(Array.isArray(catalog?.providers), "Include the live provider catalog");
+  const limits = assertCapacity(capacity, target.providerInstanceId);
+  const provider = readProviders(catalog, limits).find((p) => p.id === target.providerInstanceId);
+  check(provider && !provider.blocked, "Provider unavailable: " + target.providerInstanceId);
+  const model = provider.models.find((m) => m.id === target.model);
+  check(model, "Model unavailable: " + target.model);
+  for (const [id, value] of readPreferred(target).options)
+    check(
+      model.options.some((o) => o.id === id && o.values.includes(value)),
+      "Unsupported option: " + id,
+    );
 }
 
 // Same words in any order are one family, so claude-opus-5-6 follows claude-opus-5-5 and
@@ -155,7 +198,7 @@ function fitOptions(model, preferred, complexity) {
     if (!conflict && dial?.values.includes(preferred.effort))
       options.set(dial.id, preferred.effort);
     else unmet.push(setting(["effort", preferred.effort]));
-  } else if (unmet.length) effortNote = "";
+  } else if (unmet.length || preferred.exact) effortNote = "";
   else if (!dial) effortNote = "No effort setting is advertised, so none is set.";
   else if (!options.has(dial.id)) {
     if (dial.values.includes(complexity)) {
@@ -227,10 +270,11 @@ export function selectModel({
   preferred = null,
   exclude = {},
   history = null,
+  taskType,
   capacity = null,
   implementationProvider = null,
 }) {
-  check(ROLES.includes(role), "role must be implementation or review");
+  check(ROLES.includes(role), "role must be implementation, review or advisory");
   check(COMPLEXITIES.includes(complexity), "complexity must be low, medium or high");
   check(history == null || Array.isArray(history), "history must be an array or null");
   check(
@@ -251,7 +295,8 @@ export function selectModel({
     if (omitProviders.includes(p.id)) p.blocked = "Excluded by the owner.";
     p.models = p.models.filter((m) => !omitModels.includes(m.id));
   }
-  const outcomes = list(history).filter((h) => isText(h?.model));
+  check(taskType === undefined || isText(taskType), "taskType must be a non-empty string");
+  const outcomes = outcomeIndex(history, { role, complexity, taskType, providers });
 
   const author = role === "review" ? (implementationProvider ?? null) : null;
   const authorDriver =
@@ -263,40 +308,27 @@ export function selectModel({
     if (author === null) return 0;
     if (provider.id === author) return 0;
     if (provider.driver === null || authorDriver === null) return 0.5;
-    return provider.driver === authorDriver ? 0 : 1;
+    return reviewIdentity(provider.driver) === reviewIdentity(authorDriver) ? 0 : 1;
   };
 
   const ranked = providers
     .filter((provider) => !provider.blocked)
     .flatMap((provider) =>
       provider.models.map((model) => {
-        const comparable = outcomes.filter(
-          (h) =>
-            h.model === model.id &&
-            (h.providerInstanceId ?? provider.id) === provider.id &&
-            h.role === role &&
-            h.complexity === complexity,
-        );
-        const accepted = comparable.filter((h) => h.outcome === "accepted").length;
-        const total = accepted + comparable.filter((h) => h.outcome === "rejected").length;
-        const corrections = comparable.filter(
-          (h) => h.outcome === "accepted" && h.corrections > 0,
-        ).length;
+        const fit = fitOptions(model, wanted, complexity);
+        const stats = outcomes.summary(provider.id, model.id, fit.options);
         const inherited =
           provider.id === catalog.inheritedProviderInstanceId &&
           model.id === catalog.inheritedModel;
         return {
           provider,
           model,
-          total,
-          accepted,
-          corrections,
-          ...fitOptions(model, wanted, complexity),
+          stats,
+          ...fit,
           rank: [
             independence(provider),
             provider.low ? 0 : 1,
-            // One result moves an untried model's 1/2 only part way, so it is not treated as proof.
-            (accepted + 1 - corrections * 0.5) / (total + 2),
+            ...outcomeRank(stats),
             model.favorite ? 1 : 0,
             inherited ? 1 : 0,
           ],
@@ -314,21 +346,37 @@ export function selectModel({
     ].filter(Boolean);
   const chosen = ranked.find((c) => !differs(c).length && !c.unmet.length);
 
-  const used = [wanted.model, chosen?.model.id, ...outcomes.map((h) => h.model)].filter(Boolean);
-  const predecessor = (c) => {
+  const used = [wanted.model, chosen?.model.id].filter(Boolean);
+  const mentioned = [
+    ...new Set([
+      ...used,
+      ...list(history)
+        .map((h) => h?.model)
+        .filter(isText),
+    ]),
+  ];
+  const predecessor = (c, names = used) => {
     if (c.provider.models.some((m) => isNewer(m.id, c.model.id))) return null;
-    return used
+    return names
       .filter((id) => isNewer(c.model.id, id))
       .reduce((best, id) => (best === null || isNewer(id, best) ? id : best), null);
   };
   const facts = (c) => {
-    const older = predecessor(c);
+    const older = predecessor(c, mentioned);
+    const { sampleSize, accepted, firstPass, sufficient, missing, outages } = c.stats;
     return [
       older ? "Newer version of " + older + "." : "",
-      c.total
-        ? c.accepted + " of " + c.total + " comparable outcomes accepted."
-        : "No comparable outcomes recorded.",
-      c.corrections ? c.corrections + " accepted after corrections." : "",
+      sampleSize
+        ? accepted +
+          " of " +
+          sampleSize +
+          " verified comparable outcomes accepted, " +
+          firstPass +
+          " first pass."
+        : "No comparable outcomes recorded (n=0).",
+      !sufficient ? "Below " + MIN_SAMPLES + " samples. Using default ranking for this model." : "",
+      missing ? missing + " incomplete." : "",
+      outages ? outages + " outages excluded." : "",
       c.provider.low ? "Provider capacity is low." : "",
     ];
   };
@@ -354,6 +402,7 @@ export function selectModel({
     .slice(0, MAX_ALTERNATIVES)
     .map((c) => ({
       target: propose(c),
+      stats: c.stats,
       why: [
         ...facts(c),
         author !== null && independence(c.provider) === 0
@@ -369,6 +418,7 @@ export function selectModel({
   if (!chosen)
     return {
       target: null,
+      missingHistory: outcomes.missing,
       why:
         omitModels.includes(wanted.model) || omitProviders.includes(wanted.providerInstanceId)
           ? "The requested target is excluded by the owner."
@@ -376,7 +426,12 @@ export function selectModel({
       alternatives,
     };
   if (waiting)
-    return { target: null, why: "No free team slot. Queue until one frees.", alternatives };
+    return {
+      target: null,
+      missingHistory: outcomes.missing,
+      why: "No free team slot. Queue until one frees.",
+      alternatives,
+    };
 
   const reviewNote = () => {
     if (role !== "review") return "";
@@ -396,6 +451,8 @@ export function selectModel({
   ];
   return {
     target: propose(chosen),
+    stats: chosen.stats,
+    missingHistory: outcomes.missing,
     why: [
       explicit.length ? "Uses the requested " + explicit.join(", ") + "." : "",
       reviewNote(),

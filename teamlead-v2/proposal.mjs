@@ -77,6 +77,7 @@ function assignments(s, tasks) {
     );
     const target = routing(item.target);
     const a = { id, title, deps, role, scope, checks, base, repository, branch, host, target, why };
+    if (item.driverKind !== undefined) {check(text(item.driverKind),"Invalid approved driver");a.driverKind=item.driverKind;}
     if (item.writePaths !== undefined) a.writePaths = validateWritePaths(item.writePaths);
     check(
       Object.keys(item).every((k) => Object.hasOwn(a, k)),

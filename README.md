@@ -113,3 +113,15 @@ Choose **TeamLead board** to the left of **New TeamLead** to select a team, open
 Pause and Stop are requests to the lead. A busy provider may defer them. Check the lead and all running assignments before assuming work has stopped. On a failed steer, refresh and retry. On a lost reply, reconcile in the same lead before retrying. A cancelled assignment may have committed locally. Inspect the original worktree and SHA before requesting another implementation.
 
 Use the current skill copy with this UI. If updating an older copy, stop and reconcile active work, preserve your edits and move the previous skill folder out of the discovery path before installing. UI memory edits use the stock file revision check and back up earlier text under .teamlead/v2/backups. Core command backups stay in the Git common directory. Neither location should be published. Switch back to the bundled frontend using the desktop View menu. This leaves project files intact.
+
+## Grok Build through Cursor
+
+Use a signed-in Cursor provider that advertises Grok Build in T3. Check the current model and effort in the proposed team. A catalog match is advisory. It does not confirm execution, quota or automatic lead recovery. For project skill discovery in a trusted Full access project use `node install.mjs /absolute/project --grok`. It shares the project .agents skill. A same-name Cursor project skill can take precedence. There is no Grok-only removal of the shared copy. Use project removal only when all its users are finished. If T3 does not supply the thread identity, verify the binding manually before continuing.
+
+## Recover and verify work
+
+Use `controls` for recorded phase and pending runs. Pause stops new scheduling. Halt also requests cancellation. Acknowledgment can arrive before the worker stops. Keep the seat occupied until the native evidence settles. A disconnected linked host must be reconciled at the original primary checkout. There is no independent offline scheduler.
+
+Use the [event guide](teamlead-v2/EVENTS.md) for the one-use launch claim, host registration, and the separately approved local fast-forward. A changed commit needs a fresh review. Landing, installation and runtime reload have distinct evidence. Leave the checkout idle during landing. Git ref and index guards cannot prevent an unrelated program from writing a file concurrently.
+
+Use a scoped memory brief to find prior failures and controls. A repeated defect, avoidable intervention or safety issue needs an executable regression and evidence of the fix. Keep exceptions open. See [behavioral checks](evals/behavior/README.md) for paired trials and [endurance checks](endurance/README.md) for recovery exercises. The optional session summary contains only identity, revision, capture time and counts. Private incident details remain in project memory. Review sensitive material before recording it. Filtering is best effort.
