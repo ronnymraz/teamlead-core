@@ -126,7 +126,7 @@ export function resume(s, e) {
 // that reused a task ID need the individual outcome from the child thread.
 function legacyOutcome(a, n, proof) {
   const matching = runs(a).filter((r) => r.taskId === n.taskId);
-  if (!settled(n) || matching.length < 2) return;
+  if (n.remoteChild || !settled(n) || matching.length < 2) return;
   check(
     text(n.childThreadId) &&
       n.childThreadId === a.childThreadId &&
@@ -138,11 +138,16 @@ function legacyOutcome(a, n, proof) {
       matching.some((r) => r.runId === proof.runId) &&
       text(n.latestTerminalRunId) &&
       terminal.includes(n.latestTerminalStatus) &&
-      matching.some((r) => r.runId === n.latestTerminalRunId) &&
       (proof.runId !== n.latestTerminalRunId || n.latestTerminalStatus === proof.status),
     "Verify each repeated task ID against the original thread's terminal runs",
   );
   return proof;
+}
+
+function signalRunId(n, evidence = n) {
+  return n.remoteChild
+    ? (n.childRunId ?? n.remoteChild.runId ?? evidence.remoteStop?.runId)
+    : (evidence.legacyRun?.runId ?? n.childRunId);
 }
 
 function matchingRun(a, taskId, runId) {
@@ -213,9 +218,9 @@ function checkChildIdentity(environment, a, runId, n) {
 }
 
 // The host can cancel its local record while the disconnected peer keeps working.
-function checkRemoteStop(n, runId, proof, stopping) {
+function checkRemoteStop(n, runId, proof, required) {
   const remote = n.remoteChild;
-  if (!remote || (n.status === "completed" && !stopping) || !terminal.includes(n.status)) return;
+  if (!remote || (n.status === "completed" && !required) || !terminal.includes(n.status)) return;
   check(
     proof?.environmentId === remote.environmentId &&
       proof.threadId === remote.threadId &&
@@ -261,14 +266,12 @@ export function recoveryPlan(s, { environment, project, lead, session, signals =
     const repeated = runs(attemptRecord).filter((r) => r.taskId === taskId).length > 1;
     const key = { id, attempt, taskId, ...(repeated && { runId }) };
     try {
-      const candidates = repeated
-        ? matches.filter((n) => (n.legacyRun?.runId ?? n.childRunId) === runId)
-        : matches;
+      const candidates = repeated ? matches.filter((n) => signalRunId(n) === runId) : matches;
       if (
         !candidates.length &&
         repeated &&
         matches.every((n) =>
-          runs(attemptRecord).some((r) => r.taskId === taskId && r.runId === n.legacyRun?.runId),
+          runs(attemptRecord).some((r) => r.taskId === taskId && r.runId === signalRunId(n)),
         )
       )
         continue;
@@ -281,7 +284,7 @@ export function recoveryPlan(s, { environment, project, lead, session, signals =
           n,
           runId ?? n.childRunId,
           n.remoteStop,
-          s.phase === "halt" || item.cancellation,
+          s.phase === "halt" || item.cancellation || repeated,
         );
         missed.push({ ...key, status: legacy?.status ?? n.status });
       }
@@ -305,11 +308,7 @@ export function reconcile(s, t, a, e) {
   const legacy = legacyOutcome(a, n, e.legacyRun);
   const statusForRun = legacy?.status ?? n.status;
   const run = a.taskId
-    ? matchingRun(
-        a,
-        n.taskId,
-        legacy?.runId ?? n.childRunId ?? n.remoteChild?.runId ?? e.remoteStop?.runId,
-      )
+    ? matchingRun(a, n.taskId, signalRunId(n, { legacyRun: legacy, remoteStop: e.remoteStop }))
     : a;
   check(!run.outcome, "Native task already terminal");
   if (a.clientRequestId) {
@@ -335,7 +334,9 @@ export function reconcile(s, t, a, e) {
       n,
       run.runId ?? n.childRunId,
       e.remoteStop,
-      s.phase === "halt" || run.cancellation,
+      s.phase === "halt" ||
+        run.cancellation ||
+        runs(a).filter((r) => r.taskId === n.taskId).length > 1,
     );
     if (statusForRun === "completed" && run === latest)
       check(

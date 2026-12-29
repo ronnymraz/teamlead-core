@@ -1011,3 +1011,93 @@ test("legacy repeated task IDs require exact run evidence and isolate ambiguous 
   assert.equal(s.tasks[0].state, "completed");
   assert.equal(occupancy(s), 1);
 });
+
+for (const linked of [true, false]) {
+  test(
+    linked
+      ? "legacy linked runs settle separately from peer stop evidence"
+      : "legacy local runs survive an unrelated later turn on the same thread",
+    () => {
+      const { s, send, reserve } = fixture(1, linked ? 1 : 0);
+      reserve("t0", linked ? { host: "windows" } : {});
+      const a = s.tasks[0].attempts[0];
+      const taskId = "old";
+      const remoteChild = { environmentId: "windows", threadId: "child" };
+      delete a.clientRequestId;
+      Object.assign(a, {
+        taskId,
+        runId: "one",
+        state: "running",
+        followups: [{ taskId, runId: "two" }],
+        ...(linked ? { remoteChild } : { childThreadId: "child" }),
+      });
+      send("halt", { reason: "owner" });
+      const session = s.history[0].at;
+      const native = {
+        taskId,
+        status: "cancelled",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+        ...(linked
+          ? {
+              remoteChild,
+              childThreadId: null,
+              childRunId: null,
+              latestTerminalRunId: null,
+              latestTerminalStatus: null,
+            }
+          : {
+              childThreadId: "child",
+              childRunId: "one",
+              latestTerminalRunId: "unrelated",
+              latestTerminalStatus: "completed",
+            }),
+      };
+      const proof = (runId) =>
+        linked
+          ? {
+              remoteStop: {
+                ...remoteChild,
+                taskId,
+                runId,
+                active: false,
+                queued: false,
+                evidence: "peer idle",
+              },
+            }
+          : { legacyRun: { threadId: "child", runId, status: "cancelled" } };
+      const plan = (...ids) =>
+        recoveryPlan(s, {
+          ...bind,
+          session,
+          signals: ids.map((id) => ({ ...native, ...proof(id) })),
+        });
+      const settle = (fields) =>
+        send("reconcile", {
+          id: "t0",
+          attempt: a.key,
+          session,
+          source: "recovery",
+          native,
+          ...fields,
+        });
+      assert.throws(() => settle({}));
+      assert.throws(() => settle(proof("unrelated")));
+      if (linked)
+        assert.throws(
+          () => settle({ remoteStop: { ...proof("one").remoteStop, queued: true } }),
+          /remote thread/,
+        );
+      assert.deepEqual(plan("two").conflicts, []);
+      assert.deepEqual(
+        plan("two", "one").missed.map((item) => item.runId),
+        ["one", "two"],
+      );
+      settle(proof("two"));
+      assert.throws(() => send("resume", { reason: "owner" }), /Reconcile/);
+      settle(proof("one"));
+      assert.equal(occupancy(s), 1);
+      send("resume", { reason: "owner" });
+    },
+  );
+}
