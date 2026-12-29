@@ -1,4 +1,17 @@
-# TeamLead V2 for T3 Code
+# TeamLead V2 Core
+
+TeamLead helps you plan work with coding agents, approve assignments, and pick up a session after a restart. It works in a regular T3 Code chat. The [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/tree/teamlead/v2) is optional.
+
+This is an independent, unofficial project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
+
+## Get the source
+
+```sh
+git clone https://github.com/ronnymraz/teamlead-core.git
+cd teamlead-core
+```
+
+Review the installer before running it. To run the tests locally without installing the skill, use Node 24 and run `node --test test.mjs *.test.mjs evals/behavior/run.test.mjs`. The [behavior replay guide](./evals/behavior/README.md) covers the public scenarios.
 
 ## Install once on this Mac
 
