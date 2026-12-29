@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { requireThat as check } from "./files.mjs";
 import { remainingCorrections } from "./integration.mjs";
-import { active, current, occupancy, route } from "./policy.mjs";
+import { active, current, occupancy, reservationRoute } from "./policy.mjs";
 import { authorizeReservation, validateWritePaths } from "./proposal.mjs";
 
 const PROJECT_LIMIT = 10;
@@ -122,7 +122,7 @@ function eligible(s, t, event, project, { catalog, capacity }) {
       !recent.every((a) => a.state === "failed" || a.state === "cancelled"),
     "Failure retry limit reached. Propose a new assignment.",
   );
-  if (catalog !== undefined) route(catalog, t.assignment.target);
+  if (catalog !== undefined) reservationRoute(catalog, t.assignment.target);
   checkCapacity(capacity, t.assignment.target.providerInstanceId);
   check(project.seats.local < s.cap, "Queue until a slot frees on this team");
   check(project.seats.occupied < PROJECT_LIMIT, "Queue until a project slot frees");
@@ -136,7 +136,7 @@ function eligible(s, t, event, project, { catalog, capacity }) {
 }
 
 // Each candidate is evaluated independently. Recheck under the writer lock after each reserve.
-export function readiness(s, boards, { catalog, capacity, byHost = {} } = {}) {
+export function readiness(s, boards, { catalog, capacity, byHost = {} } = {}, verifyBase) {
   const project = projectState(s, boards);
   const ready = [],
     blocked = [];
@@ -158,6 +158,7 @@ export function readiness(s, boards, { catalog, capacity, byHost = {} } = {}) {
     };
     try {
       eligible(s, t, event, project, resources);
+      verifyBase?.(assignment);
       ready.push(t.id);
     } catch (error) {
       blocked.push({ id: t.id, reason: error.message });

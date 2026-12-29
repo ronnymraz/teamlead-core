@@ -84,6 +84,14 @@ function charge(s, t) {
   check(remainingCorrections(s, t) !== 0, "Correction limit reached");
   t.corrections++;
 }
+export function reservationRoute(catalog, request) {
+  const target = route(catalog, request);
+  const { driverKind } = catalog.providers.find(
+    (p) => p.providerInstanceId === target.providerInstanceId,
+  );
+  check(str(driverKind), "Supply driverKind from the live provider catalog before reserving.");
+  return { target, driverKind };
+}
 export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
   check(str(e.key), "Supply a stable unique event key");
   const seen = s.history.find((h) => h.key === e.key);
@@ -151,10 +159,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       }
       break;
     case "reserve": {
-      const target = route(catalog, e.target);
-      const { driverKind } = catalog.providers.find(
-        (p) => p.providerInstanceId === target.providerInstanceId,
-      );
+      const { target, driverKind } = reservationRoute(catalog, e.target);
       verifyBase?.(t.assignment);
       check(
         s.phase === "open" &&
@@ -187,7 +192,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         key: e.key,
         base: e.base,
         target,
-        ...(str(driverKind) && { driverKind }),
+        driverKind,
         strategy: e.strategy,
         why: e.why,
         state: "reserved",

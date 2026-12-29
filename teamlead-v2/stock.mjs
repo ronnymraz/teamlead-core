@@ -2,7 +2,7 @@
 import { createInterface } from "node:readline";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { command, hasBoard, readBoard, restore, validBoard } from "./recovery.mjs";
+import { command, readBoard, restore, validBoard } from "./recovery.mjs";
 
 const thread = process.env.T3CODE_THREAD_ID;
 const name = "teamlead_recover";
@@ -23,7 +23,7 @@ function startup() {
   if (!thread) return;
   try {
     const board = readBoard(process.cwd(), thread);
-    if (!board) return hasBoard(process.cwd()) ? undefined : checkOnActivation;
+    if (!board) return checkOnActivation;
     if (board.phase === "closed" || board.lead !== thread) return;
     return validBoard(board) ? instructions : unavailable;
   } catch {

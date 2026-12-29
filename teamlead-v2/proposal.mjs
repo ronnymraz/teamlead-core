@@ -15,7 +15,7 @@ export function validateWritePaths(paths) {
     check(
       typeof name === "string" &&
         name.trim() === name &&
-        !/[\\:*?\[\]\x00-\x1f]/.test(name) &&
+        !/[\\:*?\x00-\x1f]/.test(name) &&
         (name === "." ||
           name
             .replace(/\/$/, "")

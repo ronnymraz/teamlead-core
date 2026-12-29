@@ -64,8 +64,10 @@ export function locked({ common }, fn) {
       const [owner] = fs.readdirSync(lock);
       if (owner) {
         const pid = Number(owner.split("-")[0]);
+        const host = read(safe(lock, owner));
+        requireThat(host !== null, "Writer busy. Re-read and retry.");
         requireThat(
-          Number.isSafeInteger(pid) && pid > 0 && read(safe(lock, owner)) === hostname(),
+          Number.isSafeInteger(pid) && pid > 0 && host === hostname(),
           "Unknown writer: " + lock,
         );
         try {
@@ -79,6 +81,10 @@ export function locked({ common }, fn) {
       fs.rmdirSync(lock);
     }
     fs.renameSync(pending, lock);
+  } catch (error) {
+    if (["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code))
+      throw Error("Writer busy. Re-read and retry.");
+    throw error;
   } finally {
     fs.rmSync(pending, { recursive: true, force: true });
   }

@@ -53,6 +53,8 @@ Ask a lead which assignments can start or run these commands in the primary chec
 
 Use the ID from the matching environment, project and lead. The readiness report checks each assignment separately. Every reservation rechecks the team's budget and the ten-seat project ceiling. An idle board has no seat cost. A worker whose launch is still uncertain keeps its seat until the lead reconciles it.
 
+If another team advances the local branch, the readiness report flags the changed checkout. Approve a revised proposal with the new base before starting that work.
+
 Review the write paths in each proposal. Teams using this checkout can avoid scheduling concurrent edits to overlapping files or directories. This relies on declared paths and cooperating leads. Older assignments without paths, independent checkouts and edits after a worker finishes still need a conflict check before integration.
 
 ## Continue normally
@@ -60,6 +62,8 @@ Review the write paths in each proposal. Teams using this checkout can avoid sch
 Stay in the same thread. No repeated skill prefix is needed. Once a board exists, a new session can recover the role by matching the T3 thread and inspecting the board. A paused or halted team remains restricted. A new chat is separate. In a project with an active board, Codex hooks and the Antigravity rule can prompt a shell identity check even in a normal chat. The helper returns nothing for a different thread. A supervised provider may request permission to run it. Avoid launching nested provider CLIs in the lead's terminal because they may inherit its thread ID.
 
 The read-only tool uses the T3 thread ID supplied by the provider and checks the nearest Git root. It supplies recovery instructions for a matching lead. Sessions started before the board exists also receive a conditional check. The tool re-reads the current board when called, so a cached instruction cannot give permission to schedule. The lead must verify the environment and project against T3 before acting. Keep the board in the primary checkout, under 8 MiB. A worktree, closed board, missing identity or different conversation cannot claim the lead through this tool.
+
+Finish and reconcile running assignments before upgrading. Older evidence without the original provider driver remains visible, but cannot establish a cross-provider verdict. If work still needs review, use a newly approved assignment with the full catalog. Do not fabricate a failed check to reopen accepted work. Preflight reads repository-local Git exclusions. If a local skill or machine-specific files are showing as untracked, inspect each path before adding a personal exclusion to `.git/info/exclude`. Tracked or staged edits still block integration.
 
 **Recovery limits.** Stock T3 gives providers the tool and its instructions. It does not enforce a pre-turn callback across providers. A provider can omit instructions, defer the tool or ask for approval. Native hooks and rules provide additional checks where available. There is no guarantee for a mid-turn compaction, an interrupted initialization, or a provider that ignores instructions. If the project state is unavailable, keep scheduling stopped and inspect the original lead.
 

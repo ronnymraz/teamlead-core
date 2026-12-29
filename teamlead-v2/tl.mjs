@@ -1,5 +1,6 @@
 import { readBoard, restore } from "./recovery.mjs";
 import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { independentReview, integrationStatus, preflight } from "./integration.mjs";
 import { assertBudget, assertReservation, readiness } from "./scheduling.mjs";
 import { listSessions, projectBoards, selectBoard, writer } from "./sessions.mjs";
@@ -156,6 +157,20 @@ function run() {
   const thread = process.env.T3CODE_THREAD_ID;
   if (cmd === "recover") return thread ? restore(readBoard(process.cwd(), thread, id), thread) : "";
   const p = project();
+  const verifyBase = (state) => {
+    let git;
+    return (assignment) => {
+      if (assignment.host !== state.environment || assignment.role === "review") return;
+      git ??= checkout(p.root);
+      check(
+        fs.existsSync(assignment.repository) &&
+          fs.realpathSync(assignment.repository) === fs.realpathSync(p.root) &&
+          git.branch === assignment.branch &&
+          git.head === assignment.base,
+        "Dispatch checkout changed. Propose the new base for approval. Replace started tasks using new IDs.",
+      );
+    };
+  };
   const stdin = () => fs.readFileSync(0, "utf8");
   if (cmd === "select") return selectModel(JSON.parse(stdin()));
   if (cmd === "route") {
@@ -183,12 +198,7 @@ function run() {
       const result = preflight(state, JSON.parse(stdin()));
       const latest = selectBoard(p.root, thread, id);
       check(
-        latest &&
-          latest.history[0].at === state.history[0].at &&
-          latest.revision === state.revision &&
-          latest.environment === state.environment &&
-          latest.project === state.project &&
-          latest.lead === state.lead,
+        isDeepStrictEqual(latest, state),
         "Board changed during preflight. Recheck before integration.",
       );
       return result;
@@ -196,7 +206,12 @@ function run() {
     if (cmd === "ready") {
       check(state, "No matching team");
       check(!sub || sub === "--stdin", "Use ready [--stdin]");
-      return readiness(state, projectBoards(p.root), sub ? JSON.parse(stdin()) : {});
+      return readiness(
+        state,
+        projectBoards(p.root),
+        sub ? JSON.parse(stdin()) : {},
+        verifyBase(state),
+      );
     }
     if (cmd === "delivery") return state ? deliveryReport(state) : { tasks: [] };
     if (cmd === "handoff") return sessionReport(p, state ?? null, thread, sub);
@@ -225,11 +240,10 @@ function run() {
       ) && !events.slice(1).some((e) => e.op === "init"),
       "Use a single session per batch",
     );
-    const store = writer(
-      p.root,
-      first,
-      events.some((e) => e.op === "reserve" || e.op === "budget"),
-    );
+    const store = writer(p.root, first, {
+      includePeers: events.some((e) => e.op === "reserve" || e.op === "budget"),
+      restrictOnly: events.every((e) => e.op === "pause" || e.op === "halt"),
+    });
     check(id === undefined || store.id === id, "Session does not match event");
     let s = store.state;
     for (const { catalog, capacity, ...e } of events) {
@@ -249,17 +263,7 @@ function run() {
       apply(s, e, {
         catalog,
         captureDelivery: (input) => captureDelivery({ ...input, primaryRepo: p.root }),
-        verifyBase(assignment) {
-          if (assignment.host !== s.environment || assignment.role === "review") return;
-          const git = checkout(p.root);
-          check(
-            fs.existsSync(assignment.repository) &&
-              fs.realpathSync(assignment.repository) === fs.realpathSync(p.root) &&
-              git.branch === assignment.branch &&
-              git.head === assignment.base,
-            "Dispatch checkout changed. Propose the new base for approval. Replace started tasks using new IDs.",
-          );
-        },
+        verifyBase: verifyBase(s),
       });
     }
     store.save(s, board(s));

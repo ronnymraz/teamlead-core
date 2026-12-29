@@ -62,47 +62,73 @@ export function* sessions(root, thread) {
   const seen = new Set();
   for (const id of [legacy, ...names.filter(isId)]) {
     if (skip.has(id)) continue;
-    const file = sessionFile(root, id, "board.json");
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat) continue;
-    check(stat.isFile() && stat.size <= 8 * size, "Invalid board file");
-    const text = fs.readFileSync(file, "utf8");
-    const state = JSON.parse(text);
-    const key = bindingId(binding(state));
-    check(id === legacy || id === key, "Board binding does not match session directory");
+    const entry = readEntry(root, id);
+    if (!entry) continue;
+    const key = bindingId(entry.state);
     check(!seen.has(key), "Duplicate board binding");
     seen.add(key);
-    check(
-      state.version === 2 &&
-        ["open", "pause", "halt", "closed"].includes(state.phase) &&
-        Number.isSafeInteger(state.revision) &&
-        state.revision > 0 &&
-        Array.isArray(state.tasks) &&
-        Array.isArray(state.history) &&
-        state.history.length === state.revision &&
-        /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(state.history[0].at),
-      "Cannot verify board",
-    );
-    yield { id, state, text };
+    yield entry;
   }
+}
+
+function readEntry(root, id) {
+  const file = sessionFile(root, id, "board.json");
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return;
+  check(stat.isFile() && stat.size <= 8 * size, "Invalid board file");
+  const text = fs.readFileSync(file, "utf8");
+  let state;
+  try {
+    state = JSON.parse(text);
+  } catch {
+    throw Error("Cannot parse board: " + file);
+  }
+  check(state && typeof state === "object", "Cannot verify board: " + file);
+  const key = bindingId(binding(state));
+  check(id === legacy || id === key, "Board binding does not match session directory");
+
+  check(
+    state.version === 2 &&
+      ["open", "pause", "halt", "closed"].includes(state.phase) &&
+      Number.isSafeInteger(state.revision) &&
+      state.revision > 0 &&
+      Array.isArray(state.tasks) &&
+      Array.isArray(state.history) &&
+      state.history.length === state.revision &&
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(state.history[0]?.at),
+    "Cannot verify board: " + file,
+  );
+  return { id, state, text };
 }
 
 export function projectBoards(root) {
   return Array.from(sessions(root), ({ state }) => state);
 }
 
-export function selectBoard(root, thread, id) {
-  let selected;
-  for (const entry of sessions(root, thread)) {
+export function selectBoard(root, thread, id, strict = true) {
+  const live = [],
+    closed = [];
+  let moved = false;
+  if (id !== undefined) check(id === legacy || isId(id), "No matching session ID");
+  const entries = id === undefined ? sessions(root, thread) : [readEntry(root, id)];
+  for (const entry of entries) {
+    if (!entry) continue;
     const { state } = entry;
-    if (id !== undefined && id !== entry.id) continue;
     if (thread && state.lead !== thread) continue;
-    if (!local(root, state.project)) continue;
-    check(!selected, "Ambiguous board. Run sessions and specify --session ID.");
-    selected = state;
+    if (!local(root, state.project)) {
+      moved = true;
+      continue;
+    }
+    (state.phase === "closed" ? closed : live).push(state);
   }
-  check(id === undefined || selected, "No matching board for this session and thread");
-  return selected;
+  const matches = live.length ? live : closed;
+  check(
+    !strict || !moved || matches.length,
+    "Board belongs to a different checkout. Verify the project path.",
+  );
+  check(matches.length < 2, "Ambiguous board. Run sessions and specify --session ID.");
+  check(id === undefined || matches.length, "No matching board for this session and thread");
+  return matches[0];
 }
 
 function location(id, state) {
@@ -120,16 +146,22 @@ export function listSessions(root) {
 
 // Called under the project writer lock. Keep the first binding in place
 // even when it closes. A different lead always gets a distinct location.
-export function writer(root, event, includePeers = false) {
+export function writer(root, event, { includePeers, restrictOnly }) {
   const key = bindingId(binding(event));
   check(local(root, event.project), "Different project checkout");
   const rows = [];
   const peers = [];
   let existing;
-  for (const entry of sessions(root)) {
-    if (bindingId(entry.state) === key) existing = entry;
-    else if (includePeers && entry.state.phase !== "closed") peers.push(entry.state);
-    rows.push(location(entry.id, entry.state));
+  // A safe stop must not depend on reading or repairing a damaged peer.
+  if (restrictOnly) {
+    existing = readEntry(root, key) ?? readEntry(root, legacy);
+    check(existing && bindingId(existing.state) === key, "No matching board for this restriction");
+  } else {
+    for (const entry of sessions(root)) {
+      if (bindingId(entry.state) === key) existing = entry;
+      else if (includePeers && entry.state.phase !== "closed") peers.push(entry.state);
+      rows.push(location(entry.id, entry.state));
+    }
   }
   const id = existing?.id ?? (rows.length ? key : legacy);
   if (!existing) rows.push(location(id, event));
@@ -153,7 +185,7 @@ export function writer(root, event, includePeers = false) {
       }
       // Publish the location and invalidate the old marker before the commit.
       // An interrupted write can never leave a new board behind an old stamp.
-      update(safe(root, base + "/sessions.json"), index);
+      if (!restrictOnly) update(safe(root, base + "/sessions.json"), index);
       update(file("revision.txt"), state.history[0].at + "/" + state.revision);
       writePages(file, output);
       if (output !== old) atomic(file("board.json"), old, output);

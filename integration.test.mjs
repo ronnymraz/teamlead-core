@@ -343,3 +343,16 @@ test("ancestry can identify a distinct integration SHA, an unrelated copy cannot
     /conflict/,
   );
 });
+
+test("untracked board state beside a tracked note is harmless but tracked edits and staged changes block integration", (t) => {
+  const { run, integrationRepo } = repos(t);
+  mkdirSync(join(integrationRepo, ".teamlead"));
+  const expectedHead = record(integrationRepo, ".teamlead/guide.md", "tracked");
+  mkdirSync(join(integrationRepo, ".teamlead/v2"));
+  writeFileSync(join(integrationRepo, ".teamlead/v2/board.json"), "state");
+  assert.equal(run({ expectedHead }).mode, "merge");
+  writeFileSync(join(integrationRepo, ".teamlead/guide.md"), "edited");
+  assert.throws(() => run({ expectedHead }), /Dirty checkout.*guide\.md/);
+  git(integrationRepo, "add", "--", ".teamlead/guide.md");
+  assert.throws(() => run({ expectedHead }), /Dirty checkout.*guide\.md/);
+});

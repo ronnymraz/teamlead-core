@@ -13,6 +13,7 @@ const catalog = {
   providers: [
     {
       providerInstanceId: "codex",
+      driverKind: "codex",
       canRunChildTask: true,
       models: [{ id: "sol", options: [{ id: "effort", values: ["high"] }] }],
     },
@@ -561,7 +562,7 @@ test("stock stdio checks the live board even in a session started before initial
   event("init", 0);
   assert.match(await text(rpc), /Phase open, revision 1/);
   const other = running("worker");
-  assert.equal((await other("initialize")).result.instructions, undefined);
+  assert.equal((await other("initialize")).result.instructions, initial.instructions);
   assert.equal(
     (await other("tools/call", { ...params, arguments: { thread: "lead" } })).error.code,
     -32602,
@@ -795,8 +796,18 @@ test("a session requires a separate decision and fresh catalog, then reports onl
   assert.throws(() => send("reserve", { ...reserve, catalog: { providers: [] } }), /unavailable/);
   assert.throws(() => send("reserve", { ...reserve, base: newSha }), /differs/);
   git("branch", "-m", "moved-after-approval");
+  assert.match(run("ready").blocked[0].reason, /checkout changed/);
   assert.throws(() => send("reserve", reserve), /checkout changed/);
   git("branch", "-m", tasks[0].branch);
+  assert.deepEqual(run("ready").ready, ["build"]);
+  assert.throws(
+    () =>
+      send("reserve", {
+        ...reserve,
+        catalog: { providers: [{ ...catalog.providers[0], driverKind: undefined }] },
+      }),
+    /driverKind/,
+  );
   send("reserve", reserve);
   const result = { id: "build", attempt: "r3", commit: base };
   send("observe", {

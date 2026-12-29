@@ -12,7 +12,14 @@ const alpha = { environment: "mac", project: "fixture", lead: "alpha" };
 const beta = { ...alpha, lead: "beta" };
 const target = { providerInstanceId: "codex", model: "sol", options: {} };
 const catalog = {
-  providers: [{ providerInstanceId: "codex", canRunChildTask: true, models: [{ id: "sol" }] }],
+  providers: [
+    {
+      providerInstanceId: "codex",
+      driverKind: "codex",
+      canRunChildTask: true,
+      models: [{ id: "sol" }],
+    },
+  ],
 };
 const base = "a".repeat(40);
 const task = {
@@ -258,4 +265,33 @@ test("paged boards have separate UTF-8 continuations and only matching digests a
     () => run(beta, ["memory", "digest", digests[0].name, revision], digests[1].digest),
     /Different session/,
   );
+});
+
+test("a closed binding stays inspectable without blocking the new lead", (t) => {
+  const { init, send, get, hook, recover } = fixture(t);
+  init(alpha);
+  send(alpha, 1, "close", { reason: "correct binding" });
+  const replacement = { ...alpha, environment: "new" };
+  init(replacement);
+  assert.equal(get(alpha, "show").environment, "new");
+  assert.equal(get(alpha, "show", "--session", "legacy").phase, "closed");
+  assert.match(hook(alpha), /Phase open/);
+  assert.match(recover(alpha).content[0].text, /Phase open/);
+  send(replacement, 1, "close", { reason: "done" });
+  assert.throws(() => get(alpha, "show"), /Ambiguous/);
+});
+
+test("a broken peer cannot prevent a targeted halt or permit a new reservation", (t) => {
+  const { path, init, get, approve, send, read } = fixture(t);
+  init(alpha);
+  init(beta);
+  approve(beta);
+  const { id } = get(beta, "sessions").find((item) => item.lead === beta.lead);
+  const before = read("sessions.json");
+  fs.writeFileSync(path("board.json"), "torn");
+  assert.throws(() => send(beta, 3, "reserve", reserve), /board\.json/);
+  assert.equal(send(beta, 3, "halt", { reason: "owner" }).phase, "halt");
+  assert.equal(get(beta, "show", "--session", id).phase, "halt");
+  assert.equal(read("board.json"), "torn");
+  assert.equal(read("sessions.json"), before);
 });

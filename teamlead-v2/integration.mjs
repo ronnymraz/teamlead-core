@@ -312,10 +312,11 @@ function inspect(repo, expected, branch) {
     "--untracked-files=normal",
     "--ignore-submodules=all",
   ]);
-  check(
-    changes.split("\0").every((line) => !line || line === "?? .teamlead/"),
-    "Dirty checkout. Preserve local changes and recheck.",
-  );
+  const dirty = changes.split("\0").find((line) => line && !line.startsWith("?? .teamlead/"));
+  if (dirty)
+    throw Error(
+      "Dirty checkout. Preserve local changes and recheck " + JSON.stringify(dirty.slice(3)),
+    );
 }
 
 function simulate(worker, destination, base, commit, head, transfer) {

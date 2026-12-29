@@ -64,14 +64,12 @@ function checkoutRoot(cwd) {
 
 export function readBoard(cwd, thread, id) {
   const root = checkoutRoot(cwd);
-  if (root) return selectBoard(root, thread, id);
+  if (root) return selectBoard(root, thread, id, false);
 }
 
-export function hasBoard(cwd, activeOnly = false) {
+function hasActiveBoard(cwd) {
   const root = checkoutRoot(cwd);
-  if (root)
-    for (const { state } of sessions(root))
-      if (!activeOnly || state.phase !== "closed") return true;
+  if (root) for (const { state } of sessions(root)) if (state.phase !== "closed") return true;
   return false;
 }
 
@@ -90,7 +88,7 @@ export function hook(input, env = process.env) {
     const thread = env.TEAMLEAD_HOOK === "claude" && env.T3CODE_THREAD_ID;
     const context = thread
       ? restore(readBoard(input.cwd, thread), thread)
-      : hasBoard(input.cwd, true) && guard(here);
+      : hasActiveBoard(input.cwd) && guard(here);
     return context
       ? { hookSpecificOutput: { hookEventName: name, additionalContext: context } }
       : {};

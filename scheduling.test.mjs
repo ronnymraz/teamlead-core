@@ -12,6 +12,7 @@ const target = { providerInstanceId: "p", model: "exact", options: { effort: "hi
 const catalog = {
   providers: ["p", "alternative"].map((providerInstanceId) => ({
     providerInstanceId,
+    driverKind: providerInstanceId,
     canRunChildTask: true,
     models: [{ id: "exact", options: [{ id: "effort", values: ["high"] }] }],
   })),
@@ -266,6 +267,9 @@ test("two changed-strategy retries, exact replay only, and no correction charges
 });
 
 test("literal claims cover ancestors and local aliases, while review and legacy prose stay unlocked", (t) => {
+  assert.deepEqual(readiness(board("dynamic", [{ writePaths: ["app/[id]/page.tsx"] }]), []).ready, [
+    "t0",
+  ]);
   const dir = temp(t);
   const repository = join(dir, "repo");
   fs.mkdirSync(join(repository, "src"), { recursive: true });
