@@ -971,25 +971,43 @@ test("legacy repeated task IDs require exact run evidence and isolate ambiguous 
     workState: "result_available",
     hasPendingChildRuns: false,
   };
-  const second = { ...terminal, latestTerminalRunId: "two", latestTerminalStatus: "cancelled" };
-  assert.throws(
-    () =>
-      send("reconcile", {
-        ...work,
-        source: "wake",
-        native: { ...second, latestTerminalStatus: "completed" },
-      }),
-    /terminal/,
-  );
+  const result = { ...terminal, latestTerminalRunId: "two", latestTerminalStatus: "completed" };
+  const original = { threadId: "child", runId: "one", status: "cancelled" };
+  const followup = { threadId: "child", runId: "two", status: "completed" };
+  const event = {
+    ...work,
+    source: "recovery",
+    native: result,
+    result: "verified followup",
+    commit: sha,
+  };
+  for (const legacyRun of [
+    undefined,
+    { ...original, threadId: "other" },
+    { ...followup, status: "failed" },
+    { ...original, status: "running" },
+    { ...original, runId: "absent" },
+  ]) {
+    assert.throws(() => send("reconcile", { ...event, legacyRun }));
+  }
   const plan = recoveryPlan(s, {
     ...bind,
     session: work.session,
-    signals: [{ ...terminal, childThreadId: "wrong" }, second],
+    signals: [
+      { ...result, legacyRun: original, childThreadId: "wrong" },
+      { ...result, legacyRun: followup },
+    ],
   });
   assert.equal(plan.conflicts.length, 1);
   assert.equal(plan.missed[0].runId, "two");
-  send("reconcile", { ...work, source: "wake", native: second });
+  assert.equal(plan.missed[0].status, "completed");
+  send("reconcile", { ...event, legacyRun: followup });
   assert.equal(occupancy(s), 2);
-  send("reconcile", { ...work, source: "wake", native: terminal });
+  assert.equal(a.followups[0].runId, "two");
+  assert.equal(a.followups[0].outcome.status, "completed");
+  assert.throws(() => send("reconcile", { ...event, legacyRun: followup }), /already terminal/);
+  send("reconcile", { ...event, legacyRun: original });
+  assert.equal(a.outcome.status, "cancelled");
+  assert.equal(s.tasks[0].state, "completed");
   assert.equal(occupancy(s), 1);
 });

@@ -233,6 +233,12 @@ test("brief matches scoped verified lessons only, records the selection and excl
     '<!-- tl:lesson {"key":"team","value":"remove"} -->',
   );
   assert.deepEqual(command("brief", query).conflicts, ["team"]);
+  const blocked = command("brief", { ...query, projectCaseIds: lesson.caseIds });
+  assert.deepEqual(
+    blocked.checks.unresolved.map((r) => r.reason),
+    ["conflicting lesson"],
+  );
+  assert.deepEqual(blocked.checks.unresolved[0].caseIds, lesson.caseIds);
   assert.deepEqual(command("brief", query).lessons, []);
   command("retire", {
     path: conflict.path,

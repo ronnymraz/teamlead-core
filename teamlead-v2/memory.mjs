@@ -153,6 +153,7 @@ function brief(p, { projectCaseIds, ...query }, rows) {
   const match = (s) => overlap(s, query) && (!s.provider || s.provider === query.provider);
   const lessons = [];
   const conflicts = new Set();
+  const withheld = [];
   const active = activeLessons(p);
   for (const { rule, path, line } of active) {
     try {
@@ -169,6 +170,12 @@ function brief(p, { projectCaseIds, ...query }, rows) {
       )
     ) {
       conflicts.add(rule.key);
+      if (rule.caseIds.length)
+        withheld.push({
+          id: path + "#" + line,
+          reason: "conflicting lesson",
+          caseIds: rule.caseIds,
+        });
       continue;
     }
     const { key, value, evidence, caseIds, scope } = rule;
@@ -231,6 +238,7 @@ function brief(p, { projectCaseIds, ...query }, rows) {
       })),
   ];
   const checks = selectCases(obligations, projectCaseIds);
+  checks.unresolved.push(...withheld);
   const selected = obligations
     .filter((entry) => entry.caseIds.length)
     .map(({ id, lesson, caseIds }) => (lesson ? { lesson, caseIds } : { incident: id, caseIds }));

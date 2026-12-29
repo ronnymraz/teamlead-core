@@ -122,27 +122,27 @@ export function resume(s, e) {
   s.phase = "open";
 }
 
-// task_status keeps the original childRunId when a legacy follow-up shares
-// its task ID. Only a settled terminal snapshot can identify the later run.
-function terminalRun(a, n) {
-  const original = n.childRunId ?? n.remoteChild?.runId;
-  if (
-    !settled(n) ||
-    !n.latestTerminalRunId ||
-    n.latestTerminalRunId === original ||
-    runs(a).filter((r) => r.taskId === n.taskId).length < 2
-  )
-    return original;
+// T3 can report one task result and a different last run. Older boards
+// that reused a task ID need the individual outcome from the child thread.
+function legacyOutcome(a, n, proof) {
+  const matching = runs(a).filter((r) => r.taskId === n.taskId);
+  if (!settled(n) || matching.length < 2) return;
   check(
-    n.latestTerminalStatus === n.status &&
-      original === a.runId &&
-      text(original) &&
-      n.taskId === a.taskId &&
+    text(n.childThreadId) &&
       n.childThreadId === a.childThreadId &&
-      text(n.childThreadId),
-    "Conflicting legacy terminal evidence",
+      proof?.threadId === n.childThreadId &&
+      text(proof.runId) &&
+      terminal.includes(proof.status) &&
+      text(n.childRunId) &&
+      n.childRunId === matching[0].runId &&
+      matching.some((r) => r.runId === proof.runId) &&
+      text(n.latestTerminalRunId) &&
+      terminal.includes(n.latestTerminalStatus) &&
+      matching.some((r) => r.runId === n.latestTerminalRunId) &&
+      (proof.runId !== n.latestTerminalRunId || n.latestTerminalStatus === proof.status),
+    "Verify each repeated task ID against the original thread's terminal runs",
   );
-  return n.latestTerminalRunId;
+  return proof;
 }
 
 function matchingRun(a, taskId, runId) {
@@ -262,21 +262,20 @@ export function recoveryPlan(s, { environment, project, lead, session, signals =
     const key = { id, attempt, taskId, ...(repeated && { runId }) };
     try {
       const candidates = repeated
-        ? matches.filter((n) => runId && terminalRun(attemptRecord, n) === runId)
+        ? matches.filter((n) => (n.legacyRun?.runId ?? n.childRunId) === runId)
         : matches;
       if (
         !candidates.length &&
         repeated &&
         matches.every((n) =>
-          runs(attemptRecord).some(
-            (r) => r.taskId === taskId && r.runId === terminalRun(attemptRecord, n),
-          ),
+          runs(attemptRecord).some((r) => r.taskId === taskId && r.runId === n.legacyRun?.runId),
         )
       )
         continue;
       check(candidates.length === 1, "Ambiguous native signals");
       const [n] = candidates;
-      checkChildIdentity(environment, item, repeated ? (n.childRunId ?? runId) : runId, n);
+      const legacy = legacyOutcome(attemptRecord, n, n.legacyRun);
+      checkChildIdentity(environment, item, legacy ? n.childRunId : runId, n);
       if (settled(n)) {
         checkRemoteStop(
           n,
@@ -284,7 +283,7 @@ export function recoveryPlan(s, { environment, project, lead, session, signals =
           n.remoteStop,
           s.phase === "halt" || item.cancellation,
         );
-        missed.push({ ...key, status: n.status });
+        missed.push({ ...key, status: legacy?.status ?? n.status });
       }
     } catch (error) {
       conflicts.push({ ...key, reason: error.message });
@@ -303,7 +302,15 @@ export function reconcile(s, t, a, e) {
     "Need live attempt and native source",
   );
   check(text(n?.taskId), "Need native task ID");
-  const run = a.taskId ? matchingRun(a, n.taskId, terminalRun(a, n) ?? e.remoteStop?.runId) : a;
+  const legacy = legacyOutcome(a, n, e.legacyRun);
+  const statusForRun = legacy?.status ?? n.status;
+  const run = a.taskId
+    ? matchingRun(
+        a,
+        n.taskId,
+        legacy?.runId ?? n.childRunId ?? n.remoteChild?.runId ?? e.remoteStop?.runId,
+      )
+    : a;
   check(!run.outcome, "Native task already terminal");
   if (a.clientRequestId) {
     check(
@@ -315,14 +322,7 @@ export function reconcile(s, t, a, e) {
     check(e.source === "recovery" && text(e.proof), "Verify original legacy request");
   }
   checkNativeId(s, run, n.taskId, a.taskId ? a : undefined);
-  checkChildIdentity(
-    s.environment,
-    a,
-    run.runId === n.latestTerminalRunId && run !== a && run.taskId === a.taskId
-      ? a.runId
-      : run.runId,
-    n,
-  );
+  checkChildIdentity(s.environment, a, legacy ? n.childRunId : run.runId, n);
   const latest = runs(a).at(-1);
   const done = terminal.includes(n.status);
   check(
@@ -337,7 +337,7 @@ export function reconcile(s, t, a, e) {
       e.remoteStop,
       s.phase === "halt" || run.cancellation,
     );
-    if (n.status === "completed" && run === latest)
+    if (statusForRun === "completed" && run === latest)
       check(
         typeof e.commit === "string" && /^[a-f0-9]{40}$/.test(e.commit) && text(e.result),
         "Need exact result and commit",
@@ -359,8 +359,8 @@ export function reconcile(s, t, a, e) {
     }
     return;
   }
-  run.outcome = { status: n.status, source: e.source, key: e.key };
-  if (run === latest && n.status === "completed") {
+  run.outcome = { status: statusForRun, source: e.source, key: e.key };
+  if (run === latest && statusForRun === "completed") {
     a.commit = e.commit;
     a.result = e.result;
   }
