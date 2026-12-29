@@ -242,7 +242,7 @@ function run() {
     );
     const store = writer(p.root, first, {
       includePeers: events.some((e) => e.op === "reserve" || e.op === "budget"),
-      restrictOnly: events.every((e) => e.op === "pause" || e.op === "halt"),
+      targetOnly: events.every((e) => ["pause", "halt", "observe", "close"].includes(e.op)),
     });
     check(id === undefined || store.id === id, "Session does not match event");
     let s = store.state;

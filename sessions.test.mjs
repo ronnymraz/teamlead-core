@@ -282,7 +282,7 @@ test("a closed binding stays inspectable without blocking the new lead", (t) => 
 });
 
 test("a broken peer cannot prevent a targeted halt or permit a new reservation", (t) => {
-  const { path, init, get, approve, send, read } = fixture(t);
+  const { path, init, get, approve, send, read, hook, recover } = fixture(t);
   init(alpha);
   init(beta);
   approve(beta);
@@ -292,6 +292,10 @@ test("a broken peer cannot prevent a targeted halt or permit a new reservation",
   assert.throws(() => send(beta, 3, "reserve", reserve), /board\.json/);
   assert.equal(send(beta, 3, "halt", { reason: "owner" }).phase, "halt");
   assert.equal(get(beta, "show", "--session", id).phase, "halt");
+  assert.match(hook(beta), /Phase halt/);
+  assert.match(recover(beta).content[0].text, /Phase halt/);
+  assert.match(recover(alpha).content[0].text, /Cannot verify/);
+  assert.equal(send(beta, 4, "close", { reason: "owner" }).phase, "closed");
   assert.equal(read("board.json"), "torn");
   assert.equal(read("sessions.json"), before);
 });

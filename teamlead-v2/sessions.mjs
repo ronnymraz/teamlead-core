@@ -37,7 +37,12 @@ function otherLeads(root, thread) {
     const index = JSON.parse(read(file));
     if (index?.version === 2 && Array.isArray(index.sessions))
       for (const row of index.sessions)
-        if (row?.lead !== thread && isId(row?.id) && bindingId(row) === row.id) skip.add(row.id);
+        if (
+          row?.lead &&
+          row.lead !== thread &&
+          (row.id === legacy || (isId(row.id) && bindingId(row) === row.id))
+        )
+          skip.add(row.id);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
   }
@@ -61,8 +66,16 @@ export function* sessions(root, thread) {
   const names = fs.existsSync(path) ? fs.readdirSync(path).sort() : [];
   const seen = new Set();
   for (const id of [legacy, ...names.filter(isId)]) {
-    if (skip.has(id)) continue;
-    const entry = readEntry(root, id);
+    if (id !== legacy && skip.has(id)) continue;
+    let entry;
+    try {
+      entry = readEntry(root, id);
+    } catch (error) {
+      // A readable legacy board always outranks the index. Only thread-scoped
+      // recovery can bypass a broken one identified as a different lead.
+      if (id === legacy && skip.has(id)) continue;
+      throw error;
+    }
     if (!entry) continue;
     const key = bindingId(entry.state);
     check(!seen.has(key), "Duplicate board binding");
@@ -146,16 +159,16 @@ export function listSessions(root) {
 
 // Called under the project writer lock. Keep the first binding in place
 // even when it closes. A different lead always gets a distinct location.
-export function writer(root, event, { includePeers, restrictOnly }) {
+export function writer(root, event, { includePeers, targetOnly }) {
   const key = bindingId(binding(event));
   check(local(root, event.project), "Different project checkout");
   const rows = [];
   const peers = [];
   let existing;
-  // A safe stop must not depend on reading or repairing a damaged peer.
-  if (restrictOnly) {
+  // Stopping and reconciling work must not depend on reading or repairing a damaged peer.
+  if (targetOnly) {
     existing = readEntry(root, key) ?? readEntry(root, legacy);
-    check(existing && bindingId(existing.state) === key, "No matching board for this restriction");
+    check(existing && bindingId(existing.state) === key, "No matching board for this update");
   } else {
     for (const entry of sessions(root)) {
       if (bindingId(entry.state) === key) existing = entry;
@@ -185,7 +198,7 @@ export function writer(root, event, { includePeers, restrictOnly }) {
       }
       // Publish the location and invalidate the old marker before the commit.
       // An interrupted write can never leave a new board behind an old stamp.
-      if (!restrictOnly) update(safe(root, base + "/sessions.json"), index);
+      if (!targetOnly) update(safe(root, base + "/sessions.json"), index);
       update(file("revision.txt"), state.history[0].at + "/" + state.revision);
       writePages(file, output);
       if (output !== old) atomic(file("board.json"), old, output);
