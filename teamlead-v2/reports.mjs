@@ -3,6 +3,7 @@ import { memory, requireThat as check } from "./files.mjs";
 import { memoryHealth } from "./health.mjs";
 import { deliveryReport } from "./delivery.mjs";
 import { handoff } from "./handoff.mjs";
+import { bindingId } from "./sessions.mjs";
 
 export function checkout(root) {
   const status = execFileSync(
@@ -64,6 +65,7 @@ export function sessionReport(project, board, thread, mode) {
     return [
       "Git HEAD: " + (git.head ?? "unborn"),
       "Checkout: " + (git.dirty ? "local changes" : "clean"),
+      "Binding: " + bindingId(board),
       "Session: " + board.history[0].at,
       "Board: " + board.phase + " at revision " + board.revision,
       ...(board.proposal

@@ -36,6 +36,25 @@ Open a worker through the link the lead posts in chat. When work finishes, ask f
 
 The report separates a worker commit from the checkout where the lead integrated the result. A local commit alone cannot show that a remote branch changed or a new build was installed. Check the time of each observation. Refresh evidence before relying on it after a checkout changes.
 
+Local acceptance lets a reviewer start. To check whether a result is ready to integrate, ask the lead for its remaining checks or run the following command with the task ID.
+
+    node "$HOME/.agents/skills/teamlead-v2/tl.mjs" integration ID
+
+A verified review links a separate provider's review task to the exact commit. An advisory comment cannot clear a rejection. If the result changes, the lead repeats the checks and review. The Git preflight simulates the merge without changing either checkout. It stops on conflicts, changed branches, uncommitted edits or incomplete history. See the [event guide](teamlead-v2/EVENTS.md#independent-review-and-integration) for the inputs and separate delivery check.
+
+## Run several teams in one project
+
+Start a separate TeamLead conversation for each goal. You can leave the first one open. Each lead has its own queue, decisions, worker links and recovery state. Pausing, stopping or closing one team leaves the others alone. Settling a conversation in T3 does not close its board. Project memory is shared.
+
+Ask a lead which assignments can start or run these commands in the primary checkout.
+
+    node "$HOME/.agents/skills/teamlead-v2/tl.mjs" sessions
+    node "$HOME/.agents/skills/teamlead-v2/tl.mjs" ready --session ID
+
+Use the ID from the matching environment, project and lead. The readiness report checks each assignment separately. Every reservation rechecks the team's budget and the ten-seat project ceiling. An idle board has no seat cost. A worker whose launch is still uncertain keeps its seat until the lead reconciles it.
+
+Review the write paths in each proposal. Teams using this checkout can avoid scheduling concurrent edits to overlapping files or directories. This relies on declared paths and cooperating leads. Older assignments without paths, independent checkouts and edits after a worker finishes still need a conflict check before integration.
+
 ## Continue normally
 
 Stay in the same thread. No repeated skill prefix is needed. Once a board exists, a new session can recover the role by matching the T3 thread and inspecting the board. A paused or halted team remains restricted. A new chat is separate. In a project with an active board, Codex hooks and the Antigravity rule can prompt a shell identity check even in a normal chat. The helper returns nothing for a different thread. A supervised provider may request permission to run it. Avoid launching nested provider CLIs in the lead's terminal because they may inherit its thread ID.
@@ -44,7 +63,7 @@ The read-only tool uses the T3 thread ID supplied by the provider and checks the
 
 **Recovery limits.** Stock T3 gives providers the tool and its instructions. It does not enforce a pre-turn callback across providers. A provider can omit instructions, defer the tool or ask for approval. Native hooks and rules provide additional checks where available. There is no guarantee for a mid-turn compaction, an interrupted initialization, or a provider that ignores instructions. If the project state is unavailable, keep scheduling stopped and inspect the original lead.
 
-Treat the board as private operational state. If recovery is interrupted, reopen the original lead rather than creating a second team. From the project, run `node "$HOME/.agents/skills/teamlead-v2/tl.mjs" board` to recover its thread and task IDs or read .teamlead/v2/BOARD.md. The JSON file is authoritative. A closed session is archived under .teamlead/v2/history when a new session initializes with a distinct key. A dead local writer is detected by PID on the next write. A foreign-host or ambiguous lock requires manual inspection. Do not remove it while any writer may be active.
+Keep board data private. If you lose a reply, reopen the original lead to reconcile its task IDs. From a separate terminal, use `board --session ID` to inspect the matching board. The first team retains its original files in `.teamlead/v2/`. Additional teams have separate directories under `.teamlead/v2/sessions/`. Each team's `board.json` is authoritative. Restarting a closed team on the same thread archives the prior board in its own history. A dead local writer is detected by PID on the next write. A foreign-host or ambiguous lock requires manual inspection. Do not remove it while any writer may be active.
 
 Memory stays in .teamlead/memory in the primary checkout. Use the memory commands in [the event guide](teamlead-v2/EVENTS.md). Existing layouts stay in place. For manual migration inspect a diff first, keep a complete copy and request explicit permission. Earlier versions of edited notes live in the Git common directory under teamlead-v2-backups by SHA-256. Compare against the current file before restoring through a revision-checked write. The lock serializes Core writers only. Do not use another editor concurrently. A nonparticipating writer can race the last check. Keep generated boards and evidence concise.
 
@@ -69,7 +88,7 @@ Ask the lead for a handoff or a memory health check. You can also inspect both f
     node "$HOME/.agents/skills/teamlead-v2/tl.mjs" handoff
     node "$HOME/.agents/skills/teamlead-v2/tl.mjs" memory health
 
-The handoff compares the current Git commit, session and board revision with the latest dated project digest and summarizes the board, including unfinished work and decisions. It works before the first session, too. Local changes exclude TeamLead's own `.teamlead` folder. A commit recorded by a worker may still need integration. Reconcile outstanding attempts with T3 in the original lead conversation. Pauses and halts stay in effect.
+The handoff compares the current Git commit, session and board revision with the latest matching session digest and summarizes the board, including unfinished work and decisions. It works before the first session, too. Local changes exclude TeamLead's own `.teamlead` folder. A commit recorded by a worker may still need integration. Reconcile outstanding attempts with T3 in the original lead conversation. Pauses and halts stay in effect.
 
 Memory health flags project notes worth checking. Follow the file and line references to inspect the evidence. Findings never change notes or grant permission. The reports read local files only. They count historical notes and check links to them without treating old guidance as current. Keep the output private, since the board can contain project details.
 
@@ -85,7 +104,7 @@ To prepare a handoff, the lead runs `handoff digest` and adds verified decisions
 
 The bundled client is sufficient. The optional dashboard is a version-specific snapshot of the web client. It may need a rebuild after a T3 update. Core has no dependency on this snapshot. Choose **New TeamLead** beside **New thread** or in the command palette to open a chat draft. Check the project, choose a provider with the skill, and type your goal after `$teamlead-v2`. Nothing is sent until you send the message. A fresh draft leaves any active team in place.
 
-Choose **TeamLead board** to the left of **New TeamLead** to check the project’s team, open memory or change preferences. Use **Open lead** to return to an existing team. The worker model and effort field guides worker selection on launch and retry. Compact view, the worker preference and the optional shortcut default are local to this browser and project. The board refreshes automatically. A queued request still needs confirmation from the lead. Use **Refresh** to check immediately.
+Choose **TeamLead board** to the left of **New TeamLead** to select a team, open project memory or change preferences. Use **Open lead** to return to an existing team. The worker model and effort field guides worker selection on launch and retry. Compact view, the worker preference and the optional shortcut default are local to this browser and project. The board refreshes automatically. A queued request still needs confirmation from the lead. Use **Refresh** to check immediately.
 
 Pause and Stop are requests to the lead. A busy provider may defer them. Check the lead and all running assignments before assuming work has stopped. On a failed steer, refresh and retry. On a lost reply, reconcile in the same lead before retrying. A cancelled assignment may have committed locally. Inspect the original worktree and SHA before requesting another implementation.
 

@@ -2,7 +2,7 @@
 import { createInterface } from "node:readline";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { command, readBoard, restore, validBoard } from "./recovery.mjs";
+import { command, hasBoard, readBoard, restore, validBoard } from "./recovery.mjs";
 
 const thread = process.env.T3CODE_THREAD_ID;
 const name = "teamlead_recover";
@@ -13,7 +13,7 @@ const instructions =
 // A provider can keep the command open across fresh conversations, including
 // when the board was first created after this command initialized.
 const checkOnActivation =
-  "When .teamlead/v2/board.json exists at this Git root, call teamlead_recover before replying, including after compaction or restart. Check once per turn. Follow the result only for the owning lead. If inactive continue normally without mentioning this check or repeating it unless resuming. Never create a team from this check.";
+  "When .teamlead/v2/board.json or .teamlead/v2/sessions.json exists at this Git root, call teamlead_recover before replying, including after compaction or restart. Check once per turn. Follow the result only for the owning lead. If inactive continue normally without mentioning this check or repeating it unless resuming. Never create a team from this check.";
 const unavailable =
   "Cannot verify the TeamLead board. Suspend scheduling and report the recovery error.";
 const inactive =
@@ -22,8 +22,8 @@ const inactive =
 function startup() {
   if (!thread) return;
   try {
-    const board = readBoard(process.cwd());
-    if (!board) return checkOnActivation;
+    const board = readBoard(process.cwd(), thread);
+    if (!board) return hasBoard(process.cwd()) ? undefined : checkOnActivation;
     if (board.phase === "closed" || board.lead !== thread) return;
     return validBoard(board) ? instructions : unavailable;
   } catch {
@@ -73,7 +73,7 @@ function respond({ method, params }) {
           ],
         };
       try {
-        const result = restore(readBoard(process.cwd()), thread);
+        const result = restore(readBoard(process.cwd(), thread), thread);
         return { content: [{ type: "text", text: result || inactive }] };
       } catch {
         return { isError: true, content: [{ type: "text", text: unavailable }] };

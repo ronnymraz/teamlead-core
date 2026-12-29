@@ -1,4 +1,5 @@
 import { active } from "./policy.mjs";
+import { bindingId } from "./sessions.mjs";
 
 const decisionOps = new Set([
   "approve",
@@ -56,7 +57,16 @@ function latestDigest(notes, head, board) {
     candidates.push({ key: date + "-" + suffix + "\0" + note.path, note });
   }
   candidates.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0));
-  const latest = candidates.find(({ note }) => typeof note.content === "string")?.note;
+  const started = board?.history?.[0]?.at;
+  const binding = board && bindingId(board);
+  const latest = candidates.find(({ note }) => {
+    if (typeof note.content !== "string") return false;
+    const body = digestBody(note.content);
+    const owner = body.match(/^Binding: (.+)$/m)?.[1];
+    const session = body.match(/^Session: (.+)$/m)?.[1];
+    if (owner && owner !== binding) return false;
+    return !started || session === started;
+  })?.note;
   if (!latest) return null;
   const content = digestBody(latest.content);
   const recorded =
@@ -123,7 +133,10 @@ function summarize(tasks) {
   for (const t of tasks) {
     const a = t.attempts?.at(-1);
     if (active(a)) add("reconcile", identity(t.id, a));
-    const current = (event) => event.attempt === a?.key && event.commit === t.commit;
+    const current = (event) =>
+      event.attempt === a?.key &&
+      event.commit === t.commit &&
+      (a?.resultRev == null || event.rev > a.resultRev);
     const check = t.checks?.findLast(current);
     if (t.state === "accepted" && !t.stale && !t.hold && !active(a)) {
       add("accepted", {

@@ -1,18 +1,12 @@
 import { readBoard, restore } from "./recovery.mjs";
 import fs from "node:fs";
+import { independentReview, integrationStatus, preflight } from "./integration.mjs";
+import { assertBudget, assertReservation, readiness } from "./scheduling.mjs";
+import { listSessions, projectBoards, selectBoard, writer } from "./sessions.mjs";
 import { selectModel } from "./selection.mjs";
 import { captureDelivery, deliveryReport } from "./delivery.mjs";
 import { healthReport, sessionReport, checkout } from "./reports.mjs";
-import {
-  hash,
-  project,
-  safe,
-  read,
-  atomic,
-  locked,
-  memory,
-  requireThat as check,
-} from "./files.mjs";
+import { project, locked, memory, requireThat as check } from "./files.mjs";
 import { apply, start, current, occupancy, route } from "./policy.mjs";
 
 function board(s) {
@@ -48,6 +42,7 @@ function board(s) {
           JSON.stringify(item.target.options ?? {}),
         item.why,
         "Scope: " + item.scope,
+        ...(item.writePaths ? ["Write paths: " + item.writePaths.join(", ")] : []),
         "Checks: " + item.checks,
         "Depends on: " + (item.deps.join(", ") || "nothing"),
       );
@@ -126,10 +121,13 @@ function board(s) {
                 ? t.resolved?.includes(e.key)
                   ? " withdrawn"
                   : " rejected"
-                : " advisory"
+                : independentReview(s, e)
+                  ? " verified"
+                  : " advisory"
               : "") +
           (e.commit === t.commit &&
-          (e.attempt === a?.key || (e.reject && !t.resolved?.includes(e.key))) &&
+          ((e.attempt === a?.key && (a.resultRev == null || e.rev > a.resultRev)) ||
+            (e.reject && !t.resolved?.includes(e.key))) &&
           !t.stale &&
           t.state !== "stale"
             ? ""
@@ -146,34 +144,17 @@ function board(s) {
   return out.join("\n") + "\n";
 }
 
-// Stock T3 streams only the first MiB of a project file. Keep board.json authoritative
-// and bind any continuation pages to that exact text, including across interrupted writes.
-function serializeBoard(root, state) {
-  delete state.pageHash;
-  const body = JSON.stringify(state, null, 2) + "\n";
-  const size = 1024 * 1024;
-  if (Buffer.byteLength(body) <= size) return body;
-  const text = '{"pageHash":"' + hash(body) + '",' + body.slice(1);
-  const bytes = Buffer.from(text);
-  check(bytes.length <= 8 * size, "Board exceeds recovery limit of 8 MiB");
-  for (let start = 0, page = 0; start < bytes.length; page++) {
-    let end = Math.min(start + size, bytes.length);
-    while ((bytes[end] & 0xc0) === 0x80) end--;
-    if (page) {
-      const path = safe(root, ".teamlead/v2/board-" + page + ".txt");
-      const content = bytes.toString("utf8", start, end);
-      const old = read(path);
-      if (old !== content) atomic(path, old, content);
-    }
-    start = end;
-  }
-  return text;
-}
-
 function run() {
-  const [cmd = "show", sub, path, expected] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const selector = args.indexOf("--session");
+  let id;
+  if (selector !== -1) {
+    [, id] = args.splice(selector, 2);
+    check(id && !args.includes("--session"), "Supply one session ID");
+  }
+  const [cmd = "show", sub, path, expected] = args;
   const thread = process.env.T3CODE_THREAD_ID;
-  if (cmd === "recover") return thread ? restore(readBoard(process.cwd()), thread) : "";
+  if (cmd === "recover") return thread ? restore(readBoard(process.cwd(), thread, id), thread) : "";
   const p = project();
   const stdin = () => fs.readFileSync(0, "utf8");
   if (cmd === "select") return selectModel(JSON.parse(stdin()));
@@ -188,46 +169,83 @@ function run() {
     if (sub === "preview") return memory(p, sub, path, expected, text);
     return locked(p, () => memory(p, sub, path, expected, text));
   }
-  const file = safe(p.root, ".teamlead/v2/board.json");
-  const md = safe(p.root, ".teamlead/v2/BOARD.md");
-  if (cmd === "handoff" || cmd === "delivery") {
-    const state = readBoard(p.root);
-    check(state || !fs.existsSync(file), "Cannot verify the board for this checkout");
+  if (cmd === "sessions") return listSessions(p.root);
+  if (cmd !== "event") {
+    const state = selectBoard(p.root, thread, id);
+    if (cmd === "integration") {
+      check(state, "No matching team");
+      return sub
+        ? integrationStatus(state, sub)
+        : state.tasks.map((t) => integrationStatus(state, t.id));
+    }
+    if (cmd === "preflight") {
+      check(state, "No matching team");
+      const result = preflight(state, JSON.parse(stdin()));
+      const latest = selectBoard(p.root, thread, id);
+      check(
+        latest &&
+          latest.history[0].at === state.history[0].at &&
+          latest.revision === state.revision &&
+          latest.environment === state.environment &&
+          latest.project === state.project &&
+          latest.lead === state.lead,
+        "Board changed during preflight. Recheck before integration.",
+      );
+      return result;
+    }
+    if (cmd === "ready") {
+      check(state, "No matching team");
+      check(!sub || sub === "--stdin", "Use ready [--stdin]");
+      return readiness(state, projectBoards(p.root), sub ? JSON.parse(stdin()) : {});
+    }
     if (cmd === "delivery") return state ? deliveryReport(state) : { tasks: [] };
-    return sessionReport(p, state ?? null, thread, sub);
+    if (cmd === "handoff") return sessionReport(p, state ?? null, thread, sub);
+    if (cmd === "show") return state ?? { root: p.root, revision: 0 };
+    if (cmd === "board") return state ? board(state) : "No team yet.";
+    throw Error(
+      "Use sessions, show, board, ready, integration, preflight, handoff, memory, select, route, delivery or event",
+    );
   }
-  if (cmd === "show") return JSON.parse(read(file) ?? "null") ?? { root: p.root, revision: 0 };
-  if (cmd === "board") {
-    const data = read(file);
-    return data ? board(JSON.parse(data)) : "No team yet.";
-  }
-  check(cmd === "event", "Use show, board, handoff, memory, select, route, delivery or event");
   const data = JSON.parse(sub ?? stdin());
   return locked(p, () => {
-    const old = read(file);
-    let s = JSON.parse(old);
     const events = Array.isArray(data) ? data : [data];
     check(events.length > 0, "Supply at least one event");
     check(
       events.length === 1 || !events.some((e) => e.op === "approve" || e.op === "reject"),
       "Record the owner decision separately",
     );
-    for (const { catalog, ...e } of events) {
-      if (thread) check(thread === e.lead, "Only the owning T3 thread may update this board");
+    const first = events[0];
+    if (thread) check(thread === first.lead, "Only the owning T3 thread may update this board");
+    check(
+      events.every(
+        (e) =>
+          e.lead === first.lead &&
+          e.environment === first.environment &&
+          e.project === first.project,
+      ) && !events.slice(1).some((e) => e.op === "init"),
+      "Use a single session per batch",
+    );
+    const store = writer(
+      p.root,
+      first,
+      events.some((e) => e.op === "reserve" || e.op === "budget"),
+    );
+    check(id === undefined || store.id === id, "Session does not match event");
+    let s = store.state;
+    for (const { catalog, capacity, ...e } of events) {
+      const replayInit = e.op === "init" && s && e.key === s.history[0].key;
+      if (!replayInit && (e.session !== undefined || s?.previousSession))
+        check(e.session === s?.history[0].at, "Session changed. Reconcile before continuing.");
       if (
         !s ||
         (s.phase === "closed" && e.op === "init" && !s.history.some((h) => h.key === e.key))
       ) {
         check(e.op === "init", "Initialize first");
-        if (s) {
-          const archive = safe(
-            p.root,
-            ".teamlead/v2/history/" + s.history[0].at.replaceAll(":", "-") + ".json",
-          );
-          if (read(archive) !== old) atomic(archive, null, old);
-        }
         s = start(e);
+        if (store.state) s.previousSession = store.state.history[0].at;
       }
+      if (e.op === "reserve") assertReservation(s, e, store.peers, { catalog, capacity });
+      if (e.op === "budget") assertBudget(s, e, store.peers);
       apply(s, e, {
         catalog,
         captureDelivery: (input) => captureDelivery({ ...input, primaryRepo: p.root }),
@@ -244,13 +262,7 @@ function run() {
         },
       });
     }
-    const out = serializeBoard(p.root, s);
-    if (out !== old) atomic(file, old, out);
-    const marker = safe(p.root, ".teamlead/v2/revision.txt");
-    const stamp = s.history[0].at + "/" + s.revision;
-    const previous = read(marker);
-    if (previous !== stamp) atomic(marker, previous, stamp);
-    atomic(md, read(md), board(s));
+    store.save(s, board(s));
     return {
       revision: s.revision,
       phase: s.phase,

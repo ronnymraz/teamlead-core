@@ -9,6 +9,24 @@ const text = (v) => typeof v === "string" && v.trim().length > 0;
 const description = (v) => text(v) || (Array.isArray(v) && v.length > 0 && v.every(text));
 const unstarted = (t) => t.state === "planned" && t.attempts.length === 0;
 
+export function validateWritePaths(paths) {
+  check(Array.isArray(paths) && paths.length, "Supply a nonempty writePaths array");
+  for (const name of paths) {
+    check(
+      typeof name === "string" &&
+        name.trim() === name &&
+        !/[\\:*?\[\]\x00-\x1f]/.test(name) &&
+        (name === "." ||
+          name
+            .replace(/\/$/, "")
+            .split("/")
+            .every((p) => p && p !== "." && p !== "..")),
+      "Use literal repository-relative writePaths, or . for the whole repository",
+    );
+  }
+  return paths;
+}
+
 function routing(target) {
   check(
     text(target?.providerInstanceId) &&
@@ -59,6 +77,7 @@ function assignments(s, tasks) {
     );
     const target = routing(item.target);
     const a = { id, title, deps, role, scope, checks, base, repository, branch, host, target, why };
+    if (item.writePaths !== undefined) a.writePaths = validateWritePaths(item.writePaths);
     check(
       Object.keys(item).every((k) => Object.hasOwn(a, k)),
       "Unknown assignment field",
@@ -131,7 +150,7 @@ export function authorizeReservation(s, e) {
       e.base === a.base &&
       (e.host ?? s.environment) === a.host &&
       same(routing(e.target), a.target) &&
-      ["repository", "branch", "scope", "checks", "role", "title", "deps"].every(
+      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps"].every(
         (k) => e[k] === undefined || same(e[k], a[k]),
       ),
     "Reservation differs from approved assignment",

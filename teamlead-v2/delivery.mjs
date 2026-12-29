@@ -211,7 +211,12 @@ function summarize(task) {
     a.state === "completed" &&
     !task.stale &&
     task.state !== "stale";
-  const current = (e) => fresh && e?.id === task.id && e.attempt === attempt && e.commit === commit;
+  const current = (e) =>
+    fresh &&
+    e?.id === task.id &&
+    e.attempt === attempt &&
+    e.commit === commit &&
+    (a.resultRev == null || e.rev > a.resultRev);
   const snapshot =
     current(task.delivery) && task.delivery.op === "delivery"
       ? recorded(task.delivery.snapshot, commit)

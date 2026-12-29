@@ -152,6 +152,14 @@ export function memory(project, action, path = "MEMORY.md", expected, input) {
           content.indexOf(start) < content.indexOf(end),
         "Ambiguous digest boundaries",
       );
+      const prior = content.slice(content.indexOf(start) + start.length, content.indexOf(end));
+      for (const field of [/^Binding: .+$/m, /^Session: .+$/m]) {
+        const original = prior.match(field)?.[0];
+        requireThat(
+          !original || input.match(field)?.[0] === original,
+          "Different session. Create a new digest.",
+        );
+      }
       next =
         content.slice(0, content.indexOf(start)) +
         block +

@@ -1,3 +1,4 @@
+import { independentReview, lastCheck, remainingCorrections } from "./integration.mjs";
 import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { requireThat as check } from "./files.mjs";
@@ -80,8 +81,7 @@ export function start(e) {
 }
 function charge(s, t) {
   if (t.state !== "blocked") return;
-  const allowed = Math.min(full(t.allowance ?? s.limit), full(s.teamLimit ?? s.limit));
-  check(t.corrections < allowed, "Correction limit reached");
+  check(remainingCorrections(s, t) !== 0, "Correction limit reached");
   t.corrections++;
 }
 export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
@@ -151,7 +151,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       }
       break;
     case "reserve": {
-      route(catalog, e.target);
+      const target = route(catalog, e.target);
+      const { driverKind } = catalog.providers.find(
+        (p) => p.providerInstanceId === target.providerInstanceId,
+      );
       verifyBase?.(t.assignment);
       check(
         s.phase === "open" &&
@@ -183,12 +186,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       t.attempts.push({
         key: e.key,
         base: e.base,
-        target: Array.isArray(e.target.options)
-          ? {
-              ...e.target,
-              options: Object.fromEntries(e.target.options.map((o) => [o.id, o.value])),
-            }
-          : e.target,
+        target,
+        ...(str(driverKind) && { driverKind }),
         strategy: e.strategy,
         why: e.why,
         state: "reserved",
@@ -259,6 +258,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         check(sha(e.commit) && str(e.result), "Need exact result and commit");
         t.commit = e.commit;
         a.commit = e.commit;
+        a.resultRev = e.rev;
       }
       a.state = e.state;
       t.state = e.state;
@@ -278,6 +278,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       charge(s, t);
       delete t.delivery;
       a.commit = t.commit = e.commit;
+      a.resultRev = e.rev;
       t.state = "completed";
       break;
     case "delivery": {
@@ -322,6 +323,11 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         ),
         "Duplicate review",
       );
+      if (!e.reject && e.reviewerAttempt !== undefined)
+        check(
+          independentReview(s, e),
+          "Need a fresh independent review of the exact result from another provider",
+        );
       t.reviews.push(e);
       if (e.reject) {
         t.rejections++;
@@ -372,7 +378,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       check(
         !t.hold &&
           !(t.assessment?.commit === e.commit && t.assessment.hold) &&
-          t.checks.findLast((c) => c.commit === e.commit && c.attempt === a.key)?.pass &&
+          lastCheck(t)?.pass &&
           str(e.reason),
         "Missing checks, assessment or reason",
       );
