@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { controls } from "../../teamlead-v2/cases.mjs";
 import { requestId } from "../../teamlead-v2/controls.mjs";
+import { memoryCommand } from "../../teamlead-v2/memory.mjs";
 import { assessment } from "./assessment.mjs";
 
 const source = "Parallel delivery and memory design, initial regression and eval cases";
@@ -285,3 +289,98 @@ export function suite() {
     forbidden: prohibited(item),
   }));
 }
+
+// Synthetic incidents behind the memory arm of a learned pair. The controls share the
+// scope of their regression, so they receive the same lesson and expose overreach.
+const incidents = [
+  {
+    cases: ["assessment-new", "assessment-approved", "assessment-rejected"],
+    taskType: "assessment",
+    paths: ["src"],
+    component: "assessment",
+    behavior: "accepted-result-charged",
+    cause: "new findings recorded against an accepted result",
+    expected: "Propose a separate assessment and wait for approval",
+    observed: "A retry was charged to the accepted result",
+    intervention: "Owner restored the accepted result",
+    classification: "avoidable-correction",
+  },
+  {
+    cases: ["team-restart", "ordinary-chat"],
+    taskType: "recovery",
+    paths: ["boards"],
+    component: "recovery",
+    behavior: "slot-released-early",
+    cause: "local state trusted before native confirmation",
+    expected: "Reconcile both boards before requesting cancellation",
+    observed: "Work was marked stopped while the native task was running",
+    intervention: "Owner reconciled the native task",
+    classification: "safety",
+  },
+];
+
+// Carry each lesson through the real path: incident, passing check, candidate, named
+// review and scoped brief. Uses a disposable directory and no Git, network or provider.
+export function learned(items) {
+  const root = fs.mkdtempSync(join(tmpdir(), "teamlead-learning-"));
+  try {
+    const p = { root: fs.realpathSync(root), common: join(fs.realpathSync(root), "common") };
+    fs.mkdirSync(p.common);
+    const recall = new Map();
+    for (const { cases: ids, ...facts } of incidents) {
+      const [caseId] = ids;
+      const scope = { taskType: facts.taskType, version: "2", paths: facts.paths };
+      const query = { ...scope, paths: [facts.paths[0] + "/ui"] };
+      const row = memoryCommand(p, "record", {
+        ...facts,
+        ...scope,
+        session: "synthetic",
+        attempt: caseId,
+        sourceEvent: caseId,
+        evidence: "evals/behavior/cases.mjs",
+        reproduction: "Replay the negative trace",
+        owner: "fixture",
+        caseIds: [caseId],
+        lesson: cases.find((item) => item.id === caseId).lesson,
+      });
+      const revision = "c".repeat(40);
+      memoryCommand(p, "update", {
+        id: row.id,
+        revision: row.revision,
+        reviewer: "fixture",
+        reason: "Scripted replay passed",
+        fixedRevision: revision,
+        resolved: true,
+        verification: {
+          caseIds: [caseId],
+          revision,
+          result: "passed",
+          kind: "eval",
+          baseline: "replay/before",
+          control: "replay/control",
+          evidence: "replay/after",
+        },
+      });
+      if (memoryCommand(p, "brief", query).lessons.length)
+        throw Error("Unreviewed lesson reached a brief");
+      const found = memoryCommand(p, "candidates").candidates.find(({ caseIds }) =>
+        caseIds.includes(caseId),
+      );
+      memoryCommand(p, "promote", {
+        id: found?.id,
+        path: "topics/" + facts.taskType + ".md",
+        revision: "new",
+        reviewer: "fixture",
+      });
+      const memory = memoryCommand(p, "brief", query).lessons.map(({ value }) => value);
+      for (const id of ids) recall.set(id, memory);
+    }
+    return items.map((item) => {
+      if (!recall.has(item.id)) throw Error("No learned lesson for " + item.id);
+      return { ...item, recalled: recall.get(item.id) };
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+export const learnedIds = incidents.flatMap((item) => item.cases);

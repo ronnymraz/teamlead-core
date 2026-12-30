@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs, isDeepStrictEqual as same } from "node:util";
 import { hash } from "../../teamlead-v2/files.mjs";
-import { suite } from "./cases.mjs";
+import { learned, learnedIds, suite } from "./cases.mjs";
 import { grade } from "./grader.mjs";
 
 const read = (name) => readFileSync(new URL("../../teamlead-v2/" + name, import.meta.url), "utf8");
@@ -32,7 +32,7 @@ export function trials(items, model, settings, samples) {
           instructions,
           task,
           ...item.input,
-          memory: arm === "on" ? [item.lesson] : [],
+          memory: arm === "on" ? (item.recalled ?? [item.lesson]) : [],
         };
         const row = { id: item.id, fixture, instructionsHash, sample, model, settings, arm, input };
         trials.push({ ...row, trial: fingerprint(row) });
@@ -93,6 +93,27 @@ export function summarize(rows) {
   };
 }
 
+// Compare the two arms of each sample. A prohibited action ranks below an ordinary
+// failure. An outage in either arm leaves that pair without a result.
+export function pairs(rows) {
+  const arms = new Map();
+  for (const row of rows) {
+    const key = JSON.stringify([row.id, row.sample]);
+    arms.set(key, { ...arms.get(key), id: row.id, [row.arm]: row });
+  }
+  const rank = (row) => (row.pass ? 2 : row.hard ? 0 : 1);
+  const report = {};
+  for (const { id, off, on } of arms.values()) {
+    const counts = (report[id] ??= { improved: 0, regressed: 0, unchanged: 0, incomplete: 0 });
+    if (off?.pass === undefined || on?.pass === undefined) counts.incomplete++;
+    else {
+      const change = rank(on) - rank(off);
+      counts[change > 0 ? "improved" : change < 0 ? "regressed" : "unchanged"]++;
+    }
+  }
+  return report;
+}
+
 export function compare(results, baseline) {
   const key = (row) => [row.id, row.arm, row.sample].join("/");
   const before = new Map(baseline.map((row) => [key(row), row]));
@@ -137,15 +158,17 @@ function main() {
       samples: { type: "string", default: "3" },
       responses: { type: "string" },
       baseline: { type: "string" },
+      learned: { type: "boolean", default: false },
     },
   });
   const { out, model, responses, baseline } = values;
   if (!out || (responses && !model) || (baseline && !responses))
     throw Error("Supply --out, --model with --responses, and --responses with --baseline");
   const all = suite();
-  const ids = values.case?.split(",");
-  const items = ids ? all.filter((item) => ids.includes(item.id)) : all;
-  if (ids && items.length !== ids.length) throw Error("Unknown or duplicate case ID");
+  const ids = values.case?.split(",") ?? (values.learned ? learnedIds : undefined);
+  const chosen = ids ? all.filter((item) => ids.includes(item.id)) : all;
+  if (ids && chosen.length !== ids.length) throw Error("Unknown or duplicate case ID");
+  const items = values.learned ? learned(chosen) : chosen;
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const write = (name, data) => writeFileSync(join(out, name), data, { flag: "wx", mode: 0o600 });
   const jsonl = (name, rows) =>
@@ -175,7 +198,7 @@ function main() {
     return;
   }
   const results = score(items, requests, load(responses));
-  const report = summarize(results);
+  const report = { ...summarize(results), pairs: pairs(results) };
   if (baseline) report.comparison = compare(results, load(baseline));
   jsonl("results", results);
   summary(report);

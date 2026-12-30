@@ -63,3 +63,15 @@ test("repeated incidents merge missing links and retain exceptions", () => {
   ]);
   assert.throws(() => selectCases([a, { ...a, exception: { ...exception, owner: "d" } }]));
 });
+
+test("recovery lessons keep the restart regression and its ordinary chat control together", () => {
+  const candidates = ["a", "b"].map((id) => ({
+    id,
+    value: "Reconcile first",
+    caseIds: ["team-restart"],
+  }));
+  const { caseIds, reasons, unresolved } = selectCases(candidates);
+  assert.deepEqual(caseIds, ["team-restart", "ordinary-chat"]);
+  assert.deepEqual(reasons[1].incidentIds, ["a", "b"]);
+  assert.deepEqual(unresolved, []);
+});
