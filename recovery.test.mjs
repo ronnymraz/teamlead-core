@@ -380,7 +380,9 @@ test("legacy waits with two open runs stay unattributed through undated replay",
   board.history.push(event(ago(1000), { op: "reconcile", native: latest }));
   verify(controlStatus(board, options));
   const newer = { ...latest, updatedAt: ago(50) };
-  assert.deepEqual(plan(newer).recovery.waitingAttempts, []);
+  assert.equal(plan(newer).recovery.waitingAttempts.length, 1);
+  const other = { ...running, updatedAt: ago(10) };
+  assert.deepEqual(plan(newer, other).recovery.waitingAttempts, []);
   assert.equal(plan(newer).recovery.counts.active, 1);
 });
 

@@ -378,6 +378,7 @@ test("only newer progress or settlement for the same run supersedes a question i
     running, { ...running, updatedAt: "invalid" }, { ...running, updatedAt: "2026-12-30T10:00:00Z" },
     { ...running, updatedAt: "2026-12-29T09:58:01.000Z" },
     { ...running, updatedAt: "2026-12-29T09:59:00Z" },
+    { ...newer, status: "completed", workState: "working", hasPendingChildRuns: false },
     { ...newer, taskId: attempt.taskId, childRunId: attempt.runId },
     { ...settled, taskId: attempt.taskId, childRunId: attempt.runId }, newer, settled,
   ]) {
@@ -467,11 +468,13 @@ test("a local question spanning open runs survives stale snapshots and partial s
     ...signal(run, 8000), status: "completed", workState: "result_available", hasPendingChildRuns: false,
   });
   const stale = signal(followup, 6000);
-  for (const [signals, waiting] of [
+  for (const [signals, waiting, age = 7000] of [
     [[], true], [[stale, stale], true], [[{ ...stale, updatedAt: undefined }], true],
     [[signal(followup, 5000)], true], [[signal(original, 1)], true],
     [[done(original)], true], [[done(followup)], true], [[done(original), done(followup)], false],
-    [[stale, signal(followup, 4999)], false],
+    [[stale, signal(followup, 4999)], true, 4999],
+    [[signal(followup, 4999), signal(original, 1)], false],
+    [[signal(original, 1), signal(followup, 4999)], false],
   ]) {
     const result = handoff({
       board: saved, git, thread: lead, options: { now }, snapshot: { ...binding, signals },
@@ -481,7 +484,7 @@ test("a local question spanning open runs survives stale snapshots and partial s
     assert.equal(result.recovery.waitingAttempts.length, Number(waiting));
     assert.equal(result.unfinished[0].question, waiting ? task.question : undefined);
     assert.equal(result.nextActions.some((action) => action.includes("pending questions")), waiting);
-    if (waiting) assert.equal(result.recovery.runs[1].lastActivityAt, ago(7000));
+    if (waiting) assert.equal(result.recovery.runs[1].lastActivityAt, ago(age));
   }
   assert.deepEqual(saved, before);
 });

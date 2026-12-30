@@ -880,8 +880,8 @@ test("controls and handoff attribute run-only progress without guessing from the
   send(alpha, 11, "reconcile", {
     ...work, source: "wake", native: { ...latest, updatedAt: new Date().toISOString() },
   });
-  assert.equal(get(alpha, "show").tasks[0].question, null);
-  assert.deepEqual(get(alpha, "controls").recovery.waitingAttempts, []);
+  assert.equal(get(alpha, "show").tasks[0].question, "Unattributed question");
+  assert.equal(get(alpha, "controls").recovery.waitingAttempts.length, 1);
   const activity = get(alpha, "controls").recovery.runs[1].lastActivityAt;
   send(alpha, 12, "observe", { ...work, state: "waiting", question: "Unattributed again" });
   send(alpha, 13, "reconcile", {
@@ -1004,7 +1004,12 @@ test("CLI orders worker questions independently from local receipts across resum
   record("observe", { state: "unknown" });
   record("pause", { reason: "owner" });
   wake(ago(70));
-  verify(undefined, ago(70));
+  assert.equal(get(alpha, "show").tasks[0].question, "private question 5b");
+  assert.throws(() => send(alpha, rev, "resume", { ...work, reason: "owner" }), /Reconcile/);
+  wake(undefined);
+  verify("private question 5b", ago(90));
+  record("observe", { state: "running" });
+  assert.equal(get(alpha, "show").tasks[0].question, null);
   assert.equal(record("resume", { reason: "owner" }).phase, "open");
   const followup = { taskId: "next", runId: "second" };
   record("observe", { state: "running", followup });
@@ -1332,4 +1337,49 @@ test("CLI verifies fast launch and follow-up identities without trusting future 
   wake(12, fast(1));
   assert.equal(get(alpha, "controls").recovery.counts.unknown, 2);
   assert.equal(resume(13).phase, "open");
+});
+
+for (const count of [1, 2]) {
+  test("CLI keeps a question through unknown and undated verification with " + count + " open", (t) => {
+    const { record, reply, signal, verify, plan } = liveRuns(t, count);
+    const question = "private question";
+    record("observe", { state: "waiting", question });
+    record("observe", { state: "unknown" });
+    record("pause", { reason: "owner" });
+    const unknown = verify("unknown", question, 0);
+    assert.equal(unknown.recovery.counts.unknown, count);
+    assert.equal(unknown.recovery.waitingAttempts.length, count - 1);
+    const resume = () => record("resume", { reason: "owner" });
+    assert.throws(resume, /Reconcile/);
+    const latest = signal(count, { updatedAt: undefined });
+    reply(latest);
+    reply(latest);
+    if (count === 2) {
+      assert.throws(resume, /Reconcile/);
+      verify("unknown", question, 0);
+      reply(signal(1, { updatedAt: undefined }));
+    }
+    verify("waiting", question, count === 1 ? 1 : 0);
+    assert.equal(resume().phase, "open");
+    if (count === 2) {
+      const progress = signal(2);
+      assert.equal(plan(progress, progress).recovery.waitingAttempts.length, 1);
+      reply(progress);
+      reply(progress);
+      verify("waiting", question, 0);
+    }
+    reply(signal(1));
+    verify("running", null, 0);
+  });
+}
+
+test("CLI distinguishes an answered shared question from delayed unrelated text", (t) => {
+  const { record, reply, signal, verify } = liveRuns(t);
+  const pending = signal(2, { hasPendingQuestion: true });
+  record("observe", { state: "waiting", question: "private question one" });
+  record("observe", { state: "running" });
+  reply(pending, "private question one");
+  verify("running", null, 0);
+  reply(pending, "private question two");
+  verify("waiting", "private question two", 1);
 });

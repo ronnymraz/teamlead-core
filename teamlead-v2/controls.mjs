@@ -284,17 +284,21 @@ function waitBound(previous, receipt, wait) {
   );
 }
 
+// A question observed without IDs can belong to any run then open. Later
+// follow-ups cannot answer it. Retire each possible owner independently.
 function pendingWait(model, run) {
-  // Keep the historical latest-run rule for an unattributed wait. If that
-  // run settles first, only a remaining open run can now resolve the wait.
-  return model.wait && model.runs.findLast((r) => model.open.has(r)) === run
-    ? model.wait : undefined;
+  return model.wait?.candidates.has(run) ? model.wait : undefined;
+}
+
+function resolveCandidate(model, run) {
+  const wait = model.wait;
+  if (wait?.candidates.delete(run) && !wait.candidates.size) model.wait = null;
 }
 
 function finishRun(model, run) {
   model.open.delete(run);
   model.unverified.delete(run);
-  if (!model.open.size) model.wait = null;
+  resolveCandidate(model, run);
 }
 
 // Source dates order native activity. A receipt can protect a pending question
@@ -304,6 +308,10 @@ function updateNative(s, model, run, signal, receipt, question) {
   const previous = model.open.get(run);
   const wait = pendingWait(model, run);
   const state = nativeState(signal);
+  // Settled results go through finishRun. An incomplete terminal snapshot
+  // can expose a wait, but cannot answer one.
+  const live = progress.includes(signal.status);
+  if (!live && state !== "waiting") return false;
   const asking =
     signal.hasPendingQuestion === true ||
     (signal.status === "waiting" && signal.hasPendingQuestion !== false);
@@ -314,6 +322,10 @@ function updateNative(s, model, run, signal, receipt, question) {
   const waiting = !!wait || previous.state === "waiting";
   const bound = latestTime(prior, pending);
   if (asking && source !== null && previous.answeredThrough != null && source <= previous.answeredThrough)
+    return false;
+  const answered = previous.answeredWait;
+  if (asking && source !== null && answered?.questionTime != null &&
+      source <= answered.questionTime && text(question) && question === answered.question)
     return false;
   if (source !== null && bound != null && source < bound) {
     // Supply missing words only within the current unanswered interval.
@@ -329,16 +341,16 @@ function updateNative(s, model, run, signal, receipt, question) {
   // identity. Only a reliable timestamp can advance activity or clear a wait.
   const unverified = model.unverified.has(run);
   const exact = text(run.runId) && signalRunId(signal) === run.runId;
-  if (progress.includes(signal.status) &&
-      (time !== null || signal.updatedAt == null || (source !== null && exact)))
+  if (live && (time !== null || signal.updatedAt == null || (source !== null && exact)))
     model.unverified.delete(run);
   const newer = time !== null && (bound == null || time > bound);
   if (state !== "waiting") {
     if (waiting && !newer) return false;
     if (time === null && prior != null && previous.state !== "unknown" && !unverified) return false;
   }
-  const cleared = state !== "waiting" || (signal.hasPendingQuestion === false && newer);
-  const old = wait ?? previous;
+  const cleared = state !== "waiting" || (live && signal.hasPendingQuestion === false && newer);
+  const sole = wait?.candidates.size === 1;
+  const old = sole ? wait : previous;
   // Child-only waits exclude older questions, but a question can share the
   // same millisecond. Preserve the inclusive bound for any earlier answer.
   const through = state === "waiting" && newer ? time - 1 : time;
@@ -350,46 +362,59 @@ function updateNative(s, model, run, signal, receipt, question) {
     // A historical wait can be textless. Distinguish it from an explicit answer.
     question: cleared ? null : asking && text(question) ? question : old.question ?? undefined,
     order: asking && text(question) ? ++model.order : old.order,
+    answeredWait: previous.answeredWait,
     nativeTime: time ?? prior,
     time: time ?? previous.time,
     invalid: time === null && signal.updatedAt != null,
     status: signal.status,
   };
   model.open.set(run, next);
-  if (wait) model.wait = null;
+  if (cleared || sole) resolveCandidate(model, run);
   return true;
 }
 
 function observe(model, run, state, receipt, question) {
   if (!run) {
     if (state === "waiting") {
-      const latest = model.runs.findLast((r) => model.open.has(r));
       model.wait = {
-        questionTime: waitBound(model.open.get(latest), receipt, model.wait),
+        candidates: new Set(model.open.keys()),
+        questionTime: latestTime(receipt, model.wait?.questionTime),
         question: question ?? model.wait?.question,
         order: ++model.order,
       };
-    } else {
+    } else if (state === "unknown") {
+      model.unverified = new Set(model.open.keys());
+    } else if (state === "running" && model.wait) {
+      // An explicit local answer covers this shared question only.
+      for (const candidate of model.wait.candidates)
+        model.open.get(candidate).answeredWait = model.wait;
       model.wait = null;
-      if (state === "unknown") model.unverified = new Set(model.open.keys());
     }
     return;
   }
   const previous = model.open.get(run) ?? { time: null };
   const wait = pendingWait(model, run);
-  if (wait) model.wait = null;
+  // Losing contact says nothing about an outstanding question or its age.
+  if (state === "unknown" && run.taskId) {
+    model.unverified.add(run);
+    model.open.set(run, previous);
+    return;
+  }
   const waiting = state === "waiting";
+  const sole = wait?.candidates.size === 1;
+  if (state === "running" || (waiting && sole)) resolveCandidate(model, run);
   model.open.set(run, {
     state,
-    question: waiting ? question ?? wait?.question ?? previous.question : null,
+    question: waiting ? question ?? (sole ? wait.question : previous.question) : null,
     order: ++model.order,
     questionTime: waiting ? waitBound(previous, receipt, wait) : null,
     // A local answer covers the question we saw. Its receipt can postdate
     // the next question on the worker's clock.
     answeredThrough: state === "running" && (wait || previous.state === "waiting")
       ? waitBound(previous, null, wait) : previous.answeredThrough,
+    answeredWait: previous.answeredWait,
     nativeTime: previous.nativeTime,
-    time: state === "unknown" && run.taskId ? previous.time : receipt,
+    time: receipt,
   });
 }
 
@@ -430,7 +455,7 @@ function activity(s, tasks = s.tasks) {
       else if (run.outcome.key) ended.set(run.outcome.key, run);
     }
     attempts.set(a.key, {
-      task, a, runs: all, open, ended, events: [], unverified: new Set(), order: 0,
+      task, a, open, ended, events: [], unverified: new Set(), order: 0,
     });
   }
   if (!attempts.size) return attempts;
@@ -506,7 +531,7 @@ function activity(s, tasks = s.tasks) {
       if (a.state === "waiting") {
         const saved = { question: task.question, order: 0, questionTime: null };
         if (open.size === 1) Object.assign(open.values().next().value, saved, { state: "waiting" });
-        else if (open.size) model.wait = saved;
+        else if (open.size) model.wait = { ...saved, candidates: new Set(open.keys()) };
       } else if (a.state === "unknown") model.unverified = new Set(open.keys());
     }
     for (const { run, at, state, native, question, done } of events.reverse()) {
