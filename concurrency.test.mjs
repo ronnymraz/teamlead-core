@@ -294,3 +294,318 @@ for (let i = 0; i < cycles; i++)
   test("contending leads survive interrupted CLI writes and exact review " + (i + 1), (t) =>
     cycle(t, i % 2),
   );
+
+test("three simultaneous leads survive dead-lock crash, scoped landing rebase and session archival", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tl concurrency multi ")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const workerRepo = join(root, "worker");
+  git(root, "init", "--template=", "-q", "-b", "main", project);
+  mkdirSync(join(project, "src", "left"), { recursive: true });
+  mkdirSync(join(project, "src", "right"), { recursive: true });
+  writeFileSync(join(project, "src", "left", "init.txt"), "base\n");
+  git(project, "add", "src");
+  git(project, "commit", "-qm", "base");
+  const base = git(project, "rev-parse", "HEAD");
+  cpSync(project, workerRepo, { recursive: true });
+
+  const preRenameCrash = `
+    import fs from "node:fs";
+    import { basename } from "node:path";
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (basename(to) === "board.json") process.exit(78);
+      return rename(from, to);
+    };
+  `;
+
+  function makeLead(lead, writePath) {
+    const options = { cwd: project, env: { ...env, T3CODE_THREAD_ID: lead } };
+    function run(args, input, rejection, extraArgv = []) {
+      const { status, stdout, stderr, error } = spawnSync(
+        process.execPath,
+        [...extraArgv, cli, ...args],
+        {
+          ...options,
+          input: input === undefined ? "" : typeof input === "string" ? input : JSON.stringify(input),
+          encoding: "utf8",
+        },
+      );
+      assert.ifError(error);
+      if (rejection === 78) return assert.equal(status, 78, stderr);
+      assert.equal(status, rejection ? 1 : 0, [lead, ...args, stderr, stdout].join(" "));
+      if (rejection) return assert.match(stderr, rejection);
+      return args[0] === "recover" ? stdout : JSON.parse(stdout);
+    }
+    let revision = 0;
+    let session;
+    const event = (op, data = {}, rev = revision) => ({
+      environment: "local",
+      project,
+      lead,
+      ...(session ? { session } : {}),
+      rev,
+      key: `${lead}-${op}-${rev}-${data.id ?? ""}`,
+      op,
+      ...data,
+    });
+    const send = (...events) => {
+      const out = run(["event"], events);
+      revision = out.revision;
+      return out;
+    };
+    const tasksFor = (baseSha, suffix = "") => [
+      {
+        id: "W" + suffix,
+        title: "Edit " + writePath,
+        role: "implementation",
+        scope: writePath,
+        checks: "diff",
+        repository: project,
+        branch: "main",
+        base: baseSha,
+        writePaths: [writePath],
+        target: author,
+        why: "fit",
+      },
+      {
+        id: "R" + suffix,
+        title: "Inspect " + writePath,
+        role: "review",
+        deps: ["W" + suffix],
+        scope: writePath,
+        checks: "diff",
+        repository: project,
+        branch: "main",
+        base: baseSha,
+        target: reviewer,
+        why: "independent",
+      },
+    ];
+    send(event("init", { goal: lead }));
+    session = run(["show"]).history[0].at;
+    const prop = event("propose", { catalog, tasks: tasksFor(base) });
+    send(prop);
+    send(event("approve", { proposal: prop.key, proposalDigest: run(["show"]).proposal.digest, reason: "go" }));
+    return {
+      lead,
+      run,
+      event,
+      send,
+      tasksFor,
+      proposal: prop.key,
+      get session() {
+        return session;
+      },
+      setSession(s, rev) {
+        session = s;
+        revision = rev;
+      },
+    };
+  }
+
+  const left = makeLead("left", "src/left");
+  const right = makeLead("right", "src/right");
+  const third = makeLead("third", "docs");
+
+  // Crash third BEFORE board.json rename while holding .git/teamlead-v2.lock!
+  const crashPreload = "data:text/javascript," + encodeURIComponent(preRenameCrash);
+  const thirdNote = third.event("note", { reason: "crash-before-rename" });
+  third.run(["event"], thirdNote, 78, ["--import", crashPreload]);
+  assert.equal(
+    readFileSync(join(project, ".git", "teamlead-v2.lock", readdirOrFail()), "utf8").length > 0,
+    true,
+  );
+  function readdirOrFail() {
+    const entries = spawnSync(
+      process.execPath,
+      ["-e", `import fs from "node:fs"; process.stdout.write(fs.readdirSync(${JSON.stringify(join(project, ".git", "teamlead-v2.lock"))})[0] ?? "")`],
+      { encoding: "utf8" },
+    ).stdout;
+    assert.ok(entries.length > 0, "Expected dead lock marker");
+    return entries;
+  }
+  // Contending peer left automatically reaps the dead PID lock and commits its reservation!
+  const resW = left.event("reserve", {
+    proposal: left.proposal,
+    id: "W",
+    base,
+    catalog,
+    target: author,
+    strategy: "s1",
+    why: "fit",
+  });
+  left.send(resW);
+  third.send(thirdNote);
+
+  const { clientRequestId: reqW } = left.send(
+    left.event("launch", { id: "W", attempt: resW.key, proposal: left.proposal, catalog }),
+  );
+
+  // Worker first commits an out-of-scope file in src/right; land must reject it!
+  writeFileSync(join(workerRepo, "src", "right", "escape.txt"), "bad\n");
+  git(workerRepo, "add", "src/right/escape.txt");
+  git(workerRepo, "commit", "-qm", "escaped");
+  const badSha = git(workerRepo, "rev-parse", "HEAD");
+  const terminal = { status: "completed", workState: "result_available", hasPendingChildRuns: false };
+  left.send(
+    left.event("reconcile", {
+      id: "W",
+      attempt: resW.key,
+      source: "wake",
+      clientRequestId: reqW,
+      commit: badSha,
+      result: "escaped",
+      native: { ...terminal, taskId: "tW", childThreadId: "cW" },
+    }),
+  );
+  left.send(left.event("check", { id: "W", attempt: resW.key, commit: badSha, pass: true, proof: "provisional" }));
+  left.send(left.event("accept", { id: "W", attempt: resW.key, commit: badSha, reason: "stage" }));
+  const resR1 = left.event("reserve", {
+    proposal: left.proposal,
+    id: "R",
+    base,
+    catalog,
+    target: reviewer,
+    strategy: "r1",
+    why: "fit",
+  });
+  left.send(resR1);
+  const { clientRequestId: reqR1 } = left.send(
+    left.event("launch", { id: "R", attempt: resR1.key, proposal: left.proposal, catalog }),
+  );
+  left.send(
+    left.event("reconcile", {
+      id: "R",
+      attempt: resR1.key,
+      source: "wake",
+      clientRequestId: reqR1,
+      commit: badSha,
+      result: "provisional",
+      native: { ...terminal, taskId: "tR1", childThreadId: "cR1" },
+    }),
+  );
+  left.send(
+    left.event("review", {
+      id: "W",
+      attempt: resW.key,
+      commit: badSha,
+      reviewer: "cR1",
+      reviewerAttempt: resR1.key,
+      findings: [],
+      reject: false,
+      proof: "provisional",
+    }),
+  );
+  const badInput = {
+    id: "W",
+    attempt: resW.key,
+    commit: badSha,
+    workerRepo,
+    integrationRepo: project,
+    expectedHead: base,
+    expectedBranch: "main",
+  };
+  const badReq = left.run(["landing-request"], badInput);
+  left.send({ ...badReq, key: "ap-bad", reason: "test scope" });
+  left.run(["land"], { ...badInput, approvalKey: "ap-bad" }, /Change outside approved write paths/);
+  assert.equal(git(project, "rev-parse", "HEAD"), base);
+
+  // Clean in-scope commit lands fast-forward and replays idempotently.
+  git(workerRepo, "reset", "--hard", base);
+  writeFileSync(join(workerRepo, "src", "left", "ok.txt"), "clean\n");
+  git(workerRepo, "add", "src/left/ok.txt");
+  git(workerRepo, "commit", "-qm", "clean");
+  const cleanSha = git(workerRepo, "rev-parse", "HEAD");
+  left.send(left.event("change", { id: "W", attempt: resW.key, commit: cleanSha }));
+  left.send(left.event("check", { id: "W", attempt: resW.key, commit: cleanSha, pass: true, proof: "scoped" }));
+  left.send(left.event("accept", { id: "W", attempt: resW.key, commit: cleanSha, reason: "scoped" }));
+  const prop2 = left.event("propose", {
+    catalog,
+    tasks: [...left.tasksFor(base), left.tasksFor(base, "2")[1]],
+  });
+  prop2.tasks[2].deps = ["W"];
+  left.send(prop2);
+  left.send(left.event("approve", { proposal: prop2.key, proposalDigest: left.run(["show"]).proposal.digest, reason: "re-review" }));
+  const resR2 = left.event("reserve", {
+    proposal: prop2.key,
+    id: "R2",
+    base,
+    catalog,
+    target: reviewer,
+    strategy: "r2",
+    why: "fit",
+  });
+  left.send(resR2);
+  const { clientRequestId: reqR2 } = left.send(
+    left.event("launch", { id: "R2", attempt: resR2.key, proposal: prop2.key, catalog }),
+  );
+  left.send(
+    left.event("reconcile", {
+      id: "R2",
+      attempt: resR2.key,
+      source: "wake",
+      clientRequestId: reqR2,
+      commit: cleanSha,
+      result: "clean",
+      native: { ...terminal, taskId: "tR2", childThreadId: "cR2" },
+    }),
+  );
+  left.send(
+    left.event("review", {
+      id: "W",
+      attempt: resW.key,
+      commit: cleanSha,
+      reviewer: "cR2",
+      reviewerAttempt: resR2.key,
+      findings: [],
+      reject: false,
+      proof: "clean",
+    }),
+  );
+  const cleanInput = { ...badInput, commit: cleanSha };
+  const cleanReq = left.run(["landing-request"], cleanInput);
+  left.send({ ...cleanReq, key: "ap-clean", reason: "owner approved" });
+  assert.equal(left.run(["land"], { ...cleanInput, approvalKey: "ap-clean" }).outcome, "landed");
+  assert.equal(left.run(["land"], { ...cleanInput, approvalKey: "ap-clean" }).replay, true);
+  assert.equal(git(project, "rev-parse", "HEAD"), cleanSha);
+
+  // Simultaneous peer right sees changed checkout until re-proposed on cleanSha.
+  right.run(
+    ["event"],
+    right.event("reserve", {
+      proposal: right.proposal,
+      id: "W",
+      base,
+      catalog,
+      target: author,
+      strategy: "s1",
+      why: "fit",
+    }),
+    /Dispatch checkout changed/,
+  );
+  const rebased = right.event("propose", { catalog, tasks: right.tasksFor(cleanSha, "new") });
+  right.send(rebased);
+  right.send(right.event("approve", { proposal: rebased.key, proposalDigest: right.run(["show"]).proposal.digest, reason: "rebased" }));
+  assert.deepEqual(right.run(["ready", "--stdin"], { catalog }).ready, ["Wnew"]);
+
+  // Close & archive third while compacting & restoring right; verify zero leaked seats.
+  const sessions = third.run(["sessions"]);
+  const thirdId = sessions.find((s) => s.lead === "third").id;
+  const rightId = sessions.find((s) => s.lead === "right").id;
+  const oldSession = third.session;
+  third.send(third.event("close", { reason: "done" }));
+  const closedRev = third.run(["show"]).revision;
+  const arch = third.run(["retention", "archive"], { id: thirdId, session: oldSession, revision: closedRev });
+  const rightRef = { id: rightId, session: right.session, revision: right.run(["show"]).revision };
+  assert.ok(right.run(["retention", "compact"], rightRef).outputBytes > 0);
+  right.run(["retention", "restore"], rightRef);
+  assert.equal(third.run(["retention", "inspect"], { id: thirdId, session: oldSession, revision: closedRev }).sha256, arch.sha256);
+
+  for (const activeLead of [left, right]) {
+    assert.deepEqual(activeLead.run(["handoff"]).reconcile, []);
+    const r = activeLead.run(["ready", "--stdin"], { catalog });
+    assert.equal(r.seats.local, 1);
+    assert.equal(r.seats.occupied, 1);
+  }
+});
