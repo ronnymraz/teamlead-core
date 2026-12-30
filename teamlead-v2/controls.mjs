@@ -325,10 +325,12 @@ function updateNative(s, model, run, signal, receipt, question) {
     }
     return false;
   }
-  // An exact undated live reply can confirm identity without proving either
-  // progress or an answer. Each run must independently cross an unknown barrier.
+  // A fast clock, like an absent clock, need not invalidate an exact live
+  // identity. Only a reliable timestamp can advance activity or clear a wait.
   const unverified = model.unverified.has(run);
-  if (progress.includes(signal.status) && (time !== null || signal.updatedAt == null))
+  const exact = text(run.runId) && signalRunId(signal) === run.runId;
+  if (progress.includes(signal.status) &&
+      (time !== null || signal.updatedAt == null || (source !== null && exact)))
     model.unverified.delete(run);
   const newer = time !== null && (bound == null || time > bound);
   if (state !== "waiting") {
@@ -337,11 +339,14 @@ function updateNative(s, model, run, signal, receipt, question) {
   }
   const cleared = state !== "waiting" || (signal.hasPendingQuestion === false && newer);
   const old = wait ?? previous;
+  // Child-only waits exclude older questions, but a question can share the
+  // same millisecond. Preserve the inclusive bound for any earlier answer.
+  const through = state === "waiting" && newer ? time - 1 : time;
   const next = {
     state,
     questionTime: state === "waiting" ? source ?? waitBound(previous, receipt, wait) : null,
     answeredThrough: cleared && (waiting || state === "waiting")
-      ? latestTime(previous.answeredThrough, pending, time) : previous.answeredThrough,
+      ? latestTime(previous.answeredThrough, pending, through) : previous.answeredThrough,
     // A historical wait can be textless. Distinguish it from an explicit answer.
     question: cleared ? null : asking && text(question) ? question : old.question ?? undefined,
     order: asking && text(question) ? ++model.order : old.order,
@@ -379,8 +384,10 @@ function observe(model, run, state, receipt, question) {
     question: waiting ? question ?? wait?.question ?? previous.question : null,
     order: ++model.order,
     questionTime: waiting ? waitBound(previous, receipt, wait) : null,
+    // A local answer covers the question we saw. Its receipt can postdate
+    // the next question on the worker's clock.
     answeredThrough: state === "running" && (wait || previous.state === "waiting")
-      ? waitBound(previous, receipt, wait) : previous.answeredThrough,
+      ? waitBound(previous, null, wait) : previous.answeredThrough,
     nativeTime: previous.nativeTime,
     time: state === "unknown" && run.taskId ? previous.time : receipt,
   });

@@ -1269,3 +1269,67 @@ test("CLI child waits drop answered text and reject duplicates after native or l
     reply(signal(1));
   }
 });
+
+test("CLI accepts a delayed second question before the local answer receipt and rejects Q1 replay", (t) => {
+  const { record, signal, reply, plan, verify, show } = liveRuns(t, 1);
+  const first = signal(1, { hasPendingQuestion: true });
+  reply(first, "private question one");
+  const second = signal(1, { hasPendingQuestion: true });
+  record("observe", { state: "running" });
+  assert.ok(first.updatedAt < second.updatedAt && second.updatedAt < show().history.at(-1).at);
+  reply(first, "private question one");
+  verify("running", null, 0);
+  assert.equal(plan(second).recovery.counts.waiting, 1);
+  reply(second, "private question two");
+  reply(first, "private question one");
+  const report = verify("waiting", "private question two", 1);
+  assert.equal(report.recovery.runs[0].lastActivityAt, second.updatedAt);
+});
+
+test("CLI accepts question text at a child wait's timestamp in either delivery order", (t) => {
+  const { signal, reply, verify } = liveRuns(t, 1);
+  for (const childFirst of [true, false]) {
+    const child = signal(1, { hasPendingChildRuns: true });
+    const ask = { ...child, hasPendingChildRuns: false, hasPendingQuestion: true };
+    if (childFirst) reply(child);
+    reply(ask, "private question");
+    reply(child);
+    verify("waiting", "private question", 1);
+    reply(signal(1));
+    reply(ask, "private question");
+    verify("running", null, 0);
+  }
+});
+
+test("CLI verifies fast launch and follow-up identities without trusting future activity", (t) => {
+  const { init, approve, send, get } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const work = { session: get(alpha, "controls").session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  const fast = (i) => ({
+    taskId: "task" + i, childRunId: "run" + i, childThreadId: "child",
+    status: "running", workState: "working", hasPendingQuestion: false, hasPendingChildRuns: false,
+    updatedAt: new Date(Date.now() + 60000).toISOString(),
+  });
+  const wake = (rev, native) =>
+    send(alpha, rev, "reconcile", { ...work, source: "wake", clientRequestId, native });
+  const resume = (rev) => send(alpha, rev, "resume", { ...work, reason: "owner" });
+  send(alpha, 5, "pause", { ...work, reason: "owner" });
+  assert.throws(() => resume(6), /Reconcile/);
+  wake(6, fast(1));
+  const [row] = get(alpha, "controls").recovery.runs;
+  assert.equal(row.lastActivityAt, null);
+  assert.equal(row.reason, "No reliable activity timestamp");
+  assert.equal(resume(7).phase, "open");
+  send(alpha, 8, "observe", { ...work, state: "running", followup: { taskId: "task2", runId: "run2" } });
+  send(alpha, 9, "observe", { ...work, state: "unknown" });
+  send(alpha, 10, "pause", { ...work, reason: "owner" });
+  wake(11, fast(2));
+  assert.throws(() => resume(12), /Reconcile/);
+  assert.throws(() => wake(12, { ...fast(1), childRunId: "wrong" }), /mismatch/);
+  wake(12, fast(1));
+  assert.equal(get(alpha, "controls").recovery.counts.unknown, 2);
+  assert.equal(resume(13).phase, "open");
+});

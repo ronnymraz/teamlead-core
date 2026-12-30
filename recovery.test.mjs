@@ -466,3 +466,24 @@ test("local follow-up recording and status reuse the same projection as reconcil
   assert.deepEqual(both.report.recovery.runs.map((r) => r.ageMs), [8000, 7000]);
   assert.equal(a.state, "unknown");
 });
+
+test("fast linked evidence confirms an exact run without establishing activity", () => {
+  const board = fixture(ago(5000), "unknown");
+  const [a] = board.tasks[0].attempts;
+  const remoteChild = { environmentId: "peer", threadId: "remote" };
+  delete a.childThreadId;
+  Object.assign(a, { host: "peer", remoteChild });
+  board.history.length = 1;
+  const fast = { ...running, childThreadId: null, remoteChild, updatedAt: ago(-200) };
+  for (const [signal, connected, expected] of [
+    [fast, true, "running"], [fast, false, "unknown"],
+    [{ ...fast, childRunId: null }, true, "unknown"],
+    [{ ...fast, childRunId: "other" }, true, "unknown"],
+  ]) {
+    const { attempts, report } = recoveryView(board, { ...binding, session, signals: [signal] },
+      { ...options, connected: () => connected });
+    assert.equal(attempts.get(a.key).state, expected);
+    assert.equal(report.recovery.counts.unknown, 1);
+    assert.equal(report.recovery.runs[0].lastActivityAt, null);
+  }
+});
