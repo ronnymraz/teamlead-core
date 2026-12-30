@@ -24,6 +24,7 @@ import {
   reference,
   scope,
   summary,
+  within,
 } from "./incidents.mjs";
 import { deriveOutcomes } from "./outcomes.mjs";
 import { bindingId, sessionFile, sessions } from "./sessions.mjs";
@@ -122,8 +123,6 @@ function validRetirement(p, { retirement, ...rule }) {
 // record must still find the incident that produced the lesson.
 const citesIncident = (evidence) =>
   /memory\/incidents(?:\/|$)|(?:^|\/)[a-f0-9]{64}(?:\.json)?(?:#.*)?$/i.test(evidence);
-const within = (path, parent) =>
-  parent === "." || (path + "/").startsWith(parent.replace(/\/$/, "") + "/");
 const covers = (rule, item) =>
   rule.scope.taskType === item.scope.taskType &&
   rule.scope.version === item.scope.version &&
@@ -174,12 +173,13 @@ function candidates(p, input, rows) {
   });
   const contradicts = (item, other) =>
     other.key === item.key && other.value !== item.value && overlap(other.scope, item.scope);
-  const listed = open.map((item) => {
+  const listed = open.map(({ disputedBy, ...item }) => {
     const conflicts = [
       ...open.filter((other) => contradicts(item, other)).map(({ id }) => ({ candidate: id })),
       ...active
         .filter(({ rule }) => contradicts(item, rule))
         .map(({ path, line }) => ({ path, line })),
+      ...disputedBy.map((incident) => ({ incident })),
     ];
     return { ...item, status: conflicts.length ? "conflicting" : "needs-review", conflicts };
   });

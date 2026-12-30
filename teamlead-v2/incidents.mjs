@@ -10,6 +10,7 @@ import {
   requireThat as check,
   safe,
 } from "./files.mjs";
+import { overlap } from "./health.mjs";
 import { validateWritePaths } from "./proposal.mjs";
 import { bindingId, sessionFile } from "./sessions.mjs";
 
@@ -453,6 +454,32 @@ function sameAttempt(a, b, attemptOf) {
   return attempt !== undefined && attempt === attemptOf(b);
 }
 
+// Identify a finding by its source event and the attempt it is about. A board proves which
+// identifiers name one attempt. Without that proof each name means only itself.
+function eventKey(row, attemptOf) {
+  const attempt = attemptOf(row);
+  return digest([
+    row.session,
+    attempt === undefined ? ["named", row.attempt] : ["proven", attempt],
+    row.sourceEvent,
+    row.component,
+    row.behavior,
+  ]);
+}
+
+// Place each row at the first delivery of its event. A late delivery under another
+// identifier is not newer evidence. rows is in recorded order.
+export function eventOrder(rows, attemptOf) {
+  const first = new Map();
+  return new Map(
+    rows.map((row, index) => {
+      const key = eventKey(row, attemptOf);
+      if (!first.has(key)) first.set(key, index);
+      return [row.id, first.get(key)];
+    }),
+  );
+}
+
 function classify(rows, attemptOf) {
   const groups = new Map();
   for (const row of rows) {
@@ -487,12 +514,75 @@ function classify(rows, attemptOf) {
   return rows;
 }
 
+export const within = (path, parent) =>
+  parent === "." || (path + "/").startsWith(parent.replace(/\/$/, "") + "/");
+const compatible = (a, b) => !a.provider || !b.provider || a.provider === b.provider;
+
+// A passing check proves the rule its own incident states, on that incident's paths. A
+// written lesson also answers another occurrence that expected the same result there.
+function provenRules(group) {
+  const covered = group.filter((row) => row.covered);
+  const rules = new Map();
+  for (const row of covered)
+    for (const path of row.paths) {
+      const written = covered.filter(
+        (other) =>
+          other.lesson &&
+          other.expected === row.expected &&
+          compatible(other, row) &&
+          other.paths.some((parent) => within(path, parent)),
+      );
+      const values = row.lesson ? [row.lesson] : written.map((other) => other.lesson);
+      for (const value of new Set(values.length ? values : [row.expected])) {
+        if (!rules.has(value)) rules.set(value, []);
+        rules.get(value).push({ row, path });
+      }
+    }
+  return rules;
+}
+
+// Keep the paths where this rule passed after every failure that reaches them. When one
+// provider still fails, the others keep separate scopes instead of a shared one.
+function provenScopes(group, proof, order) {
+  const providers = [...new Set(proof.map(({ row }) => row.provider).filter(Boolean))];
+  const scoped = { provider: providers.length === 1 ? providers[0] : undefined };
+  const at = (row) => order.get(row.id);
+  const retested = (failed, area) =>
+    proof.some(
+      ({ row, path }) =>
+        within(area, path) &&
+        compatible(row, failed) &&
+        (at(row) > at(failed) ||
+          (at(row) === at(failed) && failed.verification?.result !== "failed")),
+    );
+  const holds = (path) =>
+    !group.some(
+      (row) =>
+        !row.covered &&
+        compatible(row, scoped) &&
+        row.paths.some((other) => {
+          const area = within(other, path) ? other : within(path, other) ? path : null;
+          return area !== null && !retested(row, area);
+        }),
+    );
+  const kept = proof.filter(({ path }) => holds(path));
+  if (kept.length === proof.length || providers.length < 2) return kept.length ? [kept] : [];
+  return providers.flatMap((provider) =>
+    provenScopes(
+      group,
+      proof.filter(({ row }) => compatible(row, { provider })),
+      order,
+    ),
+  );
+}
+
 // Turn reviewed failures into lesson text for a person to judge. Nothing here is
-// published. Each scope needs its own evidence, and the newest occurrence must have
-// a passing check, so a recurrence withdraws the candidate until it is covered.
+// published. Each rule and scope needs its own passing check, and so does the newest
+// occurrence, so a recurrence withdraws the candidates until it is covered.
 // rows is the classified list in recorded order. Each row carries its record revision, so
-// any later review of a contributing incident produces a different candidate id.
+// any later review of an incident with this cause produces a different candidate id.
 export function lessonCandidates(rows, attemptOf = () => undefined) {
+  const order = eventOrder(rows, attemptOf);
   const groups = new Map();
   const excluded = [];
   for (const row of rows) {
@@ -506,10 +596,14 @@ export function lessonCandidates(rows, attemptOf = () => undefined) {
   }
   const candidates = [];
   for (const group of groups.values()) {
-    const latest = group.at(-1);
     const ids = group.map((row) => row.id);
     const occurrences = occurrencesIn(group, attemptOf, true);
-    if (!latest.covered) {
+    const newest = Math.max(...ids.map((id) => order.get(id)));
+    const latest = group.filter((row) => order.get(row.id) === newest);
+    if (
+      !latest.some((row) => row.covered) ||
+      latest.some((row) => row.verification?.result === "failed")
+    ) {
       excluded.push({ ids, reason: "latest occurrence has no passing check" });
       continue;
     }
@@ -521,40 +615,82 @@ export function lessonCandidates(rows, attemptOf = () => undefined) {
       excluded.push({ ids, reason: "provider looks like a local path" });
       continue;
     }
-    const providers = new Set(group.map((row) => row.provider).filter(Boolean));
-    const { component, behavior, taskType, version } = latest;
+    const { component, behavior, taskType, version } = latest[0];
     const name = component + "/" + behavior;
-    const shared = {
-      key: Buffer.byteLength(name) > 100 ? "incident/" + digest(name).slice(0, 16) : name,
-      scope: {
-        taskType,
-        version,
-        paths: [...new Set(group.flatMap((row) => row.paths))].sort(),
-        ...(providers.size === 1 && { provider: [...providers][0] }),
-      },
-      evidence: evidenceFor(latest.id),
-      caseIds: [...new Set(group.flatMap((row) => row.caseIds))].sort(),
-      incidents: ids,
-      revisions: group.map((row) => row.revision),
-      occurrences,
-    };
-    // Different lessons or expectations for one cause stay separate so the caller can hold
-    // them. A written lesson answers only the occurrences that expected the same result.
-    const answered = new Set(group.filter((row) => row.lesson).map((row) => row.expected));
-    const values = new Set(
-      group
-        .filter((row) => row.lesson || !answered.has(row.expected))
-        .map((row) => row.lesson ?? row.expected),
-    );
-    try {
-      summary(shared.key, 100);
-      scope(shared.scope);
-      caseList(shared.caseIds);
-    } catch {
-      excluded.push({ ids, reason: "scope too broad for one lesson" });
-      continue;
+    const key = Buffer.byteLength(name) > 100 ? "incident/" + digest(name).slice(0, 16) : name;
+    const offers = [];
+    for (const [value, proof] of provenRules(group)) {
+      const scopes = provenScopes(group, proof, order);
+      if (!scopes.length)
+        excluded.push({
+          ids: [...new Set(proof.map(({ row }) => row.id))],
+          reason: "no passing check since a later failure",
+        });
+      for (const kept of scopes) {
+        const backing = [...new Set(kept.map(({ row }) => row))];
+        const providers = new Set(backing.map((row) => row.provider).filter(Boolean));
+        const evidence = backing.reduce((a, b) => (order.get(b.id) > order.get(a.id) ? b : a));
+        const shared = {
+          key,
+          scope: {
+            taskType,
+            version,
+            paths: [...new Set(kept.map(({ path }) => path))].sort(),
+            ...(providers.size === 1 && { provider: [...providers][0] }),
+          },
+          evidence: evidenceFor(evidence.id),
+          caseIds: [...new Set(backing.flatMap((row) => row.caseIds))].sort(),
+          incidents: ids,
+          revisions: group.map((row) => row.revision),
+          occurrences,
+        };
+        try {
+          summary(shared.key, 100);
+          scope(shared.scope);
+          caseList(shared.caseIds);
+        } catch {
+          excluded.push({ ids, reason: "scope too broad for one lesson" });
+          continue;
+        }
+        offers.push({ backing, item: { id: digest([value, shared]), value, ...shared } });
+      }
     }
-    for (const value of values) candidates.push({ id: digest([value, shared]), value, ...shared });
+    // Another statement about this cause still contradicts a rule when it has no passing
+    // check. It is not a candidate, so name its incident for the reviewer.
+    for (const { item, backing } of offers) {
+      const expected = new Set(backing.map((row) => row.expected));
+      const offered = (row) =>
+        offers.some(
+          (other) =>
+            other.backing.includes(row) &&
+            other.item.value !== item.value &&
+            overlap(other.item.scope, item.scope),
+        );
+      const disputedBy = group
+        .filter(
+          (row) =>
+            !backing.includes(row) &&
+            (row.lesson ? row.lesson !== item.value : !expected.has(row.expected)) &&
+            overlap(row, item.scope) &&
+            !offered(row),
+        )
+        .map((row) => row.id);
+      candidates.push({ ...item, disputedBy });
+    }
+    // Report every occurrence that no offered scope could include.
+    const open = group.filter(
+      (row) =>
+        !row.covered &&
+        !row.paths.every((path) =>
+          offers.some(
+            ({ item }) =>
+              compatible(item.scope, row) &&
+              item.scope.paths.some((parent) => within(path, parent)),
+          ),
+        ),
+    );
+    if (offers.length && open.length)
+      excluded.push({ ids: open.map((row) => row.id), reason: "scope has no passing check" });
   }
   return { candidates, excluded };
 }

@@ -1573,3 +1573,140 @@ test("only a visible, valid retirement of this project's lesson suppresses a can
   update(record({ ...correction, attempt: "later" }), { ...covered, diagnosis: "Returned" });
   assert.equal(command("candidates").candidates.length, 1);
 });
+
+// Record one incident per step and review it. Returns the offered rules as short rows.
+function learnFrom({ record, update, command }, steps) {
+  const rows = steps.map(([changes, result], index) => {
+    const row = record({
+      ...correction,
+      attempt: "run-" + index,
+      sourceEvent: "event-" + index,
+      ...changes,
+    });
+    if (!result) return row;
+    const check = { ...verification, caseIds: row.caseIds, result };
+    const passed = result === "passed" && { resolved: true, diagnosis: "Skipped CSV" };
+    return update(row, { fixedRevision, verification: check, ...passed });
+  });
+  const { candidates, excluded } = command("candidates");
+  const offers = candidates.map(({ value, scope, status }) => [
+    value,
+    scope.paths.join(),
+    scope.provider ?? "any",
+    status,
+  ]);
+  return { rows, candidates, excluded, offers };
+}
+
+test("a passing check proves only its own rule, paths and provider", (t) => {
+  const tools = fixture(t);
+  const { command } = tools;
+  const old = {
+    lesson: "Use the old schema",
+    caseIds: ["exports.old"],
+    paths: ["src/old"],
+    provider: "legacy",
+  };
+  const { rows, candidates, excluded, offers } = learnFrom(tools, [
+    [old, "failed"],
+    [{ lesson: undefined }, "passed"],
+  ]);
+  assert.deepEqual(offers, [["Include team", "src/export", "test", "needs-review"]]);
+  const [item] = candidates;
+  assert.deepEqual(item.caseIds, verification.caseIds);
+  assert.match(item.evidence, new RegExp(rows[1].id));
+  assert.deepEqual(excluded, [{ ids: [rows[0].id], reason: "scope has no passing check" }]);
+  command("promote", { ...topic, id: item.id });
+  assert.equal(command("brief", query).lessons.length, 1);
+  const failed = { ...query, paths: old.paths, provider: "legacy" };
+  assert.deepEqual(command("brief", failed).lessons, []);
+  assert.deepEqual(command("brief", { ...failed, provider: "test" }).lessons, []);
+});
+
+test("a failed rule or path stays out until its own later check passes", (t) => {
+  const keep = correction.lesson;
+  const legacy = { provider: "legacy" };
+  for (const [steps, expected] of [
+    // A later pass on the same path and rule answers the failure.
+    [
+      [[{}, "failed"], [{}, "passed"]],
+      [[keep, "src/export", "test", "needs-review"]],
+    ],
+    // A pass on a narrower path answers the failure only there.
+    [
+      [[{ paths: ["src"] }, "failed"], [{}, "passed"]],
+      [[keep, "src/export", "test", "needs-review"]],
+    ],
+    // A later failure inside a proven path withdraws that path but not a separate one.
+    [
+      [
+        [{ paths: ["src"] }, "passed"],
+        [{ paths: ["src/old"] }, "failed"],
+        [{ paths: ["lib"] }, "passed"],
+      ],
+      [[keep, "lib", "test", "needs-review"]],
+    ],
+    [
+      [
+        [{ paths: ["src"] }, "passed"],
+        [{ paths: ["src/old"] }, undefined],
+        [{ paths: ["src/old"] }, "passed"],
+      ],
+      [[keep, "src,src/old", "test", "needs-review"]],
+    ],
+    // Two passing providers do not prove a third that failed.
+    [
+      [
+        [legacy, "failed"],
+        [{ provider: "one" }, "passed"],
+        [{ provider: "two" }, "passed"],
+      ],
+      [
+        [keep, "src/export", "one", "needs-review"],
+        [keep, "src/export", "two", "needs-review"],
+      ],
+    ],
+    // A failed statement for the same scope is not offered but still holds the other one.
+    [
+      [[{ lesson: "Drop team" }, "failed"], [{}, "passed"]],
+      [[keep, "src/export", "test", "conflicting"]],
+    ],
+    // Separate rules keep separate scopes.
+    [
+      [[{ paths: ["src/csv"], lesson: "Quote cells" }, "passed"], [{}, "passed"]],
+      [
+        ["Quote cells", "src/csv", "test", "needs-review"],
+        [keep, "src/export", "test", "needs-review"],
+      ],
+    ],
+    // A lesson answers a matching expectation only on a path where the lesson passed.
+    [
+      [[{ paths: ["src/csv"], lesson: undefined }, "passed"], [{}, "passed"]],
+      [
+        ["Include team", "src/csv", "test", "needs-review"],
+        [keep, "src/export", "test", "needs-review"],
+      ],
+    ],
+    [
+      [[{}, "passed"], [{ paths: ["src/old"] }, "failed"]],
+      [],
+    ],
+  ])
+    assert.deepEqual(learnFrom(fixture(t), steps).offers, expected);
+});
+
+test("a reviewer settles a lesson held by an unproven statement", (t) => {
+  const tools = fixture(t);
+  const { command, update } = tools;
+  const { rows, candidates } = learnFrom(tools, [
+    [{ lesson: "Drop team" }, "failed"],
+    [{}, "passed"],
+  ]);
+  const [held] = candidates;
+  assert.deepEqual(held.conflicts, [{ incident: rows[0].id }]);
+  assert.throws(() => command("promote", { ...topic, id: held.id }), /Conflicting/);
+  update(rows[0], { lesson: correction.lesson });
+  const [item] = command("candidates").candidates;
+  assert.deepEqual([item.status, item.conflicts], ["needs-review", []]);
+  assert.ok(command("promote", { ...topic, id: item.id }).revision);
+});
