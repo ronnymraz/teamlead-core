@@ -190,6 +190,17 @@ test("an unavailable check on a dependent review withholds readiness until it is
   // An unavailable check on another commit says nothing about this result.
   reviewer.unavailableChecks.push({ ...own, rev: 16, commit: base, unavailable: true });
   assert.equal(status().ready, true);
+  // A failure is reported ahead of an unavailable check, and binds only the commit it ran on.
+  reviewer.checks.push({ ...own, rev: 17, key: "old", commit: base, pass: false });
+  assert.equal(status().ready, true);
+  reviewer.unavailableChecks.push({ ...own, rev: 18, unavailable: true });
+  second.checks.push({ ...own, id: "S", attempt: "S-attempt", rev: 19, key: "bad", pass: false });
+  assert.match(status().next, /review S failed/);
+  assert.equal(independentReview(board, other), false);
+  second.checks.push({ ...own, id: "S", attempt: "S-attempt", rev: 20, key: "good", pass: true });
+  assert.match(status().next, /review R could not run/);
+  reviewer.checks.push({ ...own, rev: 21, key: "back", pass: true });
+  assert.equal(status().ready, true);
 });
 
 test("returning to the old SHA needs new checks and a new review of that result", () => {

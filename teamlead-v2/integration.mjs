@@ -62,12 +62,23 @@ export function lastCheck(t) {
 
 // Missing, failed and unavailable are different facts. An unavailable check never hides a
 // failure, and never lets an earlier pass stand in for the check that could not run.
-export function checkStatus(t) {
-  const ran = lastCheck(t);
-  const absent = t.unavailableChecks?.findLast((e) => current(t, e));
+function checkResult(t, match) {
+  const ran = t.checks.findLast(match);
+  const absent = t.unavailableChecks?.findLast(match);
   if (ran?.pass === false) return "failed";
   if (absent && !(ran?.rev > absent.rev)) return "unavailable";
   return ran?.pass === true && text(ran.proof) ? "passed" : "missing";
+}
+
+export function checkStatus(t) {
+  return checkResult(t, (e) => current(t, e));
+}
+
+// A review's required check that failed or could not run stays binding on the inspected commit
+// until that review records a later pass. Starting the review again does not clear it.
+function openCheck(review, commit) {
+  const status = checkResult(review, (e) => e.commit === commit);
+  return ["failed", "unavailable"].includes(status) ? status : null;
 }
 
 export function remainingCorrections(board, t) {
@@ -144,23 +155,20 @@ export function approvedReview(board, e) {
 }
 
 // Only a consistent approval of a current, locally accepted result can support integration.
-// It does not count while a required check of that review could not run.
+// It does not count while a required check of that review failed or could not run.
 export function independentReview(board, e) {
   if (!approves(e) || !boundReview(board, e)) return false;
   const review = board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
-  return completed(review) && fresh(board, review) && checkStatus(review) !== "unavailable";
+  return completed(review) && fresh(board, review) && !openCheck(review, e.commit);
 }
 
-// Another reviewer's approval does not stand in for a required check that could not run.
-const withheldReview = (board, t) =>
-  board.tasks.find(
-    (r) =>
-      r.assignment?.role === "review" &&
-      r.deps.includes(t.id) &&
-      last(r)?.state === "completed" &&
-      r.commit === t.commit &&
-      checkStatus(r) === "unavailable",
-  );
+// Another reviewer's approval does not stand in for a required check that failed or could not run.
+function withheldReview(board, t) {
+  const held = board.tasks
+    .filter((r) => r.assignment?.role === "review" && r.deps.includes(t.id))
+    .map((r) => ({ id: r.id, status: openCheck(r, t.commit) }));
+  return held.find((r) => r.status === "failed") ?? held.find((r) => r.status);
+}
 
 export function integrationStatus(board, id) {
   const t = find(board, id);
@@ -252,10 +260,20 @@ export function integrationStatus(board, id) {
         "clarify",
         "The evidence request is recorded on the implementation. Send the missing evidence to this reviewer and record a fresh verdict.",
       );
-    if (checked === "unavailable")
+    const open = openCheck(t, t.commit);
+    if (open)
       return result(
         "check",
-        "A required check of this review could not run. Restore it and record the result on this review. An approval from it does not count until then.",
+        "A required check of this review " +
+          (open === "failed" ? "failed on this commit. Run it again" : "could not run. Restore it") +
+          " and record the result on this review. An approval from it does not count until " +
+          (open === "failed" ? "it passes." : "then."),
+      );
+    // A failed check blocks the review. A later pass does not reopen it without a decision.
+    if (t.state === "blocked" && checked === "passed")
+      return result(
+        "accept",
+        "The check of this review passed after a failure. Record local acceptance of this review before relying on its verdict.",
       );
     if (recorded)
       return result("recorded", "The verified verdict is recorded on the implementation.");
@@ -285,7 +303,9 @@ export function integrationStatus(board, id) {
       "review",
       "A required check of review " +
         withheld.id +
-        " could not run. Restore it and record the result on that review. Until then, do not record it as passed or failed.",
+        (withheld.status === "failed"
+          ? " failed on this commit. An approval does not override it. Reproduce it. If it still fails, record the failed check on the implementation and correct that. If it passes, record the result on that review."
+          : " could not run. Restore it and record the result on that review. Until then, do not record it as passed or failed."),
     );
   if (!review)
     return result(

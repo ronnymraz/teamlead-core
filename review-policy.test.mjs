@@ -759,6 +759,93 @@ test("an unavailable reviewer check withholds approval and keeps objections", ()
   assert.match(status().next, /R0 could not run/);
 });
 
+test("a failed reviewer check withholds readiness in either voting order until it passes", () => {
+  for (const order of ["failure first", "approval first", "unavailable first"]) {
+    const { W, send, review, status, who, task } = board(2);
+    const own = { id: "R0", attempt: who(0).reviewerAttempt, commit: sha };
+    const fail = () => send("check", { ...own, pass: false, proof: "Simulator lost a row" });
+    const absent = () => send("check", { ...own, unavailable: true, proof: "No simulator" });
+    if (order === "failure first") fail();
+    if (order === "unavailable first") absent();
+    review(1);
+    assert.equal(status().ready, order === "approval first", order);
+    if (order !== "failure first") fail();
+    const held = () => {
+      assert.deepEqual([status().action, status().ready], ["review", false], order);
+      assert.match(status().next, /R0 failed on this commit/);
+      assert.equal(status("R0").disposition.check, "failed");
+    };
+    held();
+    // Neither a later vote nor a later unavailable run hides the failure.
+    review(1, observation("naming"));
+    absent();
+    held();
+    assert.deepEqual([W.state, W.rejections, W.corrections], ["accepted", 0, 0]);
+    send("check", { ...own, pass: true, proof: "Simulator kept every row" });
+    assert.equal(status().action, "preflight");
+    absent();
+    assert.match(status().next, /R0 could not run/);
+    send("check", { ...own, pass: true, proof: "Simulator is back" });
+    assert.equal(status().ready, true);
+    assert.equal(task("R0").state, "blocked");
+  }
+});
+
+test("a review whose check failed counts again only after a pass and local acceptance", () => {
+  const { send, review, status, who, work, refuse } = board();
+  const own = { id: "R0", attempt: who(0).reviewerAttempt, commit: sha, proof: "Simulator" };
+  review(0);
+  assert.equal(status().ready, true);
+  send("check", { ...own, pass: false });
+  refuse(/independent review/, () =>
+    send("review", { ...work(), ...who(0), proof: "insists", ...verdict(observation("x")) }),
+  );
+  refuse(/Missing checks/, () => send("accept", { ...own, reason: "skip it" }));
+  send("check", { ...own, pass: true });
+  assert.deepEqual([status().action, status().ready], ["review", false]);
+  assert.equal(status("R0").action, "accept");
+  send("accept", { ...own, reason: "The failure was a stale simulator cache" });
+  assert.equal(status("R0").action, "recorded");
+  assert.equal(status().action, "preflight");
+});
+
+test("starting a review again does not clear its failed check, and a new commit does", () => {
+  const { W, send, review, status, who, work, reserve, settle, verify } = board(2);
+  const own = () => ({ id: "R0", attempt: who(0).reviewerAttempt, proof: "Simulator" });
+  review(1);
+  send("check", { ...own(), commit: sha, pass: false });
+  const held = () => {
+    assert.equal(status().ready, false);
+    assert.match(status().next, /R0 failed on this commit/);
+  };
+  reserve("R0");
+  held();
+  settle("R0", undefined, "failed");
+  held();
+  reserve("R0");
+  settle("R0");
+  held();
+  assert.equal(status("R0").action, "check");
+  // Its approval does not replace the missing rerun either.
+  review(0);
+  held();
+  send("check", { ...own(), commit: sha, pass: true });
+  assert.equal(status().action, "preflight");
+  assert.equal(status("R0").action, "recorded");
+  send("check", { ...own(), commit: sha, pass: false });
+  held();
+  // The same failure on the implementation is what a correction can address.
+  send("check", { ...work(), pass: false, proof: "Simulator" });
+  assert.equal(status().action, "correct");
+  send("change", { ...work(), commit: newSha, correction: correction([]) });
+  verify();
+  reserve("R1");
+  settle("R1", newSha);
+  review(1);
+  assert.equal(W.commit, newSha);
+  assert.equal(status().action, "preflight");
+});
+
 test("an older rejection without finding names can be corrected or disputed as a whole", () => {
   const { W, event, work, send, status, refuse, reserve } = board();
   const e = event("review", { ...work(), reviewer: "advisor", proof: "bad", reject: true, findings: [] });
@@ -829,7 +916,8 @@ test("status exposes identifiers and counts, never evidence text", () => {
   assert.equal(report.disposition.checksNotRun, 1);
 });
 
-test("the packaged skill takes one result from evidence request to preflight through its CLI", (t) => {
+// Installs the packaged skill in a temporary project and drives it only through its CLI.
+function packaged(t, reviewers = 1) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "review-policy-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const project = join(root, "project");
@@ -875,7 +963,7 @@ test("the packaged skill takes one result from evidence request to preflight thr
   const target = (i) => targetOf(i);
   send("init", { goal: "trial" });
   session = cli(["show"]).history[0].at;
-  const tasks = ["W", "R"].map((id, i) => ({
+  const tasks = ["W", "R", "S"].slice(0, 1 + reviewers).map((id, i) => ({
     id,
     title: id,
     role: i ? "review" : "implementation",
@@ -887,6 +975,7 @@ test("the packaged skill takes one result from evidence request to preflight thr
     branch: "main",
     why: "fit",
     target: target(i),
+    ...(!i && { writePaths: ["code"] }),
   }));
   const proposal = send("propose", { catalog, tasks }).key;
   send("approve", { proposal, reason: "owner" });
@@ -912,20 +1001,30 @@ test("the packaged skill takes one result from evidence request to preflight thr
     send("accept", { ...result, reason: "checked" });
   };
   const next = () => cli(["integration", "W"]);
-
+  const from = (key) => ({ reviewer: key + "-thread", reviewerAttempt: key });
   const result = { id: "W", attempt: run("W", 0, first), commit: first };
   accept(result);
+  const input = {
+    ...result, workerRepo: worker, integrationRepo: project, expectedHead: base, expectedBranch: "main",
+  };
+  const head = () => git(project, "rev-parse", "HEAD");
+  const checkout = (commit) => git(worker, "checkout", "-q", commit);
+  return {
+    cli, send, run, accept, next, from, target, result, input, head, checkout, proposal, base, first, second,
+  };
+}
+
+test("the packaged skill takes one result from evidence request to preflight through its CLI", (t) => {
+  const {
+    cli, send, run, accept, next, from, target, result, input, head, proposal, base, first, second,
+  } = packaged(t);
   const attempt = run("R", 1, first);
-  const from = (key) => ({ reviewer: key + "-thread", reviewerAttempt: key });
   const bare = { ...result, ...from(attempt), proof: "looks unsafe" };
   send("review", { ...bare, reject: true, findings: ["might race"] }, /needs clarification/);
   send("review", { ...bare, reject: false, findings: [] }, /needs clarification/);
   assert.equal(next().action, "review");
   send("review", { ...bare, ...verdict(question("race")) });
   assert.equal(next().action, "clarify");
-  const input = {
-    ...result, workerRepo: worker, integrationRepo: project, expectedHead: base, expectedBranch: "main",
-  };
   cli(["preflight"], input, /fresh verdict/);
   cli(["landing-request"], input, /fresh verdict/);
   send("review", { ...bare, proof: "forced order", ...verdict(blocker("race")) });
@@ -956,5 +1055,31 @@ test("the packaged skill takes one result from evidence request to preflight thr
   // The worker checkout holds both commits. Destination history is unchanged by preflight.
   cli(["preflight"], input, /Stale worker result/);
   assert.equal(cli(["preflight"], { ...input, ...fixed }).mode, "merge");
-  assert.equal(git(project, "rev-parse", "HEAD"), base);
+  assert.equal(head(), base);
+});
+
+test("the packaged skill refuses preflight and landing while another review's check fails", (t) => {
+  const { cli, send, run, next, from, result, input, head, checkout, base, first } = packaged(t, 2);
+  checkout(first);
+  const own = { id: "R", attempt: run("R", 1, first), commit: first };
+  const other = { id: "S", attempt: run("S", 2, first), commit: first };
+  const refused = (pattern) => {
+    assert.equal(next().ready, false);
+    cli(["preflight"], input, pattern);
+    cli(["landing-request"], input, pattern);
+  };
+  send("check", { ...own, unavailable: true, proof: "No simulator" });
+  send("check", { ...other, pass: true, proof: "Titles match" });
+  send("review", { ...result, ...from(other.attempt), proof: "read", ...verdict() });
+  refused(/review R could not run/);
+  send("check", { ...own, pass: false, proof: "Two rows gave one" });
+  refused(/review R failed/);
+  const again = { reviewEvidence: evidence([observation("titles")]), reject: false, findings: [] };
+  send("review", { ...result, ...from(other.attempt), proof: "read again", ...again });
+  refused(/review R failed/);
+  send("check", { ...own, pass: true, proof: "Two rows gave two" });
+  assert.equal(next().action, "preflight");
+  assert.equal(cli(["preflight"], input).mode, "merge");
+  assert.equal(cli(["landing-request"], input).op, "approve-landing");
+  assert.equal(head(), base);
 });
