@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { apply } from "./teamlead-v2/policy.mjs";
+import { compactBoard } from "./teamlead-v2/retention.mjs";
 import { readiness } from "./teamlead-v2/scheduling.mjs";
 import { bindingId } from "./teamlead-v2/sessions.mjs";
 import { formatReport, statusSnapshot } from "./teamlead-v2/status.mjs";
@@ -309,6 +311,72 @@ test("outcomes, holds and proposal blocks agree with the board over stdio", asyn
     value: true,
   }));
   assert.match((await both(optioned)).text, /confirmed unknown o0=true .*o9=true and 1 more option;/);
+});
+
+test("questions and assessments agree with inline status over stdio, read again later", async (t) => {
+  const { home, save, grant, observe } = setup(t);
+  // One observer per session keeps its cursor while the board moves on.
+  const follow = async ({ board, request: { since } }) => {
+    const request = { since };
+    save(board);
+    const client = observe(grant(board));
+    const read = async (s) => {
+      save(s);
+      const before = tree(home);
+      const snapshot = await client.read(request);
+      const { result } = await client.status({ ...request, format: "text" });
+      assert.deepEqual(tree(home), before);
+      const inline = statusSnapshot(s, { ...request, now: snapshot.freshness.observedAt });
+      assert.deepEqual(snapshot, inline);
+      const { text } = result.content[0];
+      const age = / \(\d+s ago\)/;
+      assert.equal(text.replace(age, ""), formatReport(inline).replace(age, ""));
+      assert.doesNotMatch(JSON.stringify([snapshot, text]), /PRIVATE|sk-|someone|native-|tl-obs/);
+      return { snapshot, text };
+    };
+    const first = await read(board);
+    // A later note, large enough for a compacted board, changes none of the earlier items.
+    const later = structuredClone(board);
+    const { environment, project, lead, revision: rev } = later;
+    const fields = { environment, project, lead, rev, session: later.history[0].at };
+    apply(later, { ...fields, key: "later", op: "note", reason: "x".repeat(1100000) });
+    const packed = JSON.parse(compactBoard(later));
+    assert.ok(packed.pageHash);
+    const again = await read(packed);
+    assert.deepEqual(again.snapshot.changes.items.slice(0, -1), first.snapshot.changes.items);
+    assert.deepEqual(again.snapshot.decisions, first.snapshot.decisions);
+    // Another team's binding never sees this board.
+    const wrong = observe(grant(board, { lead: "other" }));
+    await wrong.denied();
+    return first;
+  };
+  const asks = ({ decisions }) => decisions.items.some((d) => d.kind === "question");
+
+  const uncertain = await follow(fixtures.uncertain);
+  const [asked] = uncertain.snapshot.changes.items;
+  assert.equal(asked.outcome, fixtures.uncertain.board.tasks[0].state);
+  assert.deepEqual([asked.question, asked.notable, asks(uncertain.snapshot)], [true, true, true]);
+  assert.match(uncertain.text, /^Pending decisions: question build\.$/m);
+  assert.match(uncertain.text, /^r9 build reconcile (waiting|unknown; question pending)$/m);
+
+  const answered = await follow(fixtures.answered);
+  const [copy] = answered.snapshot.changes.items;
+  const { state } = fixtures.answered.board.tasks[0];
+  const waits = state === "waiting";
+  assert.deepEqual([copy.outcome, copy.question, copy.notable], [state, waits, waits]);
+  assert.equal(asks(answered.snapshot), waits);
+  assert.equal(/^r\d+ build reconcile/m.test(answered.text), waits);
+
+  const upgraded = await follow(fixtures.upgraded);
+  assert.deepEqual(
+    upgraded.snapshot.changes.items.map((c) => [c.outcome, c.requires]),
+    [
+      ["rejected", null],
+      ["rejected", "assessment"],
+    ],
+  );
+  assert.equal(upgraded.text.match(/assessment required$/gm).length, 1);
+  assert.match(upgraded.text, /^- build .*blocked by assessment-required, review-rejected$/m);
 });
 
 test("observer and lead modes are separate, even inside the lead's own thread", async (t) => {
