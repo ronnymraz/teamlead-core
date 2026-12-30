@@ -1347,6 +1347,7 @@ for (const count of [1, 2]) {
     record("observe", { state: "unknown" });
     record("pause", { reason: "owner" });
     const unknown = verify("unknown", question, 0);
+    assert.match(unknown.nextActions.join(" "), /Verify pending questions/);
     assert.equal(unknown.recovery.counts.unknown, count);
     assert.equal(unknown.recovery.waitingAttempts.length, count - 1);
     const resume = () => record("resume", { reason: "owner" });

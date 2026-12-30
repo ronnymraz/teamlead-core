@@ -271,7 +271,7 @@ function nextActions({
     );
   if (recovery.counts.missed)
     actions.push("Verify each missed result against its exact run before recording it.");
-  if (recovery.counts.waiting || recovery.waitingAttempts.length)
+  if (recovery.counts.waiting || recovery.waitingAttempts.length || unfinished.some((t) => t.question))
     actions.push("Verify pending questions and child runs in T3.");
   if (recovery.counts.unknown) actions.push("Verify unknown launches, identities and peer status.");
   if (Object.keys(omitted).length || Object.values(recovery.omitted).some(Boolean))
