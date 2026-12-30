@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { controlStatus, recoveryPlan, recoveryView, syncObservedAttempt } from "./teamlead-v2/controls.mjs";
+import {
+  controlStatus, preserveRecordedAnswer, recoveryPlan, recoveryView, syncObservedAttempt,
+} from "./teamlead-v2/controls.mjs";
 import { restore } from "./teamlead-v2/recovery.mjs";
 
 const binding = { lead: "owner", environment: "mac", project: "fixture" };
@@ -487,5 +489,40 @@ test("fast linked evidence confirms an exact run without establishing activity",
     assert.equal(attempts.get(a.key).state, expected);
     assert.equal(report.recovery.counts.unknown, 1);
     assert.equal(report.recovery.runs[0].lastActivityAt, null);
+  }
+});
+
+test("a saved stock answer survives the first local observation without rewriting history", () => {
+  const stock = { ...running, hasPendingQuestion: false };
+  for (const cleared of [true, false]) {
+    const board = fixture(ago(9000), "running");
+    const [task] = board.tasks;
+    const [attempt] = task.attempts;
+    const question = "Old question?";
+    board.history.push(
+      event(ago(7000), { op: "reconcile", native: { ...stock, hasPendingQuestion: true }, question }),
+      { ...event(ago(5000), { op: "reconcile", native: stock }), key: "reply" },
+    );
+    task.question = cleared ? null : question;
+    task.state = attempt.state = cleared ? "running" : "waiting";
+    const before = structuredClone(board);
+    const view = recoveryView(board, undefined, options);
+    assert.equal(view.attempts.get("a").question, task.question);
+    assert.equal(view.report.recovery.runs[0].ageMs, 9000);
+    assert.deepEqual(board, before);
+    preserveRecordedAnswer(board, task);
+    assert.equal(attempt.legacyAnswerKey, cleared ? "reply" : undefined);
+    assert.deepEqual(board.history, before.history);
+    // Simulate the observe writer replacing the aggregate fields.
+    task.state = attempt.state = "unknown";
+    task.question = null;
+    board.history.push(event(ago(1000), { op: "observe", state: "unknown" }));
+    syncObservedAttempt(board, task);
+    assert.equal(task.state, "unknown");
+    assert.equal(task.question, before.tasks[0].question);
+    const result = recoveryView(board, { ...binding, session, signals: [stock] }, options);
+    assert.equal(result.attempts.get("a").state, before.tasks[0].state);
+    assert.equal(result.attempts.get("a").question, before.tasks[0].question);
+    assert.equal(result.report.recovery.runs[0].ageMs, 9000);
   }
 });

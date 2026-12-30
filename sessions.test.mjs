@@ -1383,3 +1383,50 @@ test("CLI distinguishes an answered shared question from delayed unrelated text"
   reply(pending, "private question two");
   verify("waiting", "private question two", 1);
 });
+
+test("CLI upgrade respects the old writer's cleared question without clearing a new wait", (t) => {
+  const { init, approve, send, get, read, path, run } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const work = { session: get(alpha, "controls").session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  send(alpha, 5, "observe", {
+    ...work, state: "running", taskId: "task", runId: "run", childThreadId: "child", clientRequestId,
+  });
+  const stock = {
+    taskId: "task", childRunId: "run", childThreadId: "child", status: "running",
+    workState: "working", hasPendingQuestion: false, hasPendingChildRuns: false,
+  };
+  const wake = (rev, question) => send(alpha, rev, "reconcile", {
+    ...work, source: "wake", native: { ...stock, hasPendingQuestion: !!question }, question,
+  });
+  wake(6, "private question one");
+  wake(7);
+  assert.equal(get(alpha, "handoff").unfinished[0].question, "private question one");
+  // This is the persisted aggregate produced by the previous stock writer
+  // for exactly the same event history.
+  const board = get(alpha, "show");
+  const [saved] = board.tasks;
+  saved.state = saved.attempts[0].state = "running";
+  saved.question = null;
+  fs.writeFileSync(path("board.json"), JSON.stringify(board));
+  const before = read("board.json");
+  const plan = JSON.parse(run(alpha, ["reconcile"], JSON.stringify({
+    ...alpha, session: work.session, signals: [stock, stock],
+  })));
+  for (const report of [plan, get(alpha, "controls"), get(alpha, "handoff")]) {
+    assert.equal(report.recovery.counts.waiting, 0);
+    assert.equal(report.recovery.runs[0].lastActivityAt, board.history[5].at);
+  }
+  assert.equal(get(alpha, "handoff").unfinished[0].question, undefined);
+  assert.equal(read("board.json"), before);
+  wake(8);
+  assert.equal(get(alpha, "show").tasks[0].question, null);
+  send(alpha, 9, "observe", { ...work, state: "unknown" });
+  assert.equal(get(alpha, "handoff").unfinished[0].question, undefined);
+  wake(10, "private question two");
+  wake(11);
+  assert.equal(get(alpha, "handoff").unfinished[0].question, "private question two");
+  assert.equal(get(alpha, "controls").recovery.counts.waiting, 1);
+});

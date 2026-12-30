@@ -272,7 +272,7 @@ function nativeState(n) {
 }
 
 // Replay and live projections use the same per-attempt model. Run objects are
-// identity keys only. Nothing here is persisted or added to the board schema.
+// identity keys only. Projections never modify the supplied board.
 const latestTime = (...times) => {
   const valid = times.filter(Number.isFinite);
   return valid.length ? Math.max(...valid) : null;
@@ -440,6 +440,28 @@ function attemptState(model) {
   };
 }
 
+// Older writers cleared a question on a stock running reply. Only replay
+// that decision when both the saved task and its latest matching event say
+// it was cleared. A live undated reply alone never makes this decision.
+function restoreRecordedAnswer(model, event) {
+  const { a, task, events, open } = model;
+  const { run, native, key } = event;
+  const row = open.get(run);
+  if (row.state !== "waiting" || !text(key) || native.status !== "running" ||
+      native.updatedAt != null || native.hasPendingQuestion !== false ||
+      native.hasPendingChildRuns !== false || signalRunId(native) !== run.runId)
+    return;
+  if (key !== a.legacyAnswerKey) {
+    if (event !== events.at(-1) || run !== runs(a).at(-1) ||
+        a.state !== "running" || task.state !== "running" || task.question !== null)
+      return;
+    model.legacyAnswerKey = key;
+  }
+  row.answeredThrough = waitBound(row, null);
+  row.state = "running";
+  row.question = row.questionTime = null;
+}
+
 // Walk backwards to identify the open runs at each observation, including
 // runs which have since settled. Then replay in receipt order.
 function activity(s, tasks = s.tasks) {
@@ -521,7 +543,7 @@ function activity(s, tasks = s.tasks) {
       }
     }
     if (!native && e.followup) open.delete(run);
-    events.push({ run, at, state: e.state, native, question: e.question });
+    events.push({ key, run, at, state: e.state, native, question: e.question });
   }
   for (const model of attempts.values()) {
     const { a, task, open, events } = model;
@@ -534,11 +556,14 @@ function activity(s, tasks = s.tasks) {
         else if (open.size) model.wait = { ...saved, candidates: new Set(open.keys()) };
       } else if (a.state === "unknown") model.unverified = new Set(open.keys());
     }
-    for (const { run, at, state, native, question, done } of events.reverse()) {
+    for (const event of events.reverse()) {
+      const { run, at, state, native, question, done } = event;
       const receipt = sessionTime(s, at);
       if (done) finishRun(model, run);
-      else if (native) updateNative(s, model, run, native, receipt, question);
-      else observe(model, run, state, receipt, question);
+      else if (native) {
+        updateNative(s, model, run, native, receipt, question);
+        restoreRecordedAnswer(model, event);
+      } else observe(model, run, state, receipt, question);
     }
     // Some historical payloads recorded the wait but kept its words only on
     // the task. Restore them when there is a unique pending wait.
@@ -555,9 +580,19 @@ function saveAttempt(model) {
   const { a, task } = model;
   const { state, question } = attemptState(model);
   if (!state) return;
+  if (model.legacyAnswerKey) a.legacyAnswerKey = model.legacyAnswerKey;
   task.state = a.state = state;
   task.question = question;
   if (Object.hasOwn(a, "question")) a.question = question;
+}
+
+// Capture the old writer's decision before observe replaces the saved state.
+// Store only its existing event key, on a write, never on recovery reads.
+export function preserveRecordedAnswer(s, task) {
+  const a = task.attempts?.at(-1);
+  if (a?.state !== "running" || task.question !== null || a.legacyAnswerKey) return;
+  const { legacyAnswerKey } = activity(s, [task]).get(a.key);
+  if (legacyAnswerKey) a.legacyAnswerKey = legacyAnswerKey;
 }
 
 // Writer integration point for local observations. Call after appending the
