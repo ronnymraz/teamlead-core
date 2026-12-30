@@ -113,7 +113,7 @@ function validRetirement(p, { retirement, ...rule }) {
     return (
       Number.isSafeInteger(retirement.line) &&
       retirement.line > 0 &&
-      Number.isFinite(Date.parse(retirement.at))
+      new Date(retirement.at).toISOString() === retirement.at
     );
   } catch {
     return false;
@@ -158,13 +158,13 @@ function candidates(p, input, rows) {
     // or unrelated incident leaves the order unknown, so the candidate returns for review.
     const cited = (evidence) => rows.find(({ id }) => evidence === evidenceFor(id));
     const latest = cited(item.evidence);
-    const seen = ({ evidence }) => {
-      const row = cited(evidence);
-      if (!row) return !citesIncident(evidence);
+    const seen = (rule) => {
+      const row = cited(rule.evidence);
+      if (!row) return !citesIncident(rule.evidence);
       const related = ["component", "behavior", "taskType", "version"].every(
         (k) => row[k] === latest[k],
       );
-      return related && order.get(row.id) >= order.get(latest.id);
+      return related && overlap(rule.scope, row) && order.get(row.id) >= order.get(latest.id);
     };
     const withdrawn = retired.some((rule) => states(rule) && seen(rule));
     if (published || withdrawn)

@@ -1840,3 +1840,25 @@ test("a review never decides another finding, event, attempt or ambiguous name",
     assert.equal(row.decisionFrom, undefined);
   }
 });
+
+test("a retirement needs a real date and evidence from the scope of its lesson", (t) => {
+  const { p, command, record, update } = fixture(t);
+  update(record(correction), covered);
+  const [item] = command("candidates").candidates;
+  retire(command, command("promote", { ...topic, id: item.id }).revision);
+  const outage = record({
+    ...{ attempt: "outage", sourceEvent: "owner-3", classification: "infrastructure" },
+    ...{ cause: "outage", paths: ["other"] },
+  });
+  const { content } = memory(p, "read", topic.path);
+  const offered = (from, to) => {
+    const { revision } = memory(p, "read", topic.path);
+    memory(p, "write", topic.path, revision, content.replace(from, to));
+    return command("candidates").candidates.length;
+  };
+  assert.equal(offered("", ""), 0);
+  assert.equal(offered(item.evidence.match(/[0-9a-f]{64}/)[0], outage.id), 1);
+  for (const at of ["2026-02-30T00:00:00.000Z", "2026-13-01T00:00:00.000Z", "2026-02-28"])
+    assert.equal(offered(/"at":"[^"]+"/, '"at":"' + at + '"'), 1, at);
+  assert.equal(offered(/"at":"[^"]+"/, '"at":"2024-02-29T00:00:00.000Z"'), 0);
+});
