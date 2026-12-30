@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as integration from "./teamlead-v2/integration.mjs";
 import { deriveOutcomes } from "./teamlead-v2/outcomes.mjs";
 import { apply, start } from "./teamlead-v2/policy.mjs";
 import { assertAvailable, selectModel } from "./teamlead-v2/selection.mjs";
@@ -748,7 +749,30 @@ const routes = {
   },
 };
 
-function team(t, ids, { lead = "lead", deps = {}, live = catalog(claude(), codex()) } = {}) {
+// Structured evidence for a verdict. A policy that does not read it ignores it.
+const verdict = (verdict, items = []) => ({ version: 1, verdict, items, checksNotRun: [] });
+const blocker = {
+  id: "missing-case",
+  disposition: "blocker",
+  actor: "user",
+  entryPoint: "command",
+  source: "input file",
+  steps: ["Run the command"],
+  impact: "Data is lost",
+  expected: "two rows",
+  observed: "one row",
+  method: "deterministic",
+  runs: 1,
+  failures: 1,
+  control: "One row passes",
+  evidence: ["probe"],
+};
+
+function team(
+  t,
+  ids,
+  { lead = "lead", deps = {}, audits = [], live = catalog(claude(), codex()) } = {},
+) {
   const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "outcomes-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q"], { cwd: root });
@@ -786,6 +810,7 @@ function team(t, ids, { lead = "lead", deps = {}, live = catalog(claude(), codex
     tasks: ids.flatMap((id) => [
       assign(id, "implementation", deps[id] ?? []),
       assign(id + "-review", "review", [id]),
+      ...(audits.includes(id) ? [assign(id + "-audit", "review", [id])] : []),
     ]),
   });
   send("approve", { proposal: "plan", reason: "Owner approved" });
@@ -837,16 +862,23 @@ function team(t, ids, { lead = "lead", deps = {}, live = catalog(claude(), codex
       reject: false,
       findings: [],
       proof: "Read the diff",
+      reviewEvidence: verdict("approve"),
     });
   };
-  const object = (id) =>
+  const object = (id) => {
+    accept(id);
+    const reviewer = id + "-review";
+    finish(reviewer, { key: id + "-objection", commit: task(id).commit });
     send("review", {
       ...bound(id),
-      reviewer: "outside",
+      reviewer: latest(reviewer).childThreadId,
+      reviewerAttempt: latest(reviewer).key,
       reject: true,
-      findings: ["Missing case"],
+      findings: [blocker.id],
       proof: "Reproduced",
+      reviewEvidence: verdict("block", [blocker]),
     });
+  };
   const session = incidentSession(state);
   const run = (args, input) =>
     JSON.parse(
@@ -944,7 +976,18 @@ test("a changed result, earlier objection or stale dependency needs its own revi
 
   board.finish("b");
   board.object("b");
-  board.send("change", { ...board.bound("b"), commit: sha(4) });
+  board.send("change", {
+    ...board.bound("b"),
+    commit: sha(4),
+    correction: {
+      baseline: sha(2),
+      findings: [blocker.id],
+      cause: "The last row is skipped",
+      remedy: "Write every row",
+      reproduction: "Export two rows",
+      control: "One row passes",
+    },
+  });
   board.accept("b");
   assert.equal(board.reasons().b, "no current independent review");
   board.review("b");
@@ -987,6 +1030,128 @@ test("a rejected result on a closed board stays a rejected outcome", (t) => {
       ["rejected", 0],
     ],
   );
+});
+
+// Clarifications, disputes and checks that could not run exist only under the evidence-bound
+// review policy. An earlier policy cannot record them, so there is nothing to withhold.
+const skip =
+  !("checkStatus" in integration) && "needs the evidence-bound review policy in integration.mjs";
+const evidenceTest = (name, run) => test(name, { skip }, run);
+
+// Complete three comparable assignments, the smallest sample that changes a recommendation.
+function settledTeam(t, options) {
+  const board = team(t, three, options);
+  for (const id of three) {
+    board.finish(id);
+    board.accept(id);
+    board.review(id);
+  }
+  const read = () => {
+    const { history, excluded } = board.outcomes();
+    return {
+      history,
+      ids: history.map((row) => row.id),
+      choice: board.select(history),
+      reason: excluded.find((row) => row.task === "a")?.reason,
+    };
+  };
+  // Read the same evidence while work is paused and closed, then restore the open board.
+  const phases = () => {
+    const found = [read()];
+    for (const op of ["pause", "close"]) {
+      const saved = structuredClone(board.state);
+      board.send(op, { reason: "Owner decided" });
+      assert.notEqual(board.state.phase, "open");
+      found.push(read());
+      for (const field of Object.keys(board.state)) delete board.state[field];
+      Object.assign(board.state, saved);
+    }
+    return found;
+  };
+  return { ...board, phases };
+}
+
+test("work settled before a board stops stays in history and keeps its recommendation", (t) => {
+  const board = settledTeam(t);
+  const [open, ...stopped] = board.phases();
+  assert.equal(open.history.length, 3);
+  assert.equal(open.choice, "gpt-5.6-sol");
+  for (const found of stopped) assert.deepEqual(found, open);
+});
+
+evidenceTest("an unresolved check or evidence request withholds an outcome, also once closed", (t) => {
+  const record = (board, id, fields) => board.send("check", { ...board.bound(id), ...fields });
+  const audit = (board, reviewEvidence, proof) =>
+    board.send("review", {
+      ...board.bound("a"),
+      reviewer: board.latest("a-audit").childThreadId,
+      reviewerAttempt: board.latest("a-audit").key,
+      reject: false,
+      findings: [],
+      proof,
+      reviewEvidence,
+    });
+  const ask = (board) => {
+    const item = { id: "export", disposition: "needs-evidence", reason: "Replay the export" };
+    audit(board, verdict("clarify", [item]), "Export evidence missing");
+  };
+  const unavailable = { unavailable: true, proof: "Simulator could not start" };
+  const failed = { pass: false, proof: "Export drops the last row" };
+  const passed = { pass: true, proof: "Export includes the last row" };
+  for (const [action, hold, settle] of [
+    ["check", (board) => record(board, "a", unavailable), (board) => record(board, "a", passed)],
+    ["clarify", ask, (board) => audit(board, verdict("approve"), "Replayed the export")],
+    [
+      "review",
+      (board) => record(board, "a-audit", failed),
+      (board) => record(board, "a-audit", passed),
+    ],
+    [
+      "review",
+      (board) => record(board, "a-audit", unavailable),
+      (board) => record(board, "a-audit", passed),
+    ],
+  ]) {
+    const board = settledTeam(t, { audits: ["a"] });
+    board.finish("a-audit", { commit: board.task("a").commit });
+    const [before] = board.phases();
+    assert.equal(before.history.length, 3);
+    assert.equal(before.choice, "gpt-5.6-sol");
+    hold(board);
+    assert.equal(integration.integrationStatus(board.state, "a").action, action);
+    for (const held of board.phases()) {
+      assert.deepEqual(held.ids, before.ids.slice(1));
+      assert.equal(held.reason, "unresolved evidence or required check");
+      assert.equal(held.choice, "claude-opus-5-5");
+    }
+    settle(board);
+    for (const after of board.phases()) assert.deepEqual(after, before);
+  }
+});
+
+evidenceTest("a disputed rejection is not a rejected outcome until its reviewer answers", (t) => {
+  const board = team(t, ["a"]);
+  board.finish("a");
+  board.object("a");
+  const closed = () => {
+    const saved = structuredClone(board.state);
+    board.send("close", { reason: "Owner closed" });
+    const { history, excluded } = board.outcomes();
+    Object.assign(board.state, saved);
+    return [history.map((row) => row.outcome), excluded.find((row) => row.task === "a")?.reason];
+  };
+  assert.deepEqual(closed(), [["rejected"], undefined]);
+  board.send("dispute", {
+    ...board.bound("a"),
+    review: board.task("a").reviews.at(-1).key,
+    findings: [blocker.id],
+    proof: "Exported two rows",
+    reason: "Did not reproduce",
+  });
+  assert.deepEqual(closed(), [[], "not settled"]);
+  // A failed check is separate evidence, so the result is rejected whatever the reviewer says.
+  board.send("check", { ...board.bound("a"), pass: false, proof: "Export drops the last row" });
+  assert.deepEqual(closed(), [["rejected"], undefined]);
 });
 
 test("incidents link by reservation or unique native ID and unresolved links withhold the session", (t) => {

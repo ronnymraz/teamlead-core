@@ -337,8 +337,13 @@ function unusable(board, task, linked, corrections) {
   // Core verifies a review of an implementation. Nothing verifies the review itself.
   if (task.assignment.role !== "implementation") return "no independent check of this role";
   const tested = lastCheck(task);
+  // A board that is not open reports only that work stopped. Closing it answers no evidence
+  // request and runs no check, so read the state that these left behind.
+  const { localAccepted, objections, review, ready, action } = integrationStatus(
+    { ...board, phase: "open" },
+    task.id,
+  );
   if (task.state === "accepted") {
-    const { localAccepted, objections, review } = integrationStatus(board, task.id);
     if (
       !localAccepted ||
       tested?.pass !== true ||
@@ -347,12 +352,15 @@ function unusable(board, task, linked, corrections) {
     )
       return "acceptance not verified";
     if (objections.length || !review) return "no current independent review";
-    return null;
+    // Core decides which required checks and evidence requests still block this result.
+    return ready ? null : "unresolved evidence or required check";
   }
   const upstream = (id) => board.tasks.find((t) => t.id === id);
   if (
     task.state !== "blocked" ||
     board.phase !== "closed" ||
+    // Every remaining objection waits for its reviewer, so the rejection is not settled.
+    action === "clarify" ||
     !task.deps.every(
       (id) =>
         upstream(id)?.state === "accepted" &&
