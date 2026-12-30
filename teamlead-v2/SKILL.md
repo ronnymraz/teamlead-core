@@ -62,7 +62,7 @@ An impossible fixture, an input with no known producer, or one failure followed 
 Before recording a verdict, verify it yourself. Check that the workflow is supported, the source produces that input, the steps fail on that commit and the control passes. Core checks structure, consistency, identity and state. It cannot check that a report is true. Compare findings across IDs and reviewers. Give one cause one ID, and ask the reviewer to merge paraphrases before you record them.
 
 - block rejects the result. Only confirmed blockers count toward escalation.
-- clarify holds the result until the evidence question is answered. It is not an approval or a rejection. It charges no correction and permits no launch. Send the question to the same reviewer thread and record its fresh verdict.
+- clarify holds the result until the evidence question is answered. It is not an approval or a rejection. It charges no correction and permits no launch. Send the question to the same reviewer thread and record its fresh verdict. If the implementation has a later attempt with the same commit, that review can no longer give a verdict on it. Record the reviewer's confirmed evidence with the answer event in EVENTS.md, then complete the checks, accept the result and obtain a fresh review. An answer never approves a result or removes an objection.
 - approve can carry observations. It never removes another reviewer's objection.
 
 If Core refuses a verdict, nothing was recorded. Do not edit the reviewer's claims to make it pass. Ask the reviewer for the missing part. If it cannot supply it now, record its concern as clarify so that the result stays held.

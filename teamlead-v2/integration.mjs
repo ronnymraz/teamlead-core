@@ -155,12 +155,28 @@ export function approvedReview(board, e) {
 }
 
 // Only a consistent approval of a current, locally accepted result can support integration.
-// It does not count while a required check of that review failed or could not run.
+// It does not count while a required check of that review failed or could not run, or when an
+// evidence request was answered after it.
 export function independentReview(board, e) {
   if (!approves(e) || !boundReview(board, e)) return false;
   const review = board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
-  return completed(review) && fresh(board, review) && !openCheck(review, e.commit);
+  const answered = find(board, e.id).answers?.some((a) => a.commit === e.commit && a.rev > e.rev);
+  return completed(review) && fresh(board, review) && !openCheck(review, e.commit) && !answered;
 }
+
+// A reviewer can settle its request with a fresh verdict while its review is current. After a
+// later attempt returned the same commit, or while its own check fails, it can only answer.
+const canJudge = (board, t, { reviewer, reviewerAttempt }) =>
+  boundReview(board, {
+    id: t.id,
+    attempt: last(t)?.key,
+    commit: t.commit,
+    rev: Infinity,
+    reviewer,
+    reviewerAttempt,
+    reject: false,
+    proof: "pending",
+  });
 
 // Another reviewer's approval does not stand in for a required check that failed or could not run.
 function withheldReview(board, t) {
@@ -185,6 +201,12 @@ export function integrationStatus(board, id) {
   const latest = t.reviews.findLast((r) => current(t, r) && text(r.reviewerAttempt));
   const review = latest && independentReview(board, latest) ? latest : null;
   const localAccepted = t.state === "accepted" && completed(t) && fresh(board, t);
+  const asked =
+    t.assignment?.role === "review" &&
+    t.deps
+      .map((id) => find(board, id))
+      .flatMap((target) => (target ? openQuestions(target).map((q) => ({ target, q })) : []))
+      .find(({ q }) => q.reviewer === thread(a));
   const result = (action, next) => ({
     id,
     attempt: a?.key ?? null,
@@ -214,6 +236,14 @@ export function integrationStatus(board, id) {
     );
   if (!a)
     return result("dispatch", "Confirm approval, dependencies and capacity before reserving.");
+  const answerRequest = () =>
+    result(
+      "clarify",
+      "The evidence request is recorded on the implementation. Send the missing evidence to this reviewer and record " +
+        (canJudge(board, asked.target, asked.q) ? "a fresh verdict." : "its answer."),
+    );
+  // The implementation cannot be accepted, and this review cannot restart, until it is answered.
+  if (asked && !(fresh(board, t) && completed(t))) return answerRequest();
   if (!fresh(board, t))
     return result(
       "revalidate",
@@ -243,7 +273,9 @@ export function integrationStatus(board, id) {
   if (questions.length)
     return result(
       "clarify",
-      "Obtain the missing evidence from the reviewer and record a fresh verdict. This is not an approval or a rejection. Make no correction or launch for it.",
+      questions.every((q) => canJudge(board, t, q))
+        ? "Obtain the missing evidence from the reviewer and record a fresh verdict. This is not an approval or a rejection. Make no correction or launch for it."
+        : "Obtain the missing evidence from the original reviewer and record it with answer. This is not an approval or a rejection. Make no correction or launch for it. Afterward complete the checks, accept the result and obtain a fresh review.",
     );
   if (t.assignment?.role === "review") {
     const recorded = t.deps.some((id) =>
@@ -251,15 +283,7 @@ export function integrationStatus(board, id) {
         (event) => event.reviewerAttempt === a.key && independentReview(board, event),
       ),
     );
-    const asked = t.deps.some((id) => {
-      const target = find(board, id);
-      return target && openQuestions(target).some((q) => q.reviewer === thread(a));
-    });
-    if (asked)
-      return result(
-        "clarify",
-        "The evidence request is recorded on the implementation. Send the missing evidence to this reviewer and record a fresh verdict.",
-      );
+    if (asked) return answerRequest();
     const open = openCheck(t, t.commit);
     if (open)
       return result(

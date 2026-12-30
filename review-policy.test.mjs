@@ -335,6 +335,151 @@ test("a gap recorded with a blocker survives that blocker's withdrawal", () => {
   assert.equal(status().action, "review");
 });
 
+const settled = { proof: "Full trace shows both rows", reason: "The trace was truncated" };
+
+test("a no-edit correction leaves the evidence request answerable without approving anything", () => {
+  const { s, W, send, review, status, work, who, reserve, settle, refuse, verify, task } = board(2);
+  const asked = review(0, blocker("a"), question("trace"));
+  const approved = review(1);
+  reserve("W", { correction: correction(["a"]) });
+  settle("W", sha);
+  const answer = { ...work(), review: asked.key, question: "trace", ...who(0), ...settled };
+  send("dispute", { ...work(), review: asked.key, findings: ["a"], proof: "No loss", reason: "ask" });
+  // An answer leaves the objection, its counts and the need for checks as they are.
+  const before = [W.state, W.rejections, W.corrections, W.reviews.length, W.checks.length];
+  const answered = send("answer", answer);
+  assert.deepEqual([W.state, W.rejections, W.corrections, W.reviews.length, W.checks.length], before);
+  assert.deepEqual(status().objections, [asked.key]);
+  assert.deepEqual(status().disposition.disputed, ["a"]);
+  assert.equal(apply(s, answered), false);
+  assert.equal(W.answers.length, 1);
+  refuse(/outstanding evidence request/, () => send("answer", { ...answer, proof: "again" }));
+  refuse(/Outstanding rejection|Missing checks/, () => send("accept", { ...work(), reason: "no" }));
+  send("resolve", { ...work(), review: asked.key, ...who(0), proof: "traced", reason: "wrong" });
+  assert.equal(status().action, "check");
+  refuse(/Missing checks/, () => send("accept", { ...work(), reason: "answered" }));
+  verify();
+  // The approval from before the retry does not count, and neither old review can approve now.
+  assert.deepEqual([status().action, status().review, status().ready], ["review", null, false]);
+  for (const i of [0, 1])
+    refuse(/fresh independent review/, () => review(i, observation("fine")));
+  reserve("R1");
+  settle("R1");
+  review(1);
+  assert.equal(status().action, "preflight");
+  assert.deepEqual([W.rejections, W.corrections, task("R1").corrections], [1, 1, 0]);
+  assert.ok(W.reviews.some((e) => e.key === asked.key) && W.reviews.some((e) => e.key === approved.key));
+});
+
+test("a request answered after a failed check and a no-edit retry still needs every later step", () => {
+  const { W, send, review, status, work, who, reserve, settle, refuse, verify } = board();
+  const asked = review(0, question("trace"));
+  assert.match(status().next, /fresh verdict/);
+  send("check", { ...work(), pass: false, proof: "Lookup table incomplete" });
+  assert.equal(status().action, "correct");
+  reserve("W", { correction: correction([]) });
+  settle("W", sha);
+  send("check", { ...work(), pass: true, proof: "Lookup table restored" });
+  assert.deepEqual([status().action, status("R0").action], ["clarify", "clarify"]);
+  for (const id of ["W", "R0"]) assert.match(status(id).next, /answer/);
+  refuse(/Dependency pending/, () => reserve("R0"));
+  refuse(/evidence request/, () => send("accept", { ...work(), reason: "bypass" }));
+  refuse(/fresh independent review/, () => review(0, observation("trace")));
+
+  const answer = { ...work(), review: asked.key, question: "trace", ...who(0), ...settled };
+  for (const [wrong, pattern] of [
+    [{ attempt: W.attempts[0].key }, /Stale attempt/],
+    [{ commit: newSha }, /Stale result/],
+    [{ review: "missing" }, /outstanding evidence request/],
+    [{ question: "other" }, /outstanding evidence request/],
+    [{ question: undefined }, /outstanding evidence request/],
+    [{ reviewer: "lead" }, /original reviewer/],
+    [{ reviewer: W.attempts[1].childThreadId }, /original reviewer/],
+    [{ reviewer: undefined }, /original reviewer/],
+    [{ reviewerAttempt: W.attempts[1].key }, /original reviewer/],
+    [{ reviewerAttempt: undefined }, /original reviewer/],
+    [{ proof: " " }, /Supply the evidence/],
+    [{ proof: "not run" }, /Supply the evidence/],
+    [{ reason: "" }, /Supply the evidence/],
+  ])
+    refuse(pattern, () => send("answer", { ...answer, ...wrong }));
+  send("answer", answer);
+  assert.equal(status().action, "accept");
+  verify();
+  assert.equal(status().action, "review");
+  reserve("R0");
+  settle("R0");
+  review(0);
+  assert.equal(status().action, "preflight");
+  assert.deepEqual([W.rejections, W.corrections, W.clarifications.length], [0, 1, 1]);
+});
+
+test("an answer on a current result does not revive an earlier approval", () => {
+  const { send, review, status, work, who, refuse } = board(2);
+  review(1);
+  const asked = review(0, question("trace"));
+  send("pause", { reason: "owner" });
+  const answer = { ...work(), review: asked.key, question: "trace", ...who(0), ...settled };
+  refuse(/Resume first/, () => send("answer", answer));
+  send("resume", { reason: "owner" });
+  send("answer", answer);
+  assert.deepEqual([status().action, status().ready, status().review], ["review", false, null]);
+  review(0);
+  assert.equal(status().action, "preflight");
+  // A second request under the same ID is a new one.
+  const again = review(0, question("trace", "The trace ends early"));
+  assert.equal(status().action, "clarify");
+  refuse(/outstanding evidence request/, () => send("answer", { ...answer, proof: "reused" }));
+  send("answer", { ...answer, review: again.key, proof: "Complete trace" });
+  assert.equal(status().action, "review");
+});
+
+test("each reviewer answers its own request, and an answer binds one commit", () => {
+  const { W, send, review, status, work, who, reserve, settle, refuse } = board(2);
+  const first = review(0, question("trace"));
+  const second = review(1, question("trace"), question("clock"));
+  assert.deepEqual(status().disposition.needsEvidence, ["trace", "clock"]);
+  const answer = (i, asked, id) =>
+    send("answer", { ...work(), review: asked.key, question: id, ...who(i), ...settled });
+  refuse(/original reviewer/, () => answer(1, first, "trace"));
+  answer(0, first, "trace");
+  assert.deepEqual(status().disposition.needsEvidence, ["trace", "clock"]);
+  answer(1, second, "trace");
+  assert.deepEqual(status().disposition.needsEvidence, ["clock"]);
+  // A changed commit leaves the request behind. Returning to the old commit brings it back.
+  send("check", { ...work(), pass: false, proof: "Rows missing" });
+  reserve("W", { correction: correction([]) });
+  settle("W", newSha);
+  refuse(/outstanding evidence request/, () => answer(1, second, "clock"));
+  send("check", { ...work(), pass: false, proof: "Rows still missing" });
+  reserve("W", { correction: correction([], { baseline: newSha, remedy: "Restore the table" }) });
+  settle("W", sha);
+  assert.deepEqual(status().disposition.needsEvidence, ["clock"]);
+  answer(1, second, "clock");
+  assert.equal(status().action, "check");
+  assert.equal(W.corrections, 2);
+});
+
+test("a reviewer whose own check fails can answer, and its failure still holds the result", () => {
+  const { send, review, status, work, who, refuse, verify, reserve, settle } = board(2);
+  const asked = review(0, question("trace"));
+  const own = { id: "R0", attempt: who(0).reviewerAttempt, commit: sha, proof: "Simulator" };
+  send("check", { ...own, pass: false });
+  send("check", { ...work(), pass: false, proof: "Rows missing" });
+  send("check", { ...work(), pass: true, proof: "Fixture restored" });
+  // The review is stale while the implementation waits, so its check cannot be recorded yet.
+  refuse(/Stale result/, () => send("check", { ...own, pass: true }));
+  assert.match(status().next, /answer/);
+  send("answer", { ...work(), review: asked.key, question: "trace", ...who(0), ...settled });
+  verify();
+  reserve("R1");
+  settle("R1");
+  review(1);
+  assert.match(status().next, /R0 failed on this commit/);
+  send("check", { ...own, pass: true });
+  assert.equal(status().action, "preflight");
+});
+
 test("two reviewers can finish in either order, and a later approval erases nothing", () => {
   for (const order of [[0, 1], [1, 0]]) {
     const { W, review, status, refuse, send, work } = board(2);
@@ -895,6 +1040,10 @@ test("the documented examples are accepted by Core and match its status", () => 
   });
   const { action, next, disposition } = waiting.status();
   assert.deepEqual({ action, next, disposition }, example('{"action":"clarify"'));
+  const documentedAnswer = example('{"op":"answer"');
+  const asked = waiting.W.clarifications[0].key;
+  waiting.send("answer", { ...documentedAnswer, ...waiting.work(), review: asked, ...waiting.who(0) });
+  assert.deepEqual(waiting.status().disposition.needsEvidence, []);
   assert.equal(status().action, "reconcile");
 });
 
@@ -1081,5 +1230,51 @@ test("the packaged skill refuses preflight and landing while another review's ch
   assert.equal(next().action, "preflight");
   assert.equal(cli(["preflight"], input).mode, "merge");
   assert.equal(cli(["landing-request"], input).op, "approve-landing");
+  assert.equal(head(), base);
+});
+
+test("the packaged skill takes an unchanged result from an answered request to a fresh review", (t) => {
+  const {
+    cli, send, run, next, from, result, input, head, checkout, base, first,
+  } = packaged(t, 2);
+  checkout(first);
+  const attempt = run("R", 1, first);
+  const asked = send("review", {
+    ...result, ...from(attempt), proof: "forced order", ...verdict(blocker("race"), question("trace")),
+  });
+  const work = {
+    ...result,
+    attempt: run("W", 0, first, {
+      attempt: result.attempt,
+      correction: correction(["race"], { baseline: first }),
+    }),
+  };
+  const target = { ...input, ...work };
+  const refused = (pattern) => {
+    cli(["preflight"], target, pattern);
+    cli(["landing-request"], target, pattern);
+  };
+  const by = { ...work, review: asked.key, ...from(attempt) };
+  send("dispute", { ...work, review: asked.key, findings: ["race"], proof: "0 of 5", reason: "ask" });
+  send("resolve", { ...by, proof: "traced", reason: "wrong fixture" });
+  send("check", { ...work, pass: true, proof: "node --test" });
+  assert.equal(next().action, "clarify");
+  send("accept", { ...work, reason: "checked" }, /evidence request/);
+  const late = { ...work, ...from(attempt), proof: "trace", ...verdict(observation("trace")) };
+  send("review", late, /fresh independent review/);
+  refused(/record it with answer/);
+  const answer = { ...by, question: "trace", ...settled };
+  send("answer", { ...answer, reviewer: "lead" }, /original reviewer/);
+  send("answer", answer);
+  send("answer", answer, /outstanding evidence request/);
+  refused(/local acceptance/);
+  send("accept", { ...work, reason: "checked" });
+  refused(/clean review/);
+  const state = cli(["show"]).tasks[0];
+  assert.deepEqual([state.rejections, state.corrections, state.answers.length], [1, 1, 1]);
+  const other = run("S", 2, first);
+  send("review", { ...work, ...from(other), proof: "probe passes", ...verdict() });
+  assert.equal(next().action, "preflight");
+  assert.equal(cli(["landing-request"], target).op, "approve-landing");
   assert.equal(head(), base);
 });

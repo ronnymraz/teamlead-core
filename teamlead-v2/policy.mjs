@@ -15,6 +15,7 @@ import {
   correctionNeeds,
   openQuestions,
   repeatsFailedStrategy,
+  validateAnswer,
   validateCorrection,
   validateDispute,
   validateVerdict,
@@ -453,6 +454,14 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       (t.disputes ??= []).push(dispute);
       break;
     }
+    // Evidence for an open request from its original reviewer. It adds no verdict.
+    case "answer": {
+      evidence();
+      check(s.phase === "open", "Resume first");
+      const answer = validateAnswer(t, e);
+      (t.answers ??= []).push(answer);
+      break;
+    }
     case "assess":
       evidence();
       check(
@@ -496,7 +505,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         !t.reviews.some((r) => r.commit === e.commit && r.reject && !t.resolved?.includes(r.key)),
         "Outstanding rejection",
       );
-      check(!openQuestions(t).length, "Outstanding evidence request. Record a fresh verdict first");
+      check(
+        !openQuestions(t).length,
+        "Outstanding evidence request. Record a fresh verdict or the original reviewer's answer first",
+      );
       delete t.allowance;
       t.decisions.push(e);
       t.state = "accepted";

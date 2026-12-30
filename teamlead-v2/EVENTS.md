@@ -47,7 +47,16 @@ Send review with the implementation's id, attempt and commit, the review thread 
 
 Core refuses missing or contradictory evidence and leaves the board unchanged. That includes the older form without reviewEvidence. Existing records without it keep their earlier meaning, and existing holds remain.
 
-A clarify verdict is stored under clarifications. It holds acceptance, preflight and landing for that commit. It adds no rejection, correction or escalation count. It closes when the same reviewer approves in a fresh verdict, or when a later bound verdict lists the same id as a blocker or an observation. Another reviewer's general approval does not close it. A needs-evidence item recorded beside a blocker holds the result in the same way after the blocker is withdrawn.
+A clarify verdict is stored under clarifications. It holds acceptance, preflight and landing for that commit. It adds no rejection, correction or escalation count. It closes when the same reviewer approves in a fresh verdict, when a later bound verdict lists the same id as a blocker or an observation, or when the reviewer answers it as described below. Another reviewer's general approval does not close it. A needs-evidence item recorded beside a blocker holds the result in the same way after the blocker is withdrawn.
+
+A review cannot approve a later attempt, even when that attempt returned the same commit. Core also refuses a new verdict from a review whose own check fails. In both cases an open request is closed with an answer from the reviewer that made it. Obtain the evidence, have that reviewer confirm that it settles the request, and send:
+
+    {"op":"answer","id":"W","attempt":"CURRENT_ATTEMPT","commit":"FULL_CURRENT_SHA","review":"ASKING_REVIEW_EVENT_KEY","question":"clock-skew","reviewer":"ORIGINAL_REVIEW_THREAD","reviewerAttempt":"ORIGINAL_REVIEW_ATTEMPT","proof":"Trace covers both clocks","reason":"The skew stays below the timeout"}
+
+- attempt and commit are the implementation's current ones. review is the latest verdict in which that reviewer asked for this id. Copy reviewer and reviewerAttempt from it.
+- Core refuses an answer from another reviewer or review attempt, for a request that is closed or was made on another commit, and without proof and reason. Send one answer for each request.
+- An answer is not a verdict. It approves nothing, withdraws no objection, and changes no check, correction or rejection count. An approval recorded before the answer no longer counts for that commit. Record the required checks, accept the result and obtain a fresh independent review.
+- If the evidence confirms the problem, do not send an answer. The reviewer records a block verdict for the same id. If Core refuses it because that review's own check fails, record the reproduced problem as a failed check on the implementation.
 
 The fourth rejection, or four distinct confirmed blockers on one commit, sets the assessment hold. Observations, evidence requests, withdrawn findings, repeated IDs and duplicate deliveries do not count toward the four blockers. A withdrawn rejection still counts as a rejection.
 

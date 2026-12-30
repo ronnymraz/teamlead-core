@@ -155,23 +155,48 @@ const verdicts = (t) =>
     .filter((e) => e.reviewEvidence && onResult(t)(e))
     .sort((a, b) => a.rev - b.rev);
 
-// An evidence request stays open until the reviewer who raised it approves, or a later
-// verdict lists the same item as a blocker or an observation. A withdrawn verdict settles nothing.
+// An evidence request stays open until the reviewer who raised it approves or answers it, or a
+// later verdict lists the same item as a blocker or an observation. A withdrawn verdict settles
+// nothing. When one review asks again under the same ID, its latest request is the open one.
 export function openQuestions(t) {
   const all = verdicts(t);
   const open = new Map();
   all.forEach((asked, i) => {
+    const { key: review, reviewer, reviewerAttempt } = asked;
     const later = all.slice(i + 1).filter((e) => !t.resolved?.includes(e.key));
     for (const id of ids(asked, "needs-evidence")) {
-      const settled = later.some(
-        (e) =>
-          (e.reviewer === asked.reviewer && e.reviewEvidence.verdict === "approve") ||
-          ids(e, "blocker", "observation").includes(id),
-      );
-      if (!settled) open.set(id, { id, reviewer: asked.reviewer, review: asked.key });
+      const settled =
+        later.some(
+          (e) =>
+            (e.reviewer === reviewer && e.reviewEvidence.verdict === "approve") ||
+            ids(e, "blocker", "observation").includes(id),
+        ) ||
+        t.answers?.some(
+          (a) =>
+            onResult(t)(a) &&
+            a.question === id &&
+            a.reviewerAttempt === reviewerAttempt &&
+            a.rev > asked.rev,
+        );
+      if (!settled)
+        open.set(JSON.stringify([reviewerAttempt, id]), { id, review, reviewer, reviewerAttempt });
     }
   });
   return [...open.values()];
+}
+
+// Closes one evidence request on the commit its reviewer inspected, also after a later attempt
+// returned that commit unchanged. It is not a verdict, so it approves and withdraws nothing.
+export function validateAnswer(t, e) {
+  const { key, rev, attempt, commit, review, question, proof, reason } = e;
+  const asked = openQuestions(t).find((q) => q.review === review && q.id === question);
+  if (!asked) throw Error("Name an outstanding evidence request and the review that recorded it");
+  const { reviewer, reviewerAttempt } = asked;
+  if (e.reviewer !== reviewer || e.reviewerAttempt !== reviewerAttempt)
+    throw Error("Only the original reviewer and review attempt can answer this evidence request");
+  if (!stated(proof) || !stated(reason))
+    throw Error("Supply the evidence that answers the request and the reason it settles it");
+  return { key, rev, attempt, commit, review, question, reviewer, reviewerAttempt, proof, reason };
 }
 
 const unresolved = (t) =>
@@ -363,7 +388,7 @@ const label = (id) => (/^\w[\w.:-]{0,79}$/.test(id) ? id : "unnamed");
 export function reviewDisposition(t, { approved, checkStatus }) {
   const { findings, disputed: contested } = correctionNeeds(t, checkStatus === "failed");
   const all = verdicts(t);
-  const questions = openQuestions(t).map(({ id }) => id);
+  const questions = [...new Set(openQuestions(t).map(({ id }) => id))];
   const observations = new Set(all.flatMap((e) => ids(e, "observation")));
   return {
     status: unresolved(t).length
