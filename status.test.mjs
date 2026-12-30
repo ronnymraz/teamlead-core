@@ -1621,6 +1621,14 @@ function tests() {
       return [item.requires, task(after, "build").blockers.includes("assessment-required")];
     };
     const { board } = all.assessment;
+    // A verified review can come before advisory ones. Neither hides what the other requires.
+    const { board: landing } = all.landing;
+    assert.deepEqual(latest(landing).item.requires, null);
+    const [verified] = latest(landing).text.split("\n");
+    assert.equal(verified, "r" + landing.revision + " build review verified");
+    const three = review(landing, ["1", "2", "3"]);
+    assert.deepEqual([latest(three).item.requires, latest(three).item.notable], [null, false]);
+    assert.deepEqual(requires(review(three, ["4"])), ["assessment", true]);
     // More findings while the assessment is outstanding do not announce it again.
     assert.deepEqual(requires(review(board, ["five"])), [null, true]);
     const assessed = on(board, "assess", { model: "gemini-4", reviewer: "fresh", hold: false });

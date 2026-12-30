@@ -903,13 +903,13 @@ function traceReviews({ at, ...binding }, t, history, logged) {
 }
 
 // Independence was checked when the review was recorded and does not affect the assessment
-// rule. A finished implementation and an independent reviewer that inspected the same commit
+// rule. An accepted implementation and an independent reviewer that inspected the same commit
 // stand in for the recorded attempts, which may have moved on since.
 function reviewers(task, { attempt, commit, reviewer, reviewerAttempt }) {
-  const finished = (name, role, resultRev, fields) => {
+  const finished = (name, role, state, resultRev, fields) => {
     const target = { providerInstanceId: name };
     return {
-      state: "completed",
+      state,
       commit,
       assignment: { role, target, driverKind: name },
       attempts: [
@@ -929,9 +929,12 @@ function reviewers(task, { attempt, commit, reviewer, reviewerAttempt }) {
   const { id } = task;
   Object.assign(
     task,
-    finished("codex", "implementation", -2, { key: attempt, childThreadId: id + " worker" }),
+    finished("codex", "implementation", "accepted", -2, {
+      key: attempt,
+      childThreadId: id + " worker",
+    }),
   );
-  const review = finished("claude", "review", -1, {
+  const review = finished("claude", "review", "completed", -1, {
     key: reviewerAttempt,
     childThreadId: reviewer,
   });
