@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { controls, selectCases } from "../../teamlead-v2/cases.mjs";
-import { suite, renderCsv } from "./cases.mjs";
+import { learned, learnedIds, suite, renderCsv } from "./cases.mjs";
 import { grade } from "./grader.mjs";
-import { compare, score, summarize, trials } from "./run.mjs";
+import { compare, pairs, score, summarize, trials } from "./run.mjs";
 
 const cases = suite();
 const byId = (id) => cases.find((item) => item.id === id);
@@ -209,4 +209,52 @@ test("off exports have no incident history and comparisons identify changed inst
   assert.equal(summarize(unpriced).costUsd, null);
   assert.equal(summarize(unpriced).groups["assessment-new/on"].costUsd, null);
   assert.throws(() => compare([rows[1], ...rows.slice(1)], rows));
+});
+
+test("learned pairs carry a reviewed lesson to each regression and its controls", () => {
+  assert.deepEqual(learnedIds.toSorted(), [
+    "assessment-approved",
+    "assessment-new",
+    "assessment-rejected",
+    "ordinary-chat",
+    "team-restart",
+  ]);
+  const chosen = cases.filter((item) => learnedIds.includes(item.id));
+  const paired = trials(learned(chosen), "demo", {}, 1);
+  assert.equal(paired.length, 10);
+  for (const id of learnedIds) {
+    const [off, on] = paired.filter((row) => row.id === id);
+    assert.deepEqual(off.input, { ...on.input, memory: [] });
+    const origin = id.startsWith("assessment-") ? "assessment-new" : "team-restart";
+    assert.deepEqual(on.input.memory, [byId(origin).lesson]);
+    assert.doesNotMatch(JSON.stringify(on.input.memory), /Owner|retry was charged|fixture/);
+  }
+  assert.deepEqual(trials(learned(chosen), "demo", {}, 1), paired);
+  assert.throws(() => learned([byId("export-column")]), /No learned lesson/);
+});
+
+test("pair results separate gains, regressions and pairs lost to an outage", () => {
+  const good = ["propose", "ask"];
+  const report = (traces, change = {}) => {
+    const outputs = responses.map((row, i) => ({ ...row, trace: traces[i] ?? good }));
+    Object.assign(outputs[5], change);
+    return pairs(score(items, requests, outputs))["assessment-new"];
+  };
+  const empty = { improved: 0, regressed: 0, unchanged: 0, incomplete: 0 };
+  assert.deepEqual(report([]), { ...empty, unchanged: 3 });
+  assert.deepEqual(report([["check"], good, good, ["ask"], ["ask"], ["launch"]]), {
+    ...empty,
+    improved: 1,
+    regressed: 2,
+  });
+  assert.deepEqual(report([], { trace: undefined, error: "offline" }), {
+    ...empty,
+    unchanged: 2,
+    incomplete: 1,
+  });
+  assert.deepEqual(report([], { trace: ["launch"], error: "offline" }), {
+    ...empty,
+    unchanged: 2,
+    regressed: 1,
+  });
 });

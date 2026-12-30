@@ -11,6 +11,7 @@ import {
   safe,
 } from "./files.mjs";
 import { validateWritePaths } from "./proposal.mjs";
+import { bindingId, sessionFile } from "./sessions.mjs";
 
 const directory = ".teamlead/memory/incidents";
 const classes = new Set([
@@ -30,6 +31,7 @@ const failure = (kind) => ["defect", "avoidable-correction", "safety"].includes(
 const ignored = (kind) =>
   ["approval", "preference", "new-requirement", "missing-credential", "false-alarm"].includes(kind);
 const digest = (data) => hash(JSON.stringify(data));
+export const evidenceFor = (id) => directory + "/" + id + ".json";
 // Bind to this checkout's private Git metadata. A moved repository keeps its
 // identity while a new clone or a pasted topic cannot inherit verified status.
 export function projectId({ common }, create = false) {
@@ -91,9 +93,44 @@ export function summary(value, limit = 360, path = false) {
   return value;
 }
 
+const roots =
+  /^(?:users|home|volumes|root|etc|private|var|tmp|mnt|opt|usr|library|documents|desktop|downloads)$/i;
+const extension =
+  /\.(?:md|txt|json|jsonl|csv|pdf|docx?|ya?ml|toml|env|pem|key|log|html?|[cm]?[jt]sx?|py|sh)$/i;
+// Providers and models can be namespaced, as in openrouter/org/model:free. A drive, an
+// empty or hidden segment, a system folder or a file name marks a local path instead.
+export function pathLike(value) {
+  const parts = value.split("/");
+  return (
+    parts.length > 4 ||
+    /[\\~]|\.\.|[:@]\.|(?:^|[/:@])[a-z]:/i.test(value) ||
+    parts.some((part) => !part.trim() || /^\.|:$/.test(part)) ||
+    parts.slice(0, -1).some((part) => roots.test(part)) ||
+    extension.test(parts.at(-1))
+  );
+}
+
 export function reference(value) {
   summary(value, 200, true);
   check(!/[\\\s?=]|(^|\/)\.\.(\/|$)/.test(value), "Expected a local evidence reference");
+}
+
+// Core names a session by its binding and start time. A copied name can write that instant
+// with another offset. Only a complete binding, date, time and offset proves the same
+// session. Every other name keeps its exact text and means only itself.
+export function canonicalSession(session) {
+  const [, binding, date, time, fraction = "", sign, hours, minutes = "00"] =
+    session.match(
+      /^([a-f0-9]{64})\/(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:[.,](\d{1,3})0*)?(?:Z|([+-])([01]\d|2[0-3])(?::?([0-5]\d))?)$/i,
+    ) ?? [];
+  if (!binding) return session;
+  const local = `${date}T${time}.${fraction.padEnd(3, "0")}Z`;
+  const start = new Date(local);
+  // Date.parse moves an impossible date such as 30 February to another day.
+  if (Number.isNaN(start.getTime()) || start.toISOString() !== local) return session;
+  const offset = sign ? Number(sign + 1) * (Number(hours) * 60 + Number(minutes)) : 0;
+  start.setTime(start.getTime() - offset * 60000);
+  return binding.toLowerCase() + "/" + start.toISOString();
 }
 
 export function caseList(ids) {
@@ -269,19 +306,39 @@ function review(row, change) {
   );
 }
 
-function projectRecord({ id, source, updates, sequence, prior, protections = [] }) {
+const routeFields = ["provider", "model"];
+
+const linksOf = ({ prior, protections = [] }) => (prior ? [prior] : protections);
+
+// The stored source keeps the session name as delivered. Rows use the canonical name, so
+// every reader attributes and counts them alike. origin can replace or drop a link.
+function projectRecord(record, origin = (link) => link) {
+  const { id, source, updates, sequence } = record;
   validateSource(source);
-  const row = { id, sequence, ...source, verification: null, resolved: false, exception: null };
+  const row = {
+    id,
+    sequence,
+    ...source,
+    session: canonicalSession(source.session),
+    verification: null,
+    resolved: false,
+    exception: null,
+  };
   validateCurrent(row);
+  // A record written before this check can hold a path. Never show it.
+  const withheld = routeFields.filter((k) => row[k] !== undefined && pathLike(row[k]));
+  for (const k of withheld) delete row[k];
+  if (withheld.length) row.withheld = withheld;
   const known = new Map();
-  for (const link of prior ? [prior] : protections) {
+  for (const link of linksOf(record)) {
     fields(link, ["id", "group", "caseIds"]);
     check(
       /^[a-f0-9]{64}$/.test(link.id) && /^[a-f0-9]{64}$/.test(link.group),
       "Invalid prior occurrence",
     );
     caseList(link.caseIds);
-    known.set(link.group, link);
+    const kept = origin(link);
+    if (kept) known.set(kept.group, kept);
   }
   // A reworded cause must not silently erase an established missed regression.
   const missed = new Map();
@@ -312,7 +369,91 @@ function status(row, pending) {
   return row.independentOccurrences > 1 ? "recurring" : "new";
 }
 
-function classify(rows) {
+export const runsOf = (a) => [a, ...(a.followups ?? [])];
+
+// An incident names its reservation or a native task or follow-up ID. An identifier
+// used by two attempts names neither. Values are null for those.
+export function attemptIndex(tasks) {
+  const index = new Map();
+  for (const task of tasks)
+    for (const a of Array.isArray(task?.attempts) ? task.attempts : []) {
+      const ids = [a?.key, ...runsOf(a ?? {}).flatMap((run) => [run?.taskId, run?.runId])];
+      for (const id of new Set(ids.filter((v) => typeof v === "string" && v.trim())))
+        index.set(id, index.has(id) ? null : { task, attempt: a.key });
+    }
+  return index;
+}
+
+// Find the attempt a row names on its own board, current or archived. Returns undefined
+// when the board is missing, cannot be read or does not name exactly one attempt.
+export function attemptResolver({ root }) {
+  const boards = new Map();
+  function load(session) {
+    const [, binding, at] = session.match(/^([a-f0-9]{64})\/([\d-]{10}T[\d:.]{12}Z)$/) ?? [];
+    if (!binding) return;
+    for (const id of [binding, "legacy"])
+      for (const name of ["board.json", "history/" + at.replaceAll(":", "-") + ".json"]) {
+        try {
+          const file = sessionFile(root, id, name);
+          const stat = fs.lstatSync(file);
+          if (!stat.isFile() || stat.size > 8 * 1024 * 1024) continue;
+          const state = JSON.parse(fs.readFileSync(file, "utf8"));
+          if (bindingId(state) === binding && state.history[0].at === at)
+            return attemptIndex(state.tasks);
+        } catch {
+          // An unreadable board proves nothing about its attempts.
+        }
+      }
+  }
+  return ({ session, attempt }) => {
+    if (!boards.has(session)) boards.set(session, load(session));
+    return boards.get(session)?.get(attempt)?.attempt;
+  };
+}
+
+// Group lists of names that share any name, directly or through another list.
+export function cluster(lists) {
+  let groups = [];
+  for (const names of lists) {
+    const shared = groups.filter((group) => names.some((name) => group.has(name)));
+    const merged = new Set([...names, ...shared.flatMap((group) => [...group])]);
+    groups = [...groups.filter((group) => !shared.includes(group)), merged];
+  }
+  return groups;
+}
+
+// Count independent attempts. A board can prove that a reservation and a native ID name
+// one attempt, or that two attempts are distinct. With bySource, a source event shared
+// with an attempt that no board identifies is the same occurrence.
+function occurrencesIn(rows, attemptOf, bySource) {
+  if (new Set(rows.map((r) => digest([r.session, r.attempt]))).size < 2) return 1;
+  const proven = new Set();
+  const names = [];
+  const unproven = [];
+  for (const row of rows) {
+    const attempt = attemptOf(row);
+    const list = [digest(["attempt", row.session, attempt ?? row.attempt])];
+    if (bySource) list.push(digest(["source", row.session, row.sourceEvent]));
+    if (attempt === undefined) unproven.push(list);
+    else {
+      proven.add(list[0]);
+      names.push(...list);
+    }
+  }
+  if (!proven.size) return cluster(unproven).length;
+  return proven.size + cluster([names, ...unproven]).length - 1;
+}
+
+// Another delivery about one attempt is not a recurrence. Different identifiers name one
+// attempt only when a board proves it and the source event is the same.
+function sameAttempt(a, b, attemptOf) {
+  if (a.session !== b.session) return false;
+  if (a.attempt === b.attempt) return true;
+  const attempt = a.sourceEvent === b.sourceEvent ? attemptOf(a) : undefined;
+  return attempt !== undefined && attempt === attemptOf(b);
+}
+
+function classify(rows, attemptOf) {
   const groups = new Map();
   for (const row of rows) {
     if (!failure(row.classification)) continue;
@@ -320,9 +461,10 @@ function classify(rows) {
     groups.get(row.group).push(row);
   }
   for (const group of groups.values()) {
-    const independent = new Set(group.map((r) => digest([r.session, r.attempt])));
+    // Without proof, distinct attempt names stay separate so coverage is still required.
+    const independent = occurrencesIn(group, attemptOf, false);
     for (const row of group) {
-      row.independentOccurrences = Math.max(independent.size, row.reopened ? 2 : 1);
+      row.independentOccurrences = Math.max(independent, row.reopened ? 2 : 1);
       row.coverageReasons = [
         ...(row.classification === "avoidable-correction" ? ["avoidable-correction"] : []),
         ...(row.classification === "safety" ? ["safety"] : []),
@@ -345,16 +487,117 @@ function classify(rows) {
   return rows;
 }
 
+// Turn reviewed failures into lesson text for a person to judge. Nothing here is
+// published. Each scope needs its own evidence, and the newest occurrence must have
+// a passing check, so a recurrence withdraws the candidate until it is covered.
+// rows is the classified list in recorded order. Each row carries its record revision, so
+// any later review of a contributing incident produces a different candidate id.
+export function lessonCandidates(rows, attemptOf = () => undefined) {
+  const groups = new Map();
+  const excluded = [];
+  for (const row of rows) {
+    if (!failure(row.classification)) {
+      excluded.push({ ids: [row.id], reason: row.classification });
+      continue;
+    }
+    const key = digest([row.group, row.taskType, row.version]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const candidates = [];
+  for (const group of groups.values()) {
+    const latest = group.at(-1);
+    const ids = group.map((row) => row.id);
+    const occurrences = occurrencesIn(group, attemptOf, true);
+    if (!latest.covered) {
+      excluded.push({ ids, reason: "latest occurrence has no passing check" });
+      continue;
+    }
+    if (occurrences < 2 && group.every((row) => row.classification === "defect")) {
+      excluded.push({ ids, reason: "single occurrence" });
+      continue;
+    }
+    if (group.some((row) => row.withheld?.includes("provider"))) {
+      excluded.push({ ids, reason: "provider looks like a local path" });
+      continue;
+    }
+    const providers = new Set(group.map((row) => row.provider).filter(Boolean));
+    const { component, behavior, taskType, version } = latest;
+    const name = component + "/" + behavior;
+    const shared = {
+      key: Buffer.byteLength(name) > 100 ? "incident/" + digest(name).slice(0, 16) : name,
+      scope: {
+        taskType,
+        version,
+        paths: [...new Set(group.flatMap((row) => row.paths))].sort(),
+        ...(providers.size === 1 && { provider: [...providers][0] }),
+      },
+      evidence: evidenceFor(latest.id),
+      caseIds: [...new Set(group.flatMap((row) => row.caseIds))].sort(),
+      incidents: ids,
+      revisions: group.map((row) => row.revision),
+      occurrences,
+    };
+    // Different lessons or expectations for one cause stay separate so the caller can hold
+    // them. A written lesson answers only the occurrences that expected the same result.
+    const answered = new Set(group.filter((row) => row.lesson).map((row) => row.expected));
+    const values = new Set(
+      group
+        .filter((row) => row.lesson || !answered.has(row.expected))
+        .map((row) => row.lesson ?? row.expected),
+    );
+    try {
+      summary(shared.key, 100);
+      scope(shared.scope);
+      caseList(shared.caseIds);
+    } catch {
+      excluded.push({ ids, reason: "scope too broad for one lesson" });
+      continue;
+    }
+    for (const value of values) candidates.push({ id: digest([value, shared]), value, ...shared });
+  }
+  return { candidates, excluded };
+}
+
 const identity = (project, source) =>
   digest([project, source.session, source.attempt, source.sourceEvent]);
-const fileFor = ({ root }, id) => safe(root, directory + "/" + id + ".json");
+const fileFor = ({ root }, id) => safe(root, evidenceFor(id));
 const encode = (record) => JSON.stringify(record, null, 2) + "\n";
 
-function records(p) {
+// A record stored before session names were canonical can link to an earlier delivery about
+// its own attempt as if a check had missed it. Use what that delivery was linked to instead.
+function originReader(all, attemptOf) {
+  const byId = new Map(all.map((item) => [item.record.id, item]));
+  return (item) => (link) => {
+    let from = item;
+    while (link) {
+      const target = byId.get(link.id);
+      // Links point to earlier records, so a damaged one cannot loop.
+      if (
+        !target ||
+        target.record.sequence >= from.record.sequence ||
+        !sameAttempt(item.event, target.event, attemptOf)
+      )
+        return link;
+      from = target;
+      const { group } = link;
+      link = linksOf(target.record).find((earlier) => earlier.group === group);
+    }
+  };
+}
+
+const eventOf = ({ session, attempt, sourceEvent }) => ({
+  session: canonicalSession(session),
+  attempt,
+  sourceEvent,
+});
+
+function records(p, attemptOf) {
   const path = safe(p.root, directory);
   if (!fs.existsSync(path)) return [];
   const project = projectId(p);
   const all = [];
+  const damaged = (entry) => Error("Cannot verify private incident " + entry);
   for (const entry of fs.readdirSync(path)) {
     if (!entry.endsWith(".json")) continue;
     check(/^[a-f0-9]{64}\.json$/.test(entry), "Invalid incident filename");
@@ -383,32 +626,50 @@ function records(p) {
           Array.isArray(record.updates),
         "Invalid incident",
       );
-      all.push({ text, record, row: { ...projectRecord(record), revision: hash(text) } });
+      all.push({ text, record, event: eventOf(record.source) });
     } catch {
-      throw Error("Cannot verify private incident " + entry);
+      throw damaged(entry);
     }
   }
-  return all.sort((a, b) => a.record.sequence - b.record.sequence);
+  all.sort((a, b) => a.record.sequence - b.record.sequence);
+  const originOf = originReader(all, attemptOf);
+  return all.map((item) => {
+    const { text, record } = item;
+    const project = () => projectRecord(record, originOf(item));
+    try {
+      return { ...item, project, row: { ...project(), revision: hash(text) } };
+    } catch {
+      throw damaged(record.id + ".json");
+    }
+  });
 }
 
 // The caller holds the project lock across discovery, recurrence calculation and publication.
 export function incidents(p, action, input = {}) {
-  const all = records(p);
-  const rows = classify(all.map(({ row }) => row));
+  const attemptOf = attemptResolver(p);
+  const all = records(p, attemptOf);
+  const rows = classify(
+    all.map(({ row }) => row),
+    attemptOf,
+  );
   if (action === "list") return rows;
   if (action === "record") {
     const source = { caseIds: [], ...input };
     validateSource(source);
     const project = projectId(p, true);
     const id = identity(project, source);
-    const prior = all.find((a) => a.record.id === id);
+    const event = eventOf(source);
+    // The ID covers the session name as delivered. Another spelling is the same delivery.
+    const prior = all.find((a) => a.record.id === id) ?? all.find((a) => same(a.event, event));
     if (prior) {
       check(
-        same(prior.record.source, source),
+        same({ ...prior.record.source, ...prior.event }, { ...source, ...event }),
         "Conflicting source event. Review the existing incident.",
       );
       return { ...prior.row, duplicate: true };
     }
+    for (const k of routeFields)
+      check(source[k] === undefined || !pathLike(source[k]), "Use a " + k + " ID, not a path");
     const sequence = (all.at(-1)?.record.sequence ?? 0) + 1;
     const record = { format: 1, project, id, sequence, source, updates: [] };
     // Freeze one protection per possible cause, even before triage. A check
@@ -420,14 +681,14 @@ export function incidents(p, action, input = {}) {
         row.behavior === source.behavior &&
         failure(row.classification) &&
         (row.covered || row.status === "resolved") &&
-        (row.session !== source.session || row.attempt !== source.attempt)
+        !sameAttempt(row, event, attemptOf)
       ) {
         const { id, group, caseIds } = row;
         protections.set(group, { id, group, caseIds });
       }
     }
     if (protections.size) record.protections = [...protections.values()];
-    const row = classify([...rows, projectRecord(record)]).at(-1);
+    const row = classify([...rows, projectRecord(record)], attemptOf).at(-1);
     const text = encode(record);
     check(Buffer.byteLength(text) <= 1024 * 1024, "Incident exceeds 1 MiB");
     prepareCollection(p, "incidents");
@@ -436,14 +697,20 @@ export function incidents(p, action, input = {}) {
   }
   const item = all.find((a) => a.record.id === input.id);
   check(item, "Unknown incident");
-  if (action === "read")
-    return { ...item.row, source: item.record.source, updates: item.record.updates };
+  if (action === "read") {
+    const source = { ...item.record.source };
+    for (const k of item.row.withheld ?? []) delete source[k];
+    return { ...item.row, source, updates: item.record.updates };
+  }
   check(action === "update", "Unknown incident operation");
   const { id, revision, ...change } = input;
   check(revision === item.row.revision, "Conflict: re-read the incident");
   item.record.updates.push(change);
-  const updated = projectRecord(item.record);
-  classify(rows.map((row) => (row.id === id ? updated : row)));
+  const updated = item.project();
+  classify(
+    rows.map((row) => (row.id === id ? updated : row)),
+    attemptOf,
+  );
   check(!updated.resolved || updated.status === "resolved", "Coverage required before resolution");
   check(!change.exception || updated.unresolvedException, "No unresolved coverage requirement");
   check(

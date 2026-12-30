@@ -1,4 +1,4 @@
-import { MIN_SAMPLES, outcomeIndex, outcomeRank } from "./outcomes.mjs";
+import { EFFORT_KEYS, MIN_SAMPLES, outcomeIndex, outcomeRank } from "./outcomes.mjs";
 
 // Proposes a delegate target from a raw orchestrator_capabilities result. It never dispatches,
 // and a proposal is not permission to start work or evidence of a review.
@@ -17,16 +17,6 @@ import { reviewIdentity } from "./grok.mjs";
 
 const ROLES = ["implementation", "review", "advisory"];
 const COMPLEXITIES = ["low", "medium", "high"];
-const EFFORT_KEYS = [
-  "reasoningEffort",
-  "effort",
-  "reasoning",
-  "variant",
-  "reasoning_effort",
-  "thinking_level",
-  "thought_level",
-  "thinking",
-];
 const LOW_CAPACITY = 0.1;
 const MAX_ALTERNATIVES = 3;
 

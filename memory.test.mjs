@@ -6,8 +6,9 @@ import { execFileSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { locked, memory, project } from "./teamlead-v2/files.mjs";
+import { hash, locked, memory, project } from "./teamlead-v2/files.mjs";
 import { memoryCommand } from "./teamlead-v2/memory.mjs";
+import { bindingId } from "./teamlead-v2/sessions.mjs";
 
 const query = { taskType: "export", version: "2", paths: ["src/export"], provider: "test" };
 const source = {
@@ -637,4 +638,938 @@ test("the supervision file contains only current session counts and cannot block
     "halt",
   );
   assert.equal(run("alpha", ["show"]).phase, "halt");
+});
+
+const correction = {
+  classification: "avoidable-correction",
+  caseIds: verification.caseIds,
+  lesson: "Keep the team column",
+};
+const covered = { fixedRevision, verification, resolved: true };
+const topic = { path: "topics/learned.md", revision: "new", reviewer: "Morgan" };
+const snapshot = (dir) =>
+  fs
+    .readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name))
+    .sort()
+    .map((name) => [name, fs.readFileSync(name, "utf8")]);
+
+test("a covered correction becomes a scoped candidate and reaches briefs only after review", (t) => {
+  const { p, record, update, command, file } = fixture(t);
+  const row = record(correction);
+  assert.deepEqual(command("candidates").candidates, []);
+  assert.match(command("candidates").excluded[0].reason, /no passing check/);
+  update(row, covered);
+  const before = snapshot(p.root);
+  const { candidates, checks } = command("candidates", { projectCaseIds: verification.caseIds });
+  assert.deepEqual(snapshot(p.root), before);
+  const [item] = candidates;
+  assert.equal(candidates.length, 1);
+  assert.equal(item.status, "needs-review");
+  assert.equal(item.value, correction.lesson);
+  assert.deepEqual(item.scope, query);
+  assert.deepEqual(item.caseIds, verification.caseIds);
+  assert.deepEqual(checks.caseIds, verification.caseIds);
+  assert.ok(fs.existsSync(join(p.root, item.evidence)));
+  assert.deepEqual(command("brief", query).lessons, []);
+  assert.throws(() => command("promote", { ...topic, id: item.id, reviewer: undefined }));
+  assert.throws(() => command("promote", { ...topic, id: item.id, value: "Edited" }), /fields/);
+  assert.throws(() => command("promote", { ...topic, id: "0".repeat(64) }), /changed candidate/);
+  assert.equal(fs.existsSync(file("topics")), false);
+  command("promote", { ...topic, id: item.id });
+  const [lesson] = command("brief", query).lessons;
+  assert.equal(lesson.value, item.value);
+  assert.equal(lesson.evidence, item.evidence);
+  assert.match(memory(p, "read", topic.path).content, /"verifiedBy":"Morgan"/);
+  assert.deepEqual(command("brief", { ...query, version: "3" }).lessons, []);
+  assert.deepEqual(command("candidates").candidates, []);
+  assert.equal(command("candidates").excluded[0].reason, "already published");
+});
+
+test("infrastructure, unknown causes, owner decisions and sparse defects produce no candidate", (t) => {
+  const { record, update, command } = fixture(t);
+  const classes = [
+    "infrastructure",
+    "unknown",
+    "flaky-check",
+    "approval",
+    "preference",
+    "new-requirement",
+    "missing-credential",
+    "false-alarm",
+  ];
+  for (const classification of classes)
+    record({ classification, attempt: classification, lesson: "Do not learn this" });
+  const single = record({ caseIds: verification.caseIds });
+  record({ sourceEvent: "reminder", caseIds: verification.caseIds });
+  update(record({ sourceEvent: "reminder", caseIds: verification.caseIds }), covered);
+  const sparse = command("candidates");
+  assert.deepEqual(sparse.candidates, []);
+  assert.deepEqual(
+    sparse.excluded.map((entry) => entry.reason),
+    [...classes, "single occurrence"],
+  );
+  assert.ok(sparse.excluded.at(-1).ids.includes(single.id));
+  const repeat = record({
+    attempt: "second",
+    sourceEvent: "owner-2",
+    caseIds: verification.caseIds,
+    paths: ["src/csv"],
+  });
+  assert.deepEqual(command("candidates").candidates, []);
+  update(repeat, { ...covered, diagnosis: "Fixture skipped CSV" });
+  const [item] = command("candidates").candidates;
+  assert.equal(item.occurrences, 2);
+  assert.equal(item.value, source.expected);
+  assert.deepEqual(item.scope.paths, ["src/csv", "src/export"]);
+  const other = record({ attempt: "third", version: "3", caseIds: verification.caseIds });
+  update(other, { ...covered, diagnosis: "New version" });
+  assert.equal(command("candidates").excluded.at(-1).reason, "single occurrence");
+});
+
+test("a recurrence withdraws the candidate and invalidates an earlier review", (t) => {
+  const { record, update, command } = fixture(t);
+  update(record(correction), covered);
+  const [first] = command("candidates").candidates;
+  const again = record({
+    ...correction,
+    attempt: "again",
+    sourceEvent: "owner-2",
+    provider: "other",
+  });
+  assert.equal(again.status, "reopened");
+  assert.deepEqual(command("candidates").candidates, []);
+  assert.throws(() => command("promote", { ...topic, id: first.id }), /changed candidate/);
+  update(again, { ...covered, diagnosis: "Check skipped CSV" });
+  const [next] = command("candidates").candidates;
+  assert.notEqual(next.id, first.id);
+  assert.equal(next.occurrences, 2);
+  assert.equal(next.scope.provider, undefined);
+  assert.throws(() => command("promote", { ...topic, id: first.id }), /changed candidate/);
+  command("promote", { ...topic, id: next.id });
+  assert.equal(command("brief", { ...query, provider: "third" }).lessons.length, 1);
+});
+
+test("contradictory candidates and lessons are held until a reviewer resolves them", (t) => {
+  const { p, record, update, command } = fixture(t);
+  update(record(correction), covered);
+  const other = record({ ...correction, attempt: "two", cause: "reversed", lesson: "Drop team" });
+  update(other, covered);
+  const listed = command("candidates").candidates;
+  assert.equal(listed.length, 2);
+  for (const item of listed) {
+    assert.equal(item.status, "conflicting");
+    assert.throws(() => command("promote", { ...topic, id: item.id }), /Conflicting/);
+  }
+  assert.deepEqual(listed[0].conflicts, [{ candidate: listed[1].id }]);
+  update(command("read", { id: other.id }), { classification: "new-requirement" });
+  const [item] = command("candidates").candidates;
+  assert.equal(item.status, "needs-review");
+  memory(
+    p,
+    "write",
+    "topics/old.md",
+    "new",
+    "<!-- tl:lesson " + JSON.stringify({ key: item.key, value: "Drop team" }) + " -->",
+  );
+  const [held] = command("candidates").candidates;
+  assert.deepEqual(held.conflicts, [{ path: "topics/old.md", line: 1 }]);
+  assert.throws(() => command("promote", { ...topic, id: held.id }), /Conflicting/);
+  assert.equal(memory(p, "read", "topics/old.md").content.includes("superseded"), false);
+});
+
+test("one cause with two explicit lessons needs a decision before either is published", (t) => {
+  const { record, update, command } = fixture(t);
+  const first = update(record(correction), covered);
+  const other = { attempt: "two", sourceEvent: "owner-2", lesson: "Drop team" };
+  update(record({ ...correction, ...other }), {
+    ...covered,
+    diagnosis: "Omitted",
+  });
+  assert.deepEqual(
+    command("candidates").candidates.map((item) => item.status),
+    ["conflicting", "conflicting"],
+  );
+  update(first, { lesson: "Drop team" });
+  assert.deepEqual(
+    command("candidates").candidates.map((item) => [item.value, item.status, item.occurrences]),
+    [["Drop team", "needs-review", 2]],
+  );
+});
+
+test("a retired lesson returns for review only after a newer covered occurrence", (t) => {
+  const { p, record, update, command } = fixture(t);
+  update(record(correction), covered);
+  const { revision } = command("promote", { ...topic, id: command("candidates").candidates[0].id });
+  command("retire", {
+    path: topic.path,
+    revision,
+    line: 1,
+    reviewer: "Morgan",
+    reason: "Requirement changed",
+  });
+  assert.deepEqual(command("candidates").candidates, []);
+  assert.equal(command("candidates").excluded[0].reason, "retired by review");
+  const history = memory(p, "read", topic.path).content;
+  update(record({ ...correction, attempt: "later" }), { ...covered, diagnosis: "Returned" });
+  assert.equal(command("candidates").candidates.length, 1);
+  assert.equal(memory(p, "read", topic.path).content, history);
+});
+
+test("candidates and outcomes omit observations, people and session identity", (t) => {
+  const { record, update, command, p } = fixture(t);
+  assert.throws(() => record({ ...correction, lesson: "user: raw transcript" }), /sanitized/);
+  assert.throws(() => record({ ...correction, lesson: "DB_PASS=synthetic" }), /sanitized/);
+  const row = record(correction);
+  assert.throws(() => update(row, { lesson: "assistant: raw transcript" }), /sanitized/);
+  update(row, covered);
+  assert.doesNotMatch(
+    JSON.stringify(command("candidates")),
+    /Missing team|Owner restored|Avery|Morgan|team\/one|owner-1/,
+  );
+  const other = fixture(t);
+  fs.cpSync(join(p.root, ".teamlead"), join(other.p.root, ".teamlead"), { recursive: true });
+  assert.throws(() => other.command("candidates"), /Cannot verify/);
+});
+
+test("the CLI derives reviewable lessons and model history from a completed assignment", (t) => {
+  const { p } = fixture(t);
+  const git = (...args) =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.org", ...args], {
+      cwd: p.root,
+      encoding: "utf8",
+    }).trim();
+  git("commit", "-q", "--allow-empty", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  const run = (args, input) =>
+    JSON.parse(
+      execFileSync(process.execPath, [join(import.meta.dirname, "teamlead-v2/tl.mjs"), ...args], {
+        env: { ...process.env, T3CODE_THREAD_ID: "alpha" },
+        cwd: p.root,
+        input: JSON.stringify(input ?? {}),
+        encoding: "utf8",
+        stdio: "pipe",
+      }),
+    );
+  const target = { providerInstanceId: "test", model: "demo", options: { effort: "high" } };
+  const catalog = {
+    providers: [
+      {
+        providerInstanceId: "test",
+        driverKind: "test",
+        canRunChildTask: true,
+        models: [{ id: "demo", options: [{ id: "effort", values: ["high"] }] }],
+      },
+      {
+        providerInstanceId: "second",
+        driverKind: "second",
+        canRunChildTask: true,
+        models: [{ id: "critic", options: [] }],
+      },
+    ],
+  };
+  const second = { providerInstanceId: "second", model: "critic", options: {} };
+  const binding = { environment: "one", project: p.root, lead: "alpha" };
+  let rev = 0;
+  let session;
+  const event = (op, fields) => {
+    const result = run(["event"], { ...binding, session, op, key: op, rev: rev++, ...fields });
+    session ??= run(["show"]).history[0].at;
+    return result;
+  };
+  event("init", { goal: "private goal" });
+  event("propose", {
+    catalog,
+    tasks: [
+      {
+        id: "export",
+        title: "private title",
+        role: "implementation",
+        scope: "src/export",
+        checks: "node --test",
+        base,
+        repository: p.root,
+        branch: git("branch", "--show-current"),
+        target,
+        why: "fit",
+      },
+      {
+        id: "verdict",
+        title: "private title",
+        role: "review",
+        scope: "src/export",
+        checks: "read the diff",
+        base,
+        repository: p.root,
+        branch: git("branch", "--show-current"),
+        target: second,
+        why: "fit",
+        deps: ["export"],
+      },
+    ],
+  });
+  event("approve", { proposal: "propose", reason: "Owner approved" });
+  event("reserve", {
+    key: "first",
+    id: "export",
+    base,
+    proposal: "propose",
+    target,
+    catalog,
+    strategy: "direct",
+    why: "fit",
+  });
+  event("launch", { id: "export", attempt: "first", proposal: "propose", catalog });
+  const { clientRequestId } = run(["show"]).tasks[0].attempts[0];
+  const { incidentSession } = run(["controls"]);
+  const derive = (input) => run(["memory", "incident", "outcomes"], input);
+  assert.deepEqual(derive().excluded, [
+    { session: incidentSession, task: "export", reason: "not settled" },
+  ]);
+  event("reconcile", {
+    id: "export",
+    attempt: "first",
+    source: "wake",
+    clientRequestId,
+    native: {
+      taskId: "task-1",
+      childThreadId: "child-1",
+      childRunId: "run-1",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+    },
+    commit: base,
+    result: "private result",
+    executedModel: "demo",
+    actualOptions: [{ id: "effort", value: "high" }],
+  });
+  const evidence = { id: "export", attempt: "first", commit: base };
+  event("check", { ...evidence, pass: true, proof: "tests" });
+  event("accept", { ...evidence, reason: "verified" });
+  const incident = { ...source, ...correction, session: incidentSession, attempt: "first" };
+  const reason = () => derive().excluded.find((item) => item.task === "export")?.reason;
+  assert.equal(reason(), "no current independent review");
+  event("reserve", {
+    key: "critique",
+    id: "verdict",
+    base,
+    proposal: "propose",
+    target: second,
+    catalog,
+    strategy: "read",
+    why: "fit",
+  });
+  event("launch", {
+    key: "launch-critique",
+    id: "verdict",
+    attempt: "critique",
+    proposal: "propose",
+    catalog,
+  });
+  event("reconcile", {
+    key: "reconcile-critique",
+    id: "verdict",
+    attempt: "critique",
+    source: "wake",
+    clientRequestId: run(["show"]).tasks[1].attempts[0].clientRequestId,
+    native: {
+      taskId: "task-2",
+      childThreadId: "child-2",
+      childRunId: "run-2",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+    },
+    commit: base,
+    result: "private verdict",
+    executedModel: "critic",
+    actualOptions: {},
+  });
+  event("review", {
+    ...evidence,
+    reviewer: "child-2",
+    reviewerAttempt: "critique",
+    reject: false,
+    findings: [],
+    proof: "private proof",
+  });
+  assert.equal(reason(), undefined);
+  const row = run(["memory", "incident", "record"], incident);
+  run(["memory", "incident", "record"], { ...incident, sourceEvent: "reminder" });
+  run(["memory", "incident", "record"], incident);
+  assert.deepEqual(derive().unlabeled, [{ session: incidentSession, task: "export" }]);
+  const labels = [{ session: incidentSession, task: "export", complexity: "high" }];
+  const { history, excluded, unlinkedIncidents } = derive({ labels });
+  assert.equal(history.length, 1);
+  const [{ id, ...outcome }] = history;
+  assert.match(id, /^[a-f0-9]{64}$/);
+  assert.deepEqual(outcome, {
+    verified: true,
+    role: "implementation",
+    complexity: "high",
+    providerInstanceId: "test",
+    model: "demo",
+    options: { effort: "high" },
+    outcome: "accepted",
+    corrections: 0,
+    avoidableInterventions: 1,
+    costUsd: null,
+  });
+  assert.deepEqual(unlinkedIncidents, []);
+  assert.deepEqual(excluded, [
+    { session: incidentSession, task: "verdict", reason: "no independent check of this role" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(history), /private|child-1|alpha/);
+  const selected = run(["select"], {
+    catalog,
+    role: "implementation",
+    complexity: "high",
+    history: [...history, ...history],
+  });
+  assert.equal(selected.stats.sampleSize, 1);
+  assert.equal(selected.stats.sufficient, false);
+  assert.equal(selected.stats.costUsd, null);
+  assert.equal(selected.stats.unpriced, 1);
+  run(["memory", "incident", "update"], {
+    id: row.id,
+    revision: row.revision,
+    reviewer: "Morgan",
+    reason: "Checked fixture",
+    ...covered,
+  });
+  assert.equal(run(["memory", "incident", "candidates"]).candidates.length, 0);
+});
+
+const retire = (command, revision, line = 1) =>
+  command("retire", {
+    path: topic.path,
+    revision,
+    line,
+    reviewer: "Morgan",
+    reason: "Requirement changed",
+  });
+
+test("changing the cause, tested revision or evidence of any occurrence voids an old approval", (t) => {
+  const { command, record, update } = fixture(t);
+  const first = update(record(correction), covered);
+  update(record({ ...correction, attempt: "two" }), { ...covered, diagnosis: "Skipped CSV" });
+  const current = () => command("candidates").candidates[0].id;
+  const seen = [current()];
+  const review = (changes) => {
+    update(command("read", { id: first.id }), changes);
+    const [old, next] = [seen.at(-1), current()];
+    assert.ok(!seen.includes(next));
+    seen.push(next);
+    assert.throws(() => command("promote", { ...topic, id: old }), /changed candidate/);
+  };
+  const other = "b".repeat(40);
+  review({ fixedRevision: other, verification: { ...verification, revision: other } });
+  review({ verification: { ...verification, revision: other, evidence: "runs/second" } });
+  review({ cause: "reworded", ...covered });
+  assert.equal(current(), seen.at(-1));
+  command("promote", { ...topic, id: seen.at(-1) });
+  assert.equal(command("brief", query).lessons.length, 1);
+});
+
+test("opposing expectations for one cause are held until a reviewer writes one lesson", (t) => {
+  const { command, record, update } = fixture(t);
+  const facts = { classification: "avoidable-correction", caseIds: verification.caseIds };
+  const first = update(record(facts), covered);
+  const other = { attempt: "two", sourceEvent: "owner-2", expected: "Remove team" };
+  const second = update(record({ ...facts, ...other }), {
+    ...covered,
+    diagnosis: "Skipped CSV",
+  });
+  const listed = () => command("candidates").candidates;
+  assert.deepEqual(
+    listed().map((item) => [item.value, item.status]),
+    [
+      ["Include team", "conflicting"],
+      ["Remove team", "conflicting"],
+    ],
+  );
+  for (const { id } of listed())
+    assert.throws(() => command("promote", { ...topic, id }), /Conflicting/);
+  // A lesson on one occurrence does not answer the opposite expectation of the other.
+  const written = update(first, { lesson: "Keep the team column" });
+  assert.equal(listed().length, 2);
+  assert.ok(listed().every((item) => item.status === "conflicting"));
+  update(second, { lesson: written.lesson });
+  assert.deepEqual(
+    listed().map((item) => [item.value, item.status, item.occurrences]),
+    [["Keep the team column", "needs-review", 2]],
+  );
+});
+
+test("matching expectations share the lesson written for one of them", (t) => {
+  const { command, record, update } = fixture(t);
+  update(record({ ...correction, lesson: undefined }), covered);
+  update(record({ ...correction, attempt: "two" }), { ...covered, diagnosis: "Skipped CSV" });
+  assert.deepEqual(
+    command("candidates").candidates.map((item) => [item.value, item.status]),
+    [[correction.lesson, "needs-review"]],
+  );
+});
+
+test("the same words under another key neither publish a candidate nor settle its conflict", (t) => {
+  const { command, record, update } = fixture(t);
+  const listed = () => command("candidates").candidates;
+  const { revision } = command("lesson", { ...lesson, key: "other", value: "Include team" });
+  const facts = { classification: "avoidable-correction", caseIds: verification.caseIds };
+  update(record(facts), covered);
+  assert.deepEqual(
+    listed().map((item) => [item.value, item.status]),
+    [["Include team", "needs-review"]],
+  );
+  const opposite = { attempt: "two", sourceEvent: "owner-2", expected: "Remove team" };
+  update(record({ ...facts, ...opposite }), { ...covered, diagnosis: "Skipped CSV" });
+  assert.deepEqual(
+    listed().map((item) => [item.value, item.status, item.conflicts.length]),
+    [
+      ["Include team", "conflicting", 1],
+      ["Remove team", "conflicting", 1],
+    ],
+  );
+  for (const { id } of listed())
+    assert.throws(() => command("promote", { ...topic, id }), /Conflicting/);
+  // Under the candidate's own key the lesson is published, and the opposite stays held.
+  const { key } = listed()[0];
+  command("lesson", { ...lesson, revision, key, value: "Include team" });
+  assert.deepEqual(
+    listed().map((item) => [item.value, item.status]),
+    [["Remove team", "conflicting"]],
+  );
+  assert.ok(command("candidates").excluded.some((entry) => entry.reason === "already published"));
+  // A lesson for another version does not publish this one.
+  const other = fixture(t);
+  other.update(other.record(facts), covered);
+  other.command("lesson", {
+    ...lesson,
+    key,
+    value: "Include team",
+    scope: { ...query, version: "3" },
+  });
+  assert.equal(other.command("candidates").candidates[0].status, "needs-review");
+});
+
+// A board with one retried assignment and one that reuses an identifier.
+const boardAt = "2026-01-02T03:04:05.678Z";
+function boardFixture(t, name = "board.json") {
+  const tools = fixture(t);
+  const binding = { environment: "local", project: "repo", lead: "lead" };
+  const id = bindingId(binding);
+  const run = (key) => ({ key, taskId: key + "-task", runId: key + "-native" });
+  const attempts = [
+    { ...run("a-run"), followups: [{ taskId: "a+2-task", runId: "a+2-native" }] },
+    run("a-again"),
+  ];
+  const tasks = [
+    { id: "a", attempts },
+    { id: "b", attempts: [{ ...run("b-run"), taskId: "a-run" }] },
+    { id: "c", attempts: [run("c-run")] },
+  ];
+  const file = join(tools.p.root, ".teamlead/v2/sessions", id, name);
+  fs.mkdirSync(join(file, ".."), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ ...binding, history: [{ at: boardAt }], tasks }));
+  const facts = { session: id + "/" + boardAt, caseIds: verification.caseIds };
+  const record = (attempt, changes) => tools.record({ ...facts, attempt, ...changes });
+  const counts = () => tools.command("list").map((row) => row.independentOccurrences);
+  return { ...tools, record, counts };
+}
+
+test("one source event under a reservation and its native IDs is one occurrence", (t) => {
+  const archive = "history/" + boardAt.replaceAll(":", "-") + ".json";
+  for (const name of ["board.json", archive]) {
+    const { command, record, update, counts } = boardFixture(t, name);
+    record("c-run");
+    record("c-run-native");
+    const last = record("c-run-task");
+    assert.deepEqual([last.status, last.coverageRequired], ["new", false]);
+    assert.deepEqual(counts(), [1, 1, 1]);
+    update(last, covered);
+    assert.deepEqual(command("candidates").candidates, []);
+    assert.equal(command("candidates").excluded[0].reason, "single occurrence");
+    // Another delivery of the same event after the fix is not a missed regression.
+    assert.equal(record("c-run", { evidence: source.evidence }).duplicate, true);
+    // The board proves these are other attempts, so the shared event counts for each.
+    record("a-again-task");
+    assert.deepEqual(counts(), [2, 2, 2, 2]);
+    update(record("a+2-task"), { ...covered, diagnosis: "Skipped CSV" });
+    assert.deepEqual(counts(), [3, 3, 3, 3, 3]);
+    assert.equal(command("candidates").candidates[0].occurrences, 3);
+  }
+});
+
+test("a late alias of a covered event is not a recurrence but a new event is", (t) => {
+  const { record, update } = boardFixture(t);
+  update(record("c-run"), covered);
+  const alias = record("c-run-task");
+  assert.deepEqual([alias.status, alias.independentOccurrences], ["new", 1]);
+  assert.equal(record("c-run-native", { sourceEvent: "owner-2" }).status, "reopened");
+  assert.equal(record("a-again").status, "reopened");
+});
+
+test("an identifier no board can place never adds a lesson occurrence or drops coverage", (t) => {
+  // Two attempts use a-run, so it names neither of them.
+  const { command, record, update, counts } = boardFixture(t);
+  record("c-run");
+  update(record("a-run"), covered);
+  assert.deepEqual(counts(), [2, 2]);
+  assert.equal(command("candidates").excluded[0].reason, "single occurrence");
+  // An unknown alias cannot join two attempts that the board tells apart.
+  update(record("a-again"), { ...covered, diagnosis: "Skipped CSV" });
+  assert.equal(command("candidates").candidates[0].occurrences, 2);
+
+  const missing = fixture(t);
+  missing.record({ attempt: "a-run", caseIds: verification.caseIds });
+  missing.update(missing.record({ attempt: "native", caseIds: verification.caseIds }), covered);
+  assert.deepEqual(missing.command("candidates").candidates, []);
+  const facts = { caseIds: verification.caseIds, sourceEvent: "owner-2" };
+  missing.update(missing.record({ attempt: "later", ...facts }), {
+    ...covered,
+    diagnosis: "Skipped CSV",
+  });
+  assert.equal(missing.command("candidates").candidates[0].occurrences, 2);
+  // The same event name in another session is another event.
+  const apart = fixture(t);
+  apart.record({ caseIds: verification.caseIds });
+  apart.update(apart.record({ session: "team/two", caseIds: verification.caseIds }), covered);
+  assert.equal(apart.command("candidates").candidates[0].occurrences, 2);
+});
+
+// One instant as Core writes it and as other tools or people write it.
+const sameInstant = [
+  boardAt,
+  boardAt.replace("Z", "+00:00"),
+  boardAt.replace("Z", "-00:00"),
+  boardAt.replace("Z", "+0000"),
+  boardAt.replace("Z", "+00"),
+  boardAt.replace("678Z", "678000Z"),
+  boardAt.toLowerCase(),
+  boardAt.replace("T", " "),
+  "2026-01-02T05:04:05.678+02:00",
+  "2026-01-01T22:04:05.678-05:00",
+  "2026-01-02T08:34:05,678+05:30",
+];
+
+// The incident commands as an agent runs them, in a separate process with no user settings.
+function cli(p) {
+  return (action, input = {}) =>
+    JSON.parse(
+      execFileSync(
+        process.execPath,
+        [join(import.meta.dirname, "teamlead-v2/tl.mjs"), "memory", "incident", action],
+        {
+          cwd: p.root,
+          env: { PATH: process.env.PATH, HOME: p.root },
+          input: JSON.stringify(input),
+          encoding: "utf8",
+          stdio: "pipe",
+        },
+      ),
+    );
+}
+
+// Save an incident as an earlier version did, under the session name as delivered.
+function store({ command, record, file }, changes, links) {
+  const row = record("c-run", { ...changes, sourceEvent: "placeholder" });
+  const { source } = command("read", { id: row.id });
+  Object.assign(source, { sourceEvent: "owner-1" }, changes);
+  const path = file("incidents/" + row.id + ".json");
+  const { protections, ...data } = JSON.parse(fs.readFileSync(path, "utf8"));
+  const id = hash(
+    JSON.stringify([data.project, source.session, source.attempt, source.sourceEvent]),
+  );
+  fs.rmSync(path);
+  fs.writeFileSync(
+    file("incidents/" + id + ".json"),
+    JSON.stringify({ ...data, id, source, ...(links && { protections: links }) }),
+    { mode: 0o600 },
+  );
+  return command("list").find((item) => item.id === id);
+}
+
+test("the CLI counts one event once however its session start is written", (t) => {
+  const orders = [
+    [sameInstant[0], sameInstant[1]],
+    [sameInstant[1], sameInstant[0]],
+    [sameInstant[8], sameInstant[9]],
+  ];
+  for (const [first, second] of orders) {
+    const { p, record } = boardFixture(t);
+    const run = cli(p);
+    const binding = record("placeholder", { classification: "approval" }).session.split("/")[0];
+    const facts = { ...source, attempt: "c-run", caseIds: verification.caseIds };
+    const deliver = (at, changes) =>
+      run("record", { ...facts, session: binding + "/" + at, ...changes });
+    const review = ({ id, revision }) =>
+      run("update", { id, revision, reviewer: "Morgan", reason: "Verified", ...covered });
+    const row = deliver(first);
+    assert.equal(row.duplicate, false);
+    review(row);
+    const again = deliver(second);
+    assert.deepEqual(
+      [again.duplicate, again.id, again.independentOccurrences, again.status],
+      [true, row.id, 1, "resolved"],
+    );
+    assert.equal(run("list").length, 2);
+    const { candidates, excluded } = run("candidates");
+    assert.deepEqual(candidates, []);
+    assert.equal(excluded.at(-1).reason, "single occurrence");
+    // The first delivery stays as written. Its row names the session as Core does.
+    const read = run("read", { id: row.id });
+    assert.equal(read.source.session, binding + "/" + first);
+    assert.equal(read.session, binding + "/" + boardAt);
+    assert.throws(() => deliver(second, { observed: "changed" }), /Conflicting source/);
+    // A new attempt with its own event is a recurrence and still reaches a lesson.
+    const later = deliver(second, { attempt: "a-again", sourceEvent: "owner-2" });
+    assert.equal(later.status, "reopened");
+    const { id, revision } = later;
+    run("update", {
+      ...{ id, revision, reviewer: "Morgan", reason: "Verified" },
+      ...{ ...covered, diagnosis: "Skipped CSV" },
+    });
+    const [item] = run("candidates").candidates;
+    assert.deepEqual([item.status, item.occurrences], ["needs-review", 2]);
+    assert.ok(run("promote", { ...topic, id: item.id }).revision);
+  }
+});
+
+test("every complete spelling of one session start is one session", (t) => {
+  const { command, record, counts } = boardFixture(t);
+  const { id, session } = record("c-run");
+  const [binding] = session.split("/");
+  for (const name of [binding, binding.toUpperCase()])
+    for (const at of sameInstant) {
+      const row = record("c-run", { session: name + "/" + at });
+      assert.deepEqual([row.duplicate, row.id], [true, id], at);
+    }
+  // A reservation and native IDs are still one attempt when each names the session its way.
+  record("c-run-native", { session: binding + "/" + sameInstant[1] });
+  record("c-run-task", { session: binding + "/" + sameInstant[8] });
+  assert.deepEqual(counts(), [1, 1, 1]);
+  assert.deepEqual([...new Set(command("list").map((row) => row.session))], [session]);
+  record("a-again-task", { session: binding + "/" + sameInstant[9] });
+  assert.deepEqual(counts(), [2, 2, 2, 2]);
+});
+
+test("different instants, leads and incomplete session names stay separate", (t) => {
+  const { command, record, update } = boardFixture(t);
+  const [binding] = record("c-run").session.split("/");
+  const names = [
+    // The same clock reading in another zone, the next millisecond and another lead.
+    binding + "/" + boardAt.replace("Z", "+01:00"),
+    binding + "/" + boardAt.replace("Z", "-01:00"),
+    binding + "/" + boardAt.replace("678", "679"),
+    "f".repeat(64) + "/" + boardAt,
+    // Names that do not prove which session they mean.
+    binding,
+    binding + "/" + boardAt.slice(0, -1),
+    binding + "/" + boardAt.slice(0, 16) + "Z",
+    binding + "/" + boardAt.replace("678Z", "678001Z"),
+    binding + "/" + boardAt.replaceAll(":", "-"),
+    binding + "/" + boardAt.replace("Z", "+24:00"),
+    binding + "/" + boardAt.replace("Z", " UTC"),
+    binding + "/" + boardAt + "/1",
+    binding + "/" + Date.parse(boardAt),
+    binding.slice(1) + "/" + boardAt,
+    boardAt,
+    boardAt.replace("Z", "+00:00"),
+    "team/" + boardAt,
+    "team/" + boardAt.replace("Z", "+00:00"),
+    // An impossible date is not the day that a parser would move it to.
+    binding + "/2026-03-02T03:04:05.678Z",
+    binding + "/2026-02-30T03:04:05.678Z",
+    binding + "/2026-01-04T00:00:00.000Z",
+    binding + "/2026-01-03T24:00:00.000Z",
+  ];
+  let last;
+  for (const session of names) {
+    last = record("c-run", { session });
+    assert.equal(last.duplicate, false, session);
+    assert.equal(command("read", { id: last.id }).source.session, session);
+  }
+  assert.equal(new Set(command("list").map((row) => row.session)).size, names.length + 1);
+  assert.equal(last.independentOccurrences, names.length + 1);
+  update(last, covered);
+  assert.equal(command("candidates").candidates[0].occurrences, names.length + 1);
+});
+
+test("records stored under two spellings of one session count once and stay readable", (t) => {
+  for (const [first, second] of [
+    [sameInstant[0], sameInstant[1]],
+    [sameInstant[9], sameInstant[0]],
+  ])
+    for (const attempt of ["c-run", "c-run-native"]) {
+      const tools = boardFixture(t);
+      const { command, record, update, counts, file } = tools;
+      const [binding] = record("c-run", { classification: "approval" }).session.split("/");
+      fs.rmSync(file("incidents"), { recursive: true });
+      const one = update(store(tools, { session: binding + "/" + first }), covered);
+      const links = [{ id: one.id, group: one.group, caseIds: one.caseIds }];
+      const stale = { session: binding + "/" + second, attempt };
+      const two = store(tools, stale, links);
+      assert.notEqual(two.id, one.id);
+      const bytes = () =>
+        [one, two].map(({ id }) => fs.readFileSync(file("incidents/" + id + ".json"), "utf8"));
+      const before = bytes();
+      assert.equal(two.status, "new");
+      assert.deepEqual([two.reopened, two.missedCaseIds], [undefined, undefined]);
+      assert.deepEqual(counts(), [1, 1]);
+      // Each stored name still finds its own record, and a third spelling adds none.
+      for (const [name, at] of [
+        ["c-run", first],
+        [attempt, second],
+      ])
+        assert.equal(record(name, { session: binding + "/" + at }).duplicate, true);
+      assert.equal(record("c-run", { session: binding + "/" + sameInstant[8] }).id, one.id);
+      assert.deepEqual(bytes(), before);
+      update(two, covered);
+      assert.deepEqual(command("candidates").candidates, []);
+      assert.equal(command("candidates").excluded[0].reason, "single occurrence");
+      const next = record("a-again", { sourceEvent: "owner-2" });
+      assert.deepEqual([next.status, next.independentOccurrences], ["reopened", 2]);
+    }
+});
+
+test("a stored second spelling keeps the regression that its first delivery missed", (t) => {
+  const tools = boardFixture(t);
+  const { record, update } = tools;
+  const old = update(record("a-again", { sourceEvent: "owner-0" }), covered);
+  const one = record("c-run");
+  assert.equal(one.reopenedFrom, old.id);
+  update(one, { ...covered, diagnosis: "Skipped CSV" });
+  const links = [{ id: one.id, group: one.group, caseIds: one.caseIds }];
+  const session = one.session.replace("Z", "+00:00");
+  const two = store(tools, { session }, links);
+  assert.deepEqual([two.reopenedFrom, two.independentOccurrences], [old.id, 2]);
+});
+
+test("a retirement with a missing or altered incident link cannot hide a recurrence", (t) => {
+  const { p, command, record, update } = fixture(t);
+  update(record(correction), covered);
+  const [item] = command("candidates").candidates;
+  const { revision } = command("promote", { ...topic, id: item.id });
+  retire(command, revision);
+  const { content } = memory(p, "read", topic.path);
+  const cite = (evidence) => {
+    const { revision } = memory(p, "read", topic.path);
+    memory(p, "write", topic.path, revision, content.replace(item.evidence, evidence));
+    return command("candidates").candidates.map((entry) => entry.status);
+  };
+  const unrelated = record({ ...correction, attempt: "other", component: "importer" });
+  const id = item.evidence.match(/[0-9a-f]{64}/)[0];
+  const altered = [
+    item.evidence.replace(id, "e".repeat(64)),
+    item.evidence.replace(id, id.slice(0, 20)),
+    item.evidence.replace(id, id.toUpperCase()),
+    item.evidence.replace(id, unrelated.id),
+    item.evidence.slice(0, -5),
+    item.evidence + "#L1",
+    ".teamlead/memory/incidents/",
+    "incidents/" + id + ".json",
+  ];
+  const manual = ["checks/export#1", "docs/incidents/export.md"];
+  // Intact and manual evidence both keep the decision while nothing new has happened.
+  for (const evidence of [item.evidence, ...manual]) assert.deepEqual(cite(evidence), [], evidence);
+  for (const evidence of altered) assert.deepEqual(cite(evidence), ["needs-review"], evidence);
+  update(record({ ...correction, attempt: "later" }), { ...covered, diagnosis: "Returned" });
+  for (const evidence of [item.evidence, ...altered])
+    assert.deepEqual(cite(evidence), ["needs-review"], evidence);
+  for (const evidence of manual) assert.deepEqual(cite(evidence), [], evidence);
+});
+
+test("a path given as a provider or model never reaches incident summaries", (t) => {
+  const { command, record, update, file } = fixture(t);
+  const paths = ["C:/Users/Synthetic/work", "org/../private", "org//model", "./model", "D:work"];
+  for (const value of paths) {
+    assert.throws(() => record({ provider: value }), /provider ID, not a path/);
+    assert.throws(() => record({ model: value }), /model ID, not a path/);
+    assert.throws(() => command("brief", { ...query, provider: value }), /not a path/);
+    const scope = { ...query, provider: value };
+    assert.throws(() => command("lesson", { ...lesson, scope }), /not a path/);
+  }
+  assert.deepEqual(command("list"), []);
+  const routes = ["org/model", "openrouter/org/model:free", "vertex/gemini-2.5-pro@001"];
+  for (const [index, model] of routes.entries()) {
+    const facts = { provider: "openrouter/org", model, attempt: "run" + index, cause: "c" + index };
+    const row = record({ ...correction, ...facts });
+    assert.deepEqual([row.provider, row.model], ["openrouter/org", model]);
+    update(row, covered);
+  }
+  const { candidates } = command("candidates");
+  assert.deepEqual(
+    candidates.map((item) => item.scope.provider),
+    Array(3).fill("openrouter/org"),
+  );
+  // A record from an earlier version stays readable without its path.
+  const old = record({ ...correction, attempt: "older", cause: "older" });
+  update(old, covered);
+  const stored = file("incidents/" + old.id + ".json");
+  const data = JSON.parse(fs.readFileSync(stored, "utf8"));
+  Object.assign(data.source, { provider: paths[0], model: paths[1] });
+  fs.writeFileSync(stored, JSON.stringify(data));
+  const row = command("read", { id: old.id });
+  assert.deepEqual(row.withheld, ["provider", "model"]);
+  const views = [row, command("list"), command("candidates"), command("brief", query)];
+  assert.doesNotMatch(JSON.stringify(views), /Synthetic|private/);
+  assert.equal(command("candidates").candidates.length, 3);
+  assert.ok(command("brief", query).incidents.length || command("brief", query).selected.length);
+  assert.match(command("candidates").excluded.at(-1).reason, /local path/);
+});
+
+test("only a visible, valid retirement of this project's lesson suppresses a candidate", (t) => {
+  const { p, command, record, update } = fixture(t);
+  update(record(correction), covered);
+  const [item] = command("candidates").candidates;
+  const { revision } = command("promote", { ...topic, id: item.id });
+  retire(command, revision);
+  assert.equal(command("candidates").excluded[0].reason, "retired by review");
+  const retired = memory(p, "read", topic.path).content.trim();
+  const rule = JSON.parse(retired.slice("<!-- tl:lesson ".length, -" -->".length));
+  const encode = (changes, retirement) =>
+    "<!-- tl:lesson " +
+    JSON.stringify({ ...rule, ...changes, retirement: { ...rule.retirement, ...retirement } }) +
+    " -->";
+  const content = (text) => {
+    const { revision } = memory(p, "read", topic.path);
+    memory(p, "write", topic.path, revision, text + "\n");
+    return command("candidates").candidates.length;
+  };
+  const scoped = (changes) => encode({ scope: { ...rule.scope, ...changes } });
+  for (const text of [
+    "```html\n" + retired + "\n```",
+    "~~~~\n" + retired + "\n~~~\n" + retired + "\n~~~~",
+    "Example:\n\n    " + retired,
+    "> " + retired,
+    "- ```html\n  " + retired + "\n  ```",
+    "1. - ~~~\n  " + retired + "\n  ~~~",
+    "<!-- Old example\n" + retired,
+    encode({ project: "0".repeat(64) }),
+    encode({ project: undefined }),
+    encode({ key: "other/behavior" }),
+    encode({ verifiedBy: undefined }),
+    encode({ evidence: "/etc/hosts" }),
+    "<!-- tl:lesson " + JSON.stringify({ ...rule, retirement: undefined }) + " -->",
+    encode({ note: "extra" }),
+    encode({}, { reviewer: undefined }),
+    encode({}, { reason: "" }),
+    encode({}, { at: "yesterday" }),
+    scoped({ version: "3" }),
+    scoped({ provider: "other" }),
+    scoped({ paths: ["src/export/csv"] }),
+    encode({ scope: undefined }),
+  ])
+    assert.equal(content(text), 1, text);
+  for (const text of [
+    retired,
+    "```html\nexample\n```\n" + retired,
+    "- ```html\n  example\n  ```\n" + retired,
+    scoped({ paths: ["src"], provider: undefined }),
+  ])
+    assert.equal(content(text), 0, text);
+  update(record({ ...correction, attempt: "later" }), { ...covered, diagnosis: "Returned" });
+  assert.equal(command("candidates").candidates.length, 1);
 });

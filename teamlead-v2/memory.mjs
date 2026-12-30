@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { isAbsolute } from "node:path";
 import {
   atomic,
   hash,
@@ -10,11 +12,26 @@ import {
 } from "./files.mjs";
 import { selectCases } from "./cases.mjs";
 import { memoryHealth, overlap } from "./health.mjs";
-import { caseList, fields, incidents, projectId, reference, scope, summary } from "./incidents.mjs";
+import {
+  attemptResolver,
+  caseList,
+  fields,
+  evidenceFor,
+  incidents,
+  lessonCandidates,
+  pathLike,
+  projectId,
+  reference,
+  scope,
+  summary,
+} from "./incidents.mjs";
+import { deriveOutcomes } from "./outcomes.mjs";
+import { bindingId, sessionFile, sessions } from "./sessions.mjs";
 
 function validateScope(input) {
   fields(input, ["taskType", "version", "paths", "provider"]);
   scope(input);
+  check(input.provider === undefined || !pathLike(input.provider), "Use a provider ID, not a path");
 }
 
 function validateLesson(p, rule) {
@@ -42,13 +59,199 @@ function validateLesson(p, rule) {
   check(Number.isFinite(Date.parse(rule.verifiedAt)), "Missing verification date");
 }
 
-function activeLessons(p) {
-  const notes = memory(p, "list")
+function lessonNotes(p) {
+  return memory(p, "list")
     .filter((path) => path === "MEMORY.md" || path.startsWith("topics/"))
     .map((path) => memory(p, "read", path));
+}
+
+function activeLessons(p, notes = lessonNotes(p)) {
   const active = [];
   memoryHealth(notes, (rule, location) => active.push({ rule, ...location }));
   return active;
+}
+
+// Memory health skips retired rules. Show it each declaration as active, one note at a
+// time, so the same Markdown rules decide which are real. An indented line is an example,
+// and so is a fence that opens inside a list item.
+function retiredLessons(p, notes) {
+  const retired = [];
+  for (const { path, content } of notes) {
+    if (!content) continue;
+    const found = new Map();
+    const lines = content.split("\n").map((raw, index) => {
+      const text = raw.replace(/^\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)+(?=`{3}|~{3})/, "");
+      const json = text.match(/^ {0,3}<!--\s*tl:lesson\b(.*)-->\s*$/)?.[1];
+      if (!json) return text;
+      try {
+        const rule = JSON.parse(json);
+        if (rule?.status !== "superseded") return text;
+        found.set(index + 1, rule);
+        return marker({ ...rule, status: "active" });
+      } catch {
+        // Memory health reports malformed declarations with their location.
+        return text;
+      }
+    });
+    memoryHealth([{ path, content: lines.join("\n") }], (_, { line }) => {
+      const rule = found.get(line);
+      if (rule && validRetirement(p, rule)) retired.push(rule);
+    });
+  }
+  return retired;
+}
+
+// A copied, edited or foreign declaration is not a decision about this project's lesson.
+function validRetirement(p, { retirement, ...rule }) {
+  try {
+    validateLesson(p, { ...rule, status: "active" });
+    fields(retirement, ["line", "reviewer", "reason", "at"]);
+    summary(retirement.reviewer, 100);
+    summary(retirement.reason);
+    return (
+      Number.isSafeInteger(retirement.line) &&
+      retirement.line > 0 &&
+      Number.isFinite(Date.parse(retirement.at))
+    );
+  } catch {
+    return false;
+  }
+}
+
+// A lesson published by hand can cite any local check. A citation shaped like an incident
+// record must still find the incident that produced the lesson.
+const citesIncident = (evidence) =>
+  /memory\/incidents(?:\/|$)|(?:^|\/)[a-f0-9]{64}(?:\.json)?(?:#.*)?$/i.test(evidence);
+const within = (path, parent) =>
+  parent === "." || (path + "/").startsWith(parent.replace(/\/$/, "") + "/");
+const covers = (rule, item) =>
+  rule.scope.taskType === item.scope.taskType &&
+  rule.scope.version === item.scope.version &&
+  (!rule.scope.provider || rule.scope.provider === item.scope.provider) &&
+  item.scope.paths.every((path) => rule.scope.paths.some((parent) => within(path, parent)));
+
+// Read-only review queue. A candidate is not a lesson: briefs never include it.
+function candidates(p, input, rows) {
+  fields(input, ["projectCaseIds"]);
+  const notes = lessonNotes(p);
+  const active = activeLessons(p, notes);
+  const retired = retiredLessons(p, notes);
+  const { candidates: derived, excluded } = lessonCandidates(rows, attemptResolver(p));
+  const verified = active.filter(({ rule }) => {
+    try {
+      validateLesson(p, rule);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const open = derived.filter((item) => {
+    // The same words under another key are a different rule. They answer neither this
+    // candidate nor one that contradicts it.
+    const states = (rule) =>
+      rule.key === item.key && rule.value === item.value && covers(rule, item);
+    const published = verified.some(({ rule }) => states(rule));
+    // Only an occurrence recorded after the retired evidence can reopen a rule. One
+    // published from another source has no recorded order, so it stays retired. A missing
+    // or unrelated incident leaves the order unknown, so the candidate returns for review.
+    const position = (evidence) => rows.findIndex(({ id }) => evidence === evidenceFor(id));
+    const latest = position(item.evidence);
+    const seen = ({ evidence }) => {
+      const at = position(evidence);
+      if (at === -1) return !citesIncident(evidence);
+      const related = ["component", "behavior", "taskType", "version"].every(
+        (k) => rows[at][k] === rows[latest][k],
+      );
+      return related && at >= latest;
+    };
+    const withdrawn = retired.some((rule) => states(rule) && seen(rule));
+    if (published || withdrawn)
+      excluded.push({
+        ids: item.incidents,
+        reason: published ? "already published" : "retired by review",
+      });
+    return !published && !withdrawn;
+  });
+  const contradicts = (item, other) =>
+    other.key === item.key && other.value !== item.value && overlap(other.scope, item.scope);
+  const listed = open.map((item) => {
+    const conflicts = [
+      ...open.filter((other) => contradicts(item, other)).map(({ id }) => ({ candidate: id })),
+      ...active
+        .filter(({ rule }) => contradicts(item, rule))
+        .map(({ path, line }) => ({ path, line })),
+    ];
+    return { ...item, status: conflicts.length ? "conflicting" : "needs-review", conflicts };
+  });
+  return {
+    advisoryOnly: true,
+    candidates: listed,
+    checks: selectCases(listed, input.projectCaseIds),
+    excluded,
+  };
+}
+
+// The reviewer approves one exact candidate. New evidence or a later review of any
+// contributing incident changes its id, so an old approval cannot publish it.
+function promote(p, input) {
+  fields(input, ["id", "path", "revision", "reviewer"]);
+  summary(input.reviewer, 100);
+  const item = candidates(p, {}, incidents(p, "list")).candidates.find(({ id }) => id === input.id);
+  check(item, "Unknown or changed candidate. List candidates and review again.");
+  check(!item.conflicts.length, "Conflicting candidate. Review the incidents or the prior lesson.");
+  const { key, value, scope, evidence, caseIds } = item;
+  return publish(p, "lesson", {
+    path: input.path,
+    revision: input.revision,
+    key,
+    value,
+    scope,
+    evidence,
+    caseIds,
+    verifiedBy: input.reviewer,
+  });
+}
+
+// History rows for selection, derived from this project's boards. Nothing is saved.
+function outcomes(p, input, rows) {
+  fields(input, ["labels"]);
+  const boards = [];
+  const unavailable = [];
+  // Other known sessions. An incident that names one of these is not about a current board.
+  const others = [];
+  const skip = (id) => {
+    unavailable.push(id);
+    others.push(id);
+  };
+  for (const { id, state } of sessions(p.root, undefined, skip)) {
+    const session = bindingId(state) + "/" + state.history[0].at;
+    others.push(...archivedStarts(p, id).map((at) => bindingId(state) + "/" + at));
+    if (isAbsolute(state.project) && !sameDirectory(state.project, p.root)) {
+      unavailable.push(id);
+      others.push(session);
+    } else boards.push({ session, state });
+  }
+  return { advisoryOnly: true, ...deriveOutcomes(boards, rows, input.labels, others), unavailable };
+}
+
+// A new session of one lead archives the previous board under its start time.
+function archivedStarts(p, id) {
+  try {
+    return fs.readdirSync(sessionFile(p.root, id, "history")).flatMap((name) => {
+      const found = name.match(/^([\d-]{10}T\d\d)-(\d\d)-(\d\d\.\d{3}Z)\.json$/);
+      return found ? [found.slice(1).join(":")] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function sameDirectory(path, root) {
+  try {
+    return fs.realpathSync(path) === fs.realpathSync(root);
+  } catch {
+    return false;
+  }
 }
 
 const marker = (rule) => "<!-- tl:lesson " + JSON.stringify(rule) + " -->";
@@ -279,6 +482,9 @@ export function memoryCommand(p, action, input = {}, afterWrite) {
   return locked(p, () => {
     if (action === "lesson" || action === "retire") return publish(p, action, input);
     if (action === "brief") return brief(p, input, incidents(p, "list"));
+    if (action === "candidates") return candidates(p, input, incidents(p, "list"));
+    if (action === "promote") return promote(p, input);
+    if (action === "outcomes") return outcomes(p, input, incidents(p, "list"));
     if (action === "status") return incidentStatus(incidents(p, "list"));
     const result = incidents(p, action, input);
     if (action === "record" || action === "update") afterWrite?.(p);
