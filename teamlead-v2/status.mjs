@@ -42,7 +42,9 @@
 // Integration seams. Status runs the core's own rules on scratch copies, so changes to
 // them carry over without an edit here:
 //   policy.apply                    attempt states, run outcomes and mandatory assessments,
-//                                   for observe, reconcile and review (replay)
+//                                   for observe, reconcile, review and dispute (replay)
+//   integration.integrationStatus   the gate, and its optional disposition of structured
+//                                   review evidence. Without one, reviews.evidence is null
 //   proposal.authorizeReservation   the proposal check (proposalBlocker)
 //   scheduling.readiness            the limit on repeated failures (retriesExhausted)
 // The replay relies on three details: reconcile stores outcome.key as the event key, sets
@@ -117,6 +119,8 @@ const notable = new Set([
   "assess",
   "resolve",
   "accept",
+  "answer",
+  "dispute",
   "approve-landing",
   "delivery",
   "pause",
@@ -467,6 +471,8 @@ function proposalBlocker(board, raw, action) {
       { ...board, phase: "open", tasks: [{ ...raw, state }] },
       {
         id: raw.id,
+        // Approved limits are bound to the session.
+        session: board.history[0].at,
         proposal: board.proposal.key,
         attempt: raw.attempts?.at(-1)?.key,
         base: assignment?.base,
@@ -557,15 +563,20 @@ function describe(board, raw, t, approved) {
     e.commit === t.commit &&
     (a?.resultRev == null || e.rev > a.resultRev);
   const checkEvent = t.checks.findLast(currentEvent);
+  // A core with structured review evidence reports it as counts and finding IDs. The IDs are
+  // written by reviewers, so only the counts leave the board.
+  const evidence = gate?.disposition;
   const checks = !Array.isArray(raw.checks)
     ? UNKNOWN
-    : checkEvent
-      ? typeof checkEvent.pass === "boolean"
-        ? checkEvent.pass
-          ? "passed"
-          : "failed"
-        : UNKNOWN
-      : "none";
+    : evidence?.check === "unavailable"
+      ? "unavailable"
+      : checkEvent
+        ? typeof checkEvent.pass === "boolean"
+          ? checkEvent.pass
+            ? "passed"
+            : "failed"
+          : UNKNOWN
+        : "none";
   const reviewed = Array.isArray(raw.reviews) && gate;
   // A review without a clear verdict cannot count as clean, advisory or rejected.
   const clear = reviewed && raw.reviews.every((r) => typeof r?.reject === "boolean");
@@ -579,11 +590,13 @@ function describe(board, raw, t, approved) {
       ? "rejected"
       : !clear
         ? UNKNOWN
-        : gate.review
-          ? "verified"
-          : t.reviews.some((r) => currentEvent(r) && !t.resolved.includes(r.key))
-            ? "advisory"
-            : "none";
+        : evidence?.status === "needs-evidence"
+          ? "needs-evidence"
+          : gate.review
+            ? "verified"
+            : t.reviews.some((r) => currentEvent(r) && !t.resolved.includes(r.key))
+              ? "advisory"
+              : "none";
   // A task stays blocked until acceptance, even after a passing recheck or a verified
   // withdrawal, so the integration gate decides. Unreadable evidence cannot show that the
   // block was resolved.
@@ -614,7 +627,10 @@ function describe(board, raw, t, approved) {
   block(t.hold, "assessment-required");
   block(t.assessment?.hold && t.assessment.commit === t.commit, "assessment-held");
   block(checks === "failed", "check-failed");
+  block(checks === "unavailable", "check-unavailable");
   block(verdict === "rejected", "review-rejected");
+  block(evidence?.disputed.length, "finding-disputed");
+  block(evidence?.needsEvidence.length, "evidence-requested");
   block(limited, "correction-limit");
   block(uncovered, uncovered);
   block(exhausted, "retry-limit");
@@ -646,6 +662,17 @@ function describe(board, raw, t, approved) {
       openObjections: open,
       priorObjections: known(clear, gate?.priorObjections.length),
       withdrawn: known(reviewed, t.resolved.length),
+      // null when this core records no structured review evidence.
+      evidence: !gate
+        ? UNKNOWN
+        : evidence
+          ? {
+              requested: evidence.needsEvidence.length,
+              disputed: evidence.disputed.length,
+              observations: evidence.observations.length,
+              checksNotRun: evidence.checksNotRun,
+            }
+          : null,
     },
     blockers,
     evidence: {
@@ -850,41 +877,89 @@ function attemptEffect(t, e, key, before) {
   };
 }
 
-// The scratch task keeps only what decides whether a review makes an assessment mandatory.
-function traceReviews(t, history, logged) {
+// The scratch board keeps only what decides whether a review makes an assessment mandatory.
+function traceReviews({ at, ...binding }, t, history, logged) {
   const own = history.map((h) => h.event).filter((e) => e.id === t.id);
   const rejected = own.filter((e) => e.op === "review" && e.reject === true).length;
   const assessed = own.filter((e) => e.op === "assess").map((e) => e.commit);
+  const withdrawn = own.filter((e) => e.op === "resolve").map((e) => e.review);
+  const task = {
+    id: t.id,
+    deps: [],
+    pins: {},
+    checks: [],
+    reviews: t.reviews.filter((r) => !logged.has(r.key)),
+    resolved: t.resolved.filter((key) => !withdrawn.includes(key)),
+    rejections: count(t.rejections) ? Math.max(0, t.rejections - rejected) : 0,
+    assessed: list(t.assessed).filter((commit) => !assessed.includes(commit)),
+    hold: false,
+  };
   return {
-    task: {
-      id: t.id,
-      deps: [],
-      pins: {},
-      reviews: t.reviews.filter((r) => !logged.has(r.key)),
-      rejections: count(t.rejections) ? Math.max(0, t.rejections - rejected) : 0,
-      assessed: list(t.assessed).filter((commit) => !assessed.includes(commit)),
-      hold: false,
-    },
+    task,
+    board: { ...binding, phase: "open", external: 0, history: [{ at }] },
     held: Boolean(t.hold),
     effects: [],
   };
 }
 
-function replayReview({ environment, project, lead, history }, { task: t }, e) {
-  const { hold } = t;
-  const s = { environment, project, lead, phase: "open", revision: 1, tasks: [t] };
-  Object.assign(t, { commit: e.commit, attempts: [{ key: e.attempt, state: "completed" }] });
-  // Independence was checked when the review was recorded and does not affect this rule.
-  const { reviewerAttempt, ...event } = e;
-  const stamps = { environment, project, lead, rev: 1, session: history[0].at };
-  apply({ ...s, history: [...history] }, { ...event, ...stamps });
-  return !hold && t.hold ? "assessment" : null;
+// Independence was checked when the review was recorded and does not affect the assessment
+// rule. A finished implementation and an independent reviewer that inspected the same commit
+// stand in for the recorded attempts, which may have moved on since.
+function reviewers(task, { attempt, commit, reviewer, reviewerAttempt }) {
+  const finished = (name, role, resultRev, fields) => {
+    const target = { providerInstanceId: name };
+    return {
+      state: "completed",
+      commit,
+      assignment: { role, target, driverKind: name },
+      attempts: [
+        {
+          state: "completed",
+          commit,
+          target,
+          driverKind: name,
+          taskId: name,
+          result: name,
+          resultRev,
+          ...fields,
+        },
+      ],
+    };
+  };
+  const { id } = task;
+  Object.assign(
+    task,
+    finished("codex", "implementation", -2, { key: attempt, childThreadId: id + " worker" }),
+  );
+  const review = finished("claude", "review", -1, {
+    key: reviewerAttempt,
+    childThreadId: reviewer,
+  });
+  return [
+    task,
+    { ...review, id: id + " review", deps: [id], pins: { [id]: commit }, checks: [], reviews: [] },
+  ];
+}
+
+function replayReview({ board, task }, { event: e }, index) {
+  if (e.op === "assess") {
+    task.assessed.push(e.commit);
+    task.hold = false;
+  } else if (e.op === "resolve") task.resolved.push(e.review);
+  else if (e.op === "review" || e.op === "dispute") {
+    const { hold } = task;
+    const { environment, project, lead, history } = board;
+    const stamps = { environment, project, lead, session: history[0].at, rev: index };
+    const s = { ...board, history: [...history], revision: index, tasks: reviewers(task, e) };
+    apply(s, { ...e, ...stamps });
+    if (e.op === "review") return { requires: !hold && task.hold ? "assessment" : null };
+  }
 }
 
 // What each observation, reconcile and review left behind, by history index. Every step sees
 // only the events before it. A replay that does not end at the recorded state proves nothing.
 function replay({ environment, project, lead, history: [{ at }], tasks }, history) {
-  const binding = { environment, project, lead, history: [{ at }] };
+  const binding = { environment, project, lead, at };
   const logged = new Set(history.map((h) => h.key));
   const followed = new Map();
   for (const { event: e } of history)
@@ -895,36 +970,26 @@ function replay({ environment, project, lead, history: [{ at }], tasks }, histor
   const attempts = new Map();
   const reviews = new Map();
   for (const t of tasks) {
-    reviews.set(t.id, traceReviews(t, history, logged));
+    reviews.set(t.id, traceReviews(binding, t, history, logged));
     for (const a of t.attempts) {
       const id = slot(t.id, a.key);
       const added = followed.get(id) ?? [];
-      attempts.set(id, traceAttempt({ environment, project, lead, at }, t, a, logged, added));
+      attempts.set(id, traceAttempt(binding, t, a, logged, added));
     }
   }
   for (const [i, record] of history.entries()) {
     const { event: e } = record;
-    const trace = attempts.get(slot(e.id, e.op === "reserve" ? record.key : e.attempt));
-    if (trace && !trace.broken) {
+    const step = (trace, replayEvent) => {
+      if (!trace || trace.broken) return;
       try {
-        const effect = replayAttempt(trace, record, i);
+        const effect = replayEvent(trace, record, i);
         if (effect) trace.effects.push([i, effect]);
       } catch {
         trace.broken = true;
       }
-    }
-    if (e.op === "assess" && reviews.has(e.id)) {
-      const { task } = reviews.get(e.id);
-      task.assessed.push(e.commit);
-      task.hold = false;
-    } else if (e.op === "review" && reviews.has(e.id)) {
-      const review = reviews.get(e.id);
-      try {
-        review.effects.push([i, { requires: replayReview(binding, review, e) }]);
-      } catch {
-        review.broken = true;
-      }
-    }
+    };
+    step(attempts.get(slot(e.id, e.op === "reserve" ? record.key : e.attempt)), replayAttempt);
+    step(reviews.get(e.id), replayReview);
   }
   const effects = new Map();
   for (const trace of attempts.values())
@@ -967,7 +1032,12 @@ function change(history, index, effect) {
       show = effect ? effect.notable : true;
       break;
     case "check":
-      outcome = typeof e.pass === "boolean" ? (e.pass ? "passed" : "failed") : UNKNOWN;
+      outcome =
+        typeof e.pass === "boolean"
+          ? e.pass
+            ? "passed"
+            : "failed"
+          : known(e.unavailable === true, "unavailable");
       show = outcome !== "passed";
       break;
     case "review":
@@ -976,9 +1046,12 @@ function change(history, index, effect) {
           ? "rejected"
           : e.reject !== false
             ? UNKNOWN
-            : e.reviewerAttempt === undefined
-              ? "advisory"
-              : known(typeof e.reviewerAttempt === "string" && e.reviewerAttempt, "verified");
+            : // An evidence request is neither an approval nor a rejection.
+              e.reviewEvidence?.verdict === "clarify"
+              ? "needs-evidence"
+              : e.reviewerAttempt === undefined
+                ? "advisory"
+                : known(typeof e.reviewerAttempt === "string" && e.reviewerAttempt, "verified");
       requires = effect ? effect.requires : UNKNOWN;
       show = outcome !== "advisory" || requires !== null;
       break;

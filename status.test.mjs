@@ -5,6 +5,8 @@
 // transitions } } }. snapshot equals statusSnapshot(board, request) exactly.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { integrationStatus } from "./teamlead-v2/integration.mjs";
 import { apply, start } from "./teamlead-v2/policy.mjs";
 import { compactBoard } from "./teamlead-v2/retention.mjs";
 import { readiness } from "./teamlead-v2/scheduling.mjs";
@@ -23,6 +25,8 @@ const base = "a".repeat(40);
 const result = "b".repeat(40);
 const fixed = "c".repeat(40);
 const now = "2030-01-01T01:00:00.000Z";
+// Newer cores record structured review evidence. The same tests run on both.
+const structured = existsSync(new URL("./teamlead-v2/review-policy.mjs", import.meta.url));
 // Planted in every free-form field. None of it may reach a snapshot or its text.
 const secret = "PRIVATE sk-abcdefghijklmnop /Users/someone/repo owner@example.com";
 const targets = {
@@ -1671,6 +1675,167 @@ function tests() {
     const { key: attempt } = s.tasks[0].attempts.at(-1);
     return act(s, "observe", { id: s.tasks[0].id, attempt, state: "running", followup: next });
   };
+
+  test("an evidence request or a missing check never reads as an approval or a pass", () => {
+    // The last event of each board, rewritten as a core with structured evidence records it.
+    const read = (name, fields) => {
+      const s = structuredClone(all[name].board);
+      const last = s.history.at(-1);
+      last.payload = JSON.stringify({ ...JSON.parse(last.payload), ...fields });
+      const { item, text } = latest(s);
+      assert.doesNotMatch(JSON.stringify(item) + text, /PRIVATE/);
+      return [item.op, item.outcome, item.notable, text.split("\n")[0]];
+    };
+    const clear = { reject: false, findings: [] };
+    const evidence = (verdict) => ({ version: 1, verdict, items: [], checksNotRun: [secret] });
+    for (const [verdict, outcome] of [
+      ["clarify", "needs-evidence"],
+      ["approve", "verified"],
+      [undefined, "verified"],
+    ]) {
+      const [, shown, notable, text] = read("landing", {
+        ...clear,
+        ...(verdict && { reviewEvidence: evidence(verdict) }),
+      });
+      assert.deepEqual([shown, notable], [outcome, true]);
+      assert.ok(text.includes(" build review " + outcome));
+    }
+    const { revision } = all["correction-limit"].board;
+    for (const [fields, outcome] of [
+      [{ pass: undefined, unavailable: true }, "unavailable"],
+      [{ pass: undefined }, "unknown"],
+      [{ pass: false }, "failed"],
+    ])
+      assert.deepEqual(read("correction-limit", fields), [
+        "check",
+        outcome,
+        true,
+        "r" + revision + " build check " + outcome,
+      ]);
+    for (const op of ["answer", "dispute"])
+      assert.deepEqual(read("correction-limit", { op, question: secret, findings: [secret] }), [
+        op,
+        null,
+        true,
+        "r" + revision + " build " + op,
+      ]);
+    // This core has nothing structured to report unless its gate supplies a disposition.
+    for (const { board, snapshot } of Object.values(all))
+      for (const item of snapshot.tasks.items) {
+        const known = board.tasks.every((t) => Array.isArray(t.reviews));
+        if (known) assert.equal(item.reviews.evidence !== null, structured, item.id);
+      }
+  });
+
+  test("structured review evidence is reported as counts that match the gate", {
+    skip: !structured && "this core records no structured review evidence",
+  }, () => {
+    const start = (limits) => {
+      const t = team({ limit: 5 });
+      const tasks = [work("build"), review("review", "build")];
+      t.send("propose", { tasks, ...(limits && { limits }) });
+      const { key, digest, limitsDigest } = t.s.proposal;
+      t.send("approve", {
+        proposal: key,
+        reason: secret,
+        ...(limits && { proposalDigest: digest, limitsDigest }),
+      });
+      return t;
+    };
+    const ready = () => {
+      const t = start();
+      t.run("build");
+      t.on("build", "check", { pass: true });
+      t.on("build", "accept", { reason: secret });
+      t.run("review");
+      return t;
+    };
+    let proofs = 0;
+    const judge = (t, verdict, ...items) =>
+      t.on("build", "review", {
+        reviewer: "native-thread-review",
+        reviewerAttempt: t.last("review").key,
+        reject: verdict === "block",
+        findings: items.filter((i) => i.disposition === "blocker").map((i) => i.id),
+        proof: secret + ++proofs,
+        reviewEvidence: { version: 1, verdict, items, checksNotRun: [secret] },
+      });
+    const blocker = (id, probe = 1) => ({
+      id,
+      disposition: "blocker",
+      ...{ actor: "lead", entryPoint: "cli", source: "board", impact: secret, control: "other" },
+      ...{ expected: "one", observed: "two " + probe, steps: ["run it"], evidence: ["probe"] },
+      ...{ runs: 1, failures: 1, method: "controlled" },
+    });
+    const read = (t) => {
+      const { item, text, snapshot } = latest(t.s);
+      const build = task(snapshot, "build");
+      const { disposition: d, action } = integrationStatus(t.s, "build");
+      const { evidence, verdict } = build.reviews;
+      assert.deepEqual(evidence, {
+        requested: d.needsEvidence.length,
+        disputed: d.disputed.length,
+        observations: d.observations.length,
+        checksNotRun: d.checksNotRun,
+      });
+      const { checks } = build.evidence;
+      assert.equal(checks, d.check === "missing" ? "none" : d.check);
+      assert.equal(verdict, d.status === "approved" ? "verified" : d.status);
+      assert.equal(build.next, action);
+      const shown = JSON.stringify(snapshot) + formatStatus(snapshot) + text;
+      assert.doesNotMatch(shown, /PRIVATE|sk-|someone|clock-skew/);
+      assert.ok(formatStatus(snapshot).includes("checks " + checks + ", review " + verdict));
+      return [item.outcome, item.requires, verdict, build.blockers];
+    };
+    const ask = { id: "clock-skew", disposition: "needs-evidence", reason: secret };
+    let t = ready();
+    judge(t, "clarify", ask, { id: "naming", disposition: "observation", reason: secret });
+    const asked = ["needs-evidence", null, "needs-evidence", ["evidence-requested"]];
+    assert.deepEqual(read(t), asked);
+    const { key, reviewer, reviewerAttempt } = t.s.tasks[0].clarifications[0];
+    const by = { reviewer, reviewerAttempt, reason: secret };
+    t.on("build", "answer", { ...by, review: key, question: "clock-skew" });
+    assert.deepEqual(read(t), [null, null, "none", []]);
+    t = ready();
+    judge(t, "approve");
+    assert.deepEqual(read(t), ["verified", null, "verified", []]);
+
+    t = start();
+    t.run("build");
+    t.on("build", "check", { pass: true });
+    t.on("build", "check", { unavailable: true });
+    assert.deepEqual(read(t), ["unavailable", null, "none", ["check-unavailable"]]);
+    t.on("build", "check", { pass: true });
+    assert.deepEqual(read(t), ["passed", null, "none", []]);
+
+    // A dispute leaves the rejection in place. New evidence for it is not another finding.
+    t = ready();
+    judge(t, "block", blocker("one"), blocker("two"), blocker("three"));
+    assert.deepEqual(read(t), ["rejected", null, "rejected", ["review-rejected"]]);
+    const [first] = t.s.tasks[0].reviews;
+    const contested = { review: first.key, findings: ["one", "two", "three"], reason: secret };
+    t.on("build", "dispute", contested);
+    const disputed = ["review-rejected", "finding-disputed"];
+    assert.deepEqual(read(t), [null, null, "rejected", disputed]);
+    judge(t, "block", blocker("one", 2));
+    assert.deepEqual(read(t).slice(0, 2), ["rejected", null]);
+    judge(t, "block", blocker("four"));
+    assert.deepEqual(read(t).slice(0, 2), ["rejected", "assessment"]);
+    // Withdrawn findings do not count towards an assessment.
+    t = ready();
+    judge(t, "block", blocker("one"), blocker("two"), blocker("three"));
+    const { key: withdrawn } = t.s.tasks[0].reviews[0];
+    t.on("build", "resolve", { review: withdrawn, reviewer, reason: secret });
+    judge(t, "block", blocker("four"), blocker("five"));
+    assert.deepEqual(read(t).slice(0, 2), ["rejected", null]);
+
+    // Approved launch limits are part of the approval that a new attempt relies on.
+    t = start({ maxLaunches: 9 });
+    t.reserve("build");
+    t.launch("build");
+    t.finish("build", result, "failed");
+    assert.deepEqual(read(t).at(-1), ["attempt-failed"]);
+  });
 
   test("a run result is separate from the result of the attempt, in both orders", () => {
     const start = follow(all.working.board);
