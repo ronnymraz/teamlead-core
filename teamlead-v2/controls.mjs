@@ -361,6 +361,8 @@ function updateNative(s, model, run, signal, receipt, question) {
       ? latestTime(previous.answeredThrough, pending, through) : previous.answeredThrough,
     // A historical wait can be textless. Distinguish it from an explicit answer.
     question: cleared ? null : asking && text(question) ? question : old.question ?? undefined,
+    // Keep the signal on this run even if the provider withheld the words.
+    asking: !cleared && (asking || old.asking === true),
     order: asking && text(question) ? ++model.order : old.order,
     answeredWait: previous.answeredWait,
     nativeTime: time ?? prior,
@@ -378,6 +380,7 @@ function observe(model, run, state, receipt, question) {
     if (state === "waiting") {
       model.wait = {
         candidates: new Set(model.open.keys()),
+        asking: true,
         questionTime: latestTime(receipt, model.wait?.questionTime),
         question: question ?? model.wait?.question,
         order: ++model.order,
@@ -409,6 +412,7 @@ function observe(model, run, state, receipt, question) {
   model.open.set(run, {
     state,
     question: waiting ? question ?? (sole ? wait.question : previous.question) : null,
+    asking: waiting,
     order: ++model.order,
     questionTime: waiting ? waitBound(previous, receipt, wait) : null,
     // A local answer covers the question we saw. Its receipt can postdate
@@ -439,6 +443,7 @@ function attemptState(model) {
   return {
     state,
     question: questions[0]?.question ?? null,
+    hasPendingQuestion: questions.length > 0 || waits.some((w) => w.asking),
     questions,
   };
 }

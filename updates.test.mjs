@@ -77,6 +77,25 @@ test("a wait or failed review alone never asks the owner for help", () => {
   assert.doesNotMatch(blocked, /your|you need/i);
 });
 
+test("chat and recovery distinguish a question without text from a child wait", () => {
+  const history = [{ at: new Date(now - 10000).toISOString(), payload: '{"op":"init"}' }];
+  const add = (age, hasPendingQuestion, hasPendingChildRuns) => {
+    const at = new Date(now - age).toISOString();
+    history.push({ at, key: "event" + history.length, payload: JSON.stringify({
+      environment: "mac", project: "fixture", lead: "lead", session: history[0].at,
+      op: "reconcile", id: "PRIVATE-id", attempt: "PRIVATE-key",
+      native: { taskId: "native", childThreadId: "worker", status: "waiting",
+        workState: "working", updatedAt: at, hasPendingQuestion, hasPendingChildRuns },
+    }) });
+    return summary("waiting", {}, { history, revision: history.length });
+  };
+  assert.doesNotMatch(add(5000, false, true), /question/);
+  assert.match(add(4000, true, false), /worker has a question/);
+  assert.match(add(3000, true, true), /worker has a question/);
+  assert.match(add(4500, false, true), /worker has a question/);
+  assert.doesNotMatch(add(1000, false, true), /question/);
+});
+
 test("pending approval, uncertainty and a stop request keep their distinct meanings", () => {
   const pending = summary("planned", {}, { proposal: { status: "pending" } });
   assert.match(pending, /owner to review the plan/);

@@ -4,7 +4,7 @@ export function formatUpdate(board, { report, attempts }) {
   const lines = [];
   const { counts, waitingAttempts } = report.recovery;
   const pending = report.pending.length;
-  const question = [...attempts.values()].some((a) => a.question);
+  const question = [...attempts.values()].some((a) => a.hasPendingQuestion || a.question);
   const tasks = board.tasks.filter((t) => !t.stale && t.state !== "stale");
   const blocked = tasks.filter((t) => t.state === "blocked" || t.hold);
 
