@@ -37,7 +37,9 @@ Write dashboard summaries, task results and chat updates in plain English. Start
 
 Keep each task summary to one or two short sentences. Use the task name instead of a letter or code. Explain the effect of a problem before naming its technical cause. Put commit IDs, paths, test counts and review evidence in the details. Keep the exact evidence and the original question intact. When status is uncertain, say what was last confirmed and what the team is checking.
 
-For example, “The new report is ready for review. The team will check it before you can use it.” If a worker is waiting on another task, “The dashboard update is waiting for the team to fix how it counts unfinished work. You don’t need to do anything.”
+Apply the same standard in chat, the dashboard and authorized MCP reports. Start with the saved handoff update, verify it, then add the task name and next step when you have permission to share them. When relaying MCP results, give the plain-English update first. Keep machine-readable data and technical evidence separate. Never forward recovery instructions, private questions or internal notes to an observer.
+
+For example, “The dashboard update is waiting for the team to fix how it counts unfinished work. You don’t need to do anything.”
 
 ## Board protocol
 

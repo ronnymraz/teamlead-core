@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import { dirname, join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { controlStatus } from "./controls.mjs";
+import { recoveryView } from "./controls.mjs";
+import { formatUpdate } from "./updates.mjs";
 import { recoveryOptions } from "./supervision.mjs";
 import { selectBoard, sessions } from "./sessions.mjs";
 
@@ -31,7 +32,8 @@ export function restore(s, thread, dir = here, options) {
   if (!thread || s?.lead !== thread || s.phase === "closed") return "";
   if (!validBoard(s))
     return "TeamLead V2 board cannot be verified. Suspend scheduling and report the recovery error.";
-  const { status, pending, recovery } = controlStatus(s, options);
+  const view = recoveryView(s, undefined, options);
+  const { status, pending, recovery } = view.report;
   const { overdue, stalled, waiting, unknown } = recovery.counts;
   const unidentified = pending.filter((item) => !item.taskId).length;
   const failed = pending.filter((item) => item.cancellation?.status === "failed").length;
@@ -73,6 +75,7 @@ export function restore(s, thread, dir = here, options) {
     s.phase === "open"
       ? "Continue only previously authorized work. Claim launch once immediately before delegation."
       : "Scheduling is suspended until explicit owner resume. Preserve this restriction.",
+    "For chat, explain the saved update in plain English after verifying it. " + formatUpdate(s, view),
   ].join(" ");
 }
 

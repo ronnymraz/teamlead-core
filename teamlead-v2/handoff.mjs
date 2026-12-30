@@ -1,4 +1,5 @@
 import { active, recoveryView } from "./controls.mjs";
+import { formatUpdate } from "./updates.mjs";
 import { budgetFields } from "./budget.mjs";
 import { deliveryReport } from "./delivery.mjs";
 import { bindingId } from "./sessions.mjs";
@@ -330,6 +331,7 @@ export function handoff({
     },
     git: { head: identifier(git.head), branch: identifier(git.branch), dirty: git.dirty },
     ...(board && {
+      update: formatUpdate(board, view),
       ...budgetFields(board, options?.now ?? Date.now()),
       progress: progress(board, deliveries),
       recovery: recoverySummary(view.report.recovery, canContinue ? availability : undefined),

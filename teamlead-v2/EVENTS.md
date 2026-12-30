@@ -94,14 +94,16 @@ Before landing, pipe JSON to `tlv2 preflight` with id, attempt, commit, workerRe
 
 After integration send a `delivery` event with id, attempt, commit (the worker SHA), explicit integrationRepo and integrationCommit (defaults to HEAD). Include workerRepo for the worker checkout and destinationRepo with destinationBranch for a local bare publication target when available. Use only trusted, explicitly checked local paths. Do not supply a snapshot. The CLI captures Git evidence. Use a new event key for a fresh observation. `tlv2 delivery` reads the saved snapshots and current evidence. Null means unknown. Verify separate integration commits by inspecting their changes and recording the result as a check.
 
-## Dashboard summaries
+## Chat, dashboard and MCP summaries
 
-The dashboard shows text from board events. Read the latest task, review and question together before writing an update.
+Read the latest task, review and question together before writing an update. The handoff `update` and the matching lead's MCP recovery message share a short summary of the recorded work. Use the same revision and evidence when comparing them. An extra live observation can change the handoff. Report uncertainty until it is verified.
 
 - Give tasks descriptive titles. In `reconcile.result`, describe what the worker finished and what still needs checking. A finished review can still request changes. Distinguish a local fix from a released one.
 - Start `check.proof` and `review.proof` with one sentence about the effect on a person using the product. Follow it with the exact technical evidence. Preserve original finding IDs, counts and evidence references in their own fields.
 - Use `note.reason` for a short update when the situation changes. Lead with any decision the user needs to make. Otherwise say what the team is doing next. Keep earlier records intact. Do not copy raw worker logs into a summary.
 - Check that the first sentence makes sense on its own on a small screen. Use the same facts and action owner in chat and authorized status views. Never turn an old question, a wait or a missing update into a new request for help.
+- In chat, include the verified impact and next step. For example, “The report is ready. The team is checking the totals before sharing it.” When a decision is needed, name it directly. For example, “Please review the revised plan. Work on the new tasks will wait for your approval.”
+- For authorized MCP readers, use plain English for the human summary and preserve structured fields for programs. Keep private text and recovery instructions out of observer responses. Read access grants no permission to start work or make a decision.
 
 ## Session reports
 
