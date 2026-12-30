@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { dirname, join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { controlStatus } from "./controls.mjs";
+import { recoveryOptions } from "./supervision.mjs";
 import { selectBoard, sessions } from "./sessions.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -26,11 +27,12 @@ export function validBoard(s) {
 }
 
 // Never inject project prose or run code from the workspace in a global hook.
-export function restore(s, thread, dir = here) {
+export function restore(s, thread, dir = here, options) {
   if (!thread || s?.lead !== thread || s.phase === "closed") return "";
   if (!validBoard(s))
     return "TeamLead V2 board cannot be verified. Suspend scheduling and report the recovery error.";
-  const { status, pending } = controlStatus(s);
+  const { status, pending, recovery } = controlStatus(s, options);
+  const { overdue, stalled, waiting, unknown } = recovery.counts;
   const unidentified = pending.filter((item) => !item.taskId).length;
   const failed = pending.filter((item) => item.cancellation?.status === "failed").length;
   return [
@@ -54,6 +56,10 @@ export function restore(s, thread, dir = here) {
             " without task IDs, " +
             failed +
             " cancellation failures.",
+          `${overdue} overdue, ${stalled} stalled, ${waiting} waiting, ${unknown} unknown. Time alone never proves failure or completion.`,
+          ...(recovery.waitingAttempts.length
+            ? [`${recovery.waitingAttempts.length} waiting at attempt level. Verify pending questions against the open runs in T3.`]
+            : []),
           "Compare saved native signals with each attempt and follow-up for missed wakes. Record matching terminal evidence with reconcile. Do not poll or retry from silence.",
         ]
       : []),
@@ -89,6 +95,17 @@ export function readBoard(cwd, thread, id) {
   if (root) return selectBoard(root, thread, id, false);
 }
 
+// Use only the primary checkout's local registry. Never run Git or follow a
+// workspace-supplied gitdir to discover a scheduler in a hook or stock tool.
+export function restoreAt(cwd, thread, id) {
+  if (!thread) return "";
+  const root = checkoutRoot(cwd);
+  if (!root) return "";
+  const board = selectBoard(root, thread, id, false);
+  const project = { root, common: join(root, ".git") };
+  return restore(board, thread, here, recoveryOptions(project, board));
+}
+
 function hasActiveBoard(cwd) {
   const root = checkoutRoot(cwd);
   if (root) for (const { state } of sessions(root)) if (state.phase !== "closed") return true;
@@ -109,7 +126,7 @@ export function hook(input, env = process.env) {
     // Codex multiplexes unrelated threads. Only a tool shell has the actual T3 ID.
     const thread = env.TEAMLEAD_HOOK === "claude" && env.T3CODE_THREAD_ID;
     const context = thread
-      ? restore(readBoard(input.cwd, thread), thread)
+      ? restoreAt(input.cwd, thread)
       : hasActiveBoard(input.cwd) && guard(here);
     return context
       ? { hookSpecificOutput: { hookEventName: name, additionalContext: context } }

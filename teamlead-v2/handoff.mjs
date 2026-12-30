@@ -1,4 +1,5 @@
-import { active } from "./policy.mjs";
+import { active, recoveryView } from "./controls.mjs";
+import { deliveryReport } from "./delivery.mjs";
 import { bindingId } from "./sessions.mjs";
 
 const decisionOps = new Set([
@@ -123,7 +124,7 @@ function identity(id, attempt) {
   };
 }
 
-function summarize(tasks) {
+function summarize(tasks, attempts) {
   const lists = { reconcile: [], blocked: [], unfinished: [], accepted: [] };
   const omitted = {};
   function add(group, item) {
@@ -133,6 +134,8 @@ function summarize(tasks) {
   for (const t of tasks) {
     const a = t.attempts?.at(-1);
     if (active(a)) add("reconcile", identity(t.id, a));
+    const view = attempts.get(a?.key);
+    const question = view ? view.question : t.question;
     const current = (event) =>
       event.attempt === a?.key &&
       event.commit === t.commit &&
@@ -157,7 +160,13 @@ function summarize(tasks) {
       recordedState: identifier(t.state),
       ...(a && { attempt: identifier(a.key) }),
       ...(sha(t.commit) && { commit: t.commit }),
-      ...(t.question && { question: brief(t.question) }),
+      ...(question && { question: brief(question) }),
+      ...(view?.questions.length > 1 && {
+        questions: view.questions.slice(0, 10).map(({ taskId, runId, question }) => ({
+          taskId: identifier(taskId), runId: identifier(runId), question: brief(question),
+        })),
+        omittedQuestions: Math.max(0, view.questions.length - 10),
+      }),
       ...(t.stale && { stale: true }),
       ...(t.hold && { needsAssessment: true }),
       ...(t.assessment?.hold &&
@@ -169,6 +178,66 @@ function summarize(tasks) {
   return { ...lists, omitted };
 }
 
+function progress(board, deliveries) {
+  const tasks = board.tasks;
+  const accepted = tasks.filter(
+    (t) => t.state === "accepted" && !t.stale && !t.hold && !active(t.attempts?.at(-1)),
+  ).length;
+  const delivery = { captured: 0, integrated: 0, transferred: 0, pushed: 0, installed: 0, running: 0 };
+  for (const row of deliveries) {
+    if (!row.snapshot) continue;
+    delivery.captured++;
+    for (const key of ["integrated", "transferred", "pushed", "installed", "running"])
+      if (row[key] === true) delivery[key]++;
+  }
+  return {
+    total: tasks.length,
+    planned: tasks.filter((t) => t.state === "planned").length,
+    active: tasks.filter((t) => active(t.attempts?.at(-1))).length,
+    failed: tasks.filter((t) => t.state === "failed").length,
+    cancelled: tasks.filter((t) => t.state === "cancelled").length,
+    accepted,
+    completed: tasks.filter((t) => t.state === "completed" && !t.stale && !t.hold).length,
+    blocked: tasks.filter((t) => t.state === "blocked" || t.hold).length,
+    stale: tasks.filter((t) => t.stale || t.state === "stale").length,
+    delivery,
+  };
+}
+
+function recoverySummary(recovery, availability) {
+  const { runs, waitingAttempts } = recovery;
+  const ready = availability?.ready ?? [];
+  const blocked = availability?.blocked ?? [];
+  return {
+    ...recovery,
+    waitingAttempts: waitingAttempts.slice(0, 10).map(({ id, attempt }) => ({
+      id: identifier(id),
+      attempt: identifier(attempt),
+    })),
+    runs: runs.slice(0, 10).map((row) => ({
+      ...row,
+      id: identifier(row.id),
+      attempt: identifier(row.attempt),
+      host: identifier(row.host),
+      taskId: identifier(row.taskId),
+      runId: identifier(row.runId),
+      childThreadId: identifier(row.childThreadId),
+      ...(row.cancellation && { cancellation: identifier(row.cancellation) }),
+    })),
+    eligible: availability ? ready.slice(0, 10).map(identifier) : null,
+    blockers: blocked.slice(0, 10).map(({ id, reason }) => ({
+      id: identifier(id),
+      reason: brief(reason),
+    })),
+    omitted: {
+      runs: Math.max(0, runs.length - 10),
+      waitingAttempts: Math.max(0, waitingAttempts.length - 10),
+      eligible: Math.max(0, ready.length - 10),
+      blockers: Math.max(0, blocked.length - 10),
+    },
+  };
+}
+
 function nextActions({
   board,
   reconcile,
@@ -178,6 +247,7 @@ function nextActions({
   omitted,
   latestDigest,
   git,
+  recovery,
 }) {
   if (!board) return ["No board. Verify current scope with the owner before starting any work."];
   if (!board.lead || !board.project || !board.environment)
@@ -196,8 +266,24 @@ function nextActions({
   if (board.phase !== "open")
     actions.push("Keep scheduling suspended pending explicit owner resume.");
   if (reconcile.length)
-    actions.push("Reconcile recorded attempts with T3 first. Never redispatch uncertain work.");
-  if (Object.keys(omitted).length) actions.push("Inspect omitted records on the full board.");
+    actions.push(
+      "Reconcile each pending run with T3 first. Never poll, retry or infer an outcome from silence.",
+    );
+  if (recovery.counts.missed)
+    actions.push("Verify each missed result against its exact run before recording it.");
+  if (recovery.counts.waiting || recovery.waitingAttempts.length)
+    actions.push("Verify pending questions and child runs in T3.");
+  if (recovery.counts.unknown) actions.push("Verify unknown launches, identities and peer status.");
+  if (Object.keys(omitted).length || Object.values(recovery.omitted).some(Boolean))
+    actions.push("Inspect omitted records with show, controls and ready.");
+  if (board.phase === "open" && board.proposalStatus === "approved") {
+    if (!recovery.eligible)
+      actions.push("Readiness unavailable. Check project boards and run ready.");
+    else if (recovery.eligible.length)
+      actions.push(
+        "Recheck independent candidates with ready and current capacity before any reservation.",
+      );
+  }
   if (git.dirty) actions.push("Inspect local changes before modifying the checkout.");
   if (latestDigest?.headMatches === false)
     actions.push("Review Git changes since the digest before relying on it.");
@@ -216,7 +302,20 @@ function nextActions({
   return actions;
 }
 
-export function handoff({ board, notes = [], git, thread, incidentStatus }) {
+export function handoff({
+  board,
+  notes = [],
+  git,
+  thread,
+  incidentStatus,
+  snapshot,
+  options,
+  availability,
+  deliveries = deliveryReport(board).tasks,
+}) {
+  const canContinue =
+    thread && board?.phase === "open" && board.lead === thread && board.proposal?.status === "approved";
+  const view = board && recoveryView(board, snapshot, options);
   const report = {
     board: board && {
       lead: identifier(board.lead),
@@ -229,6 +328,10 @@ export function handoff({ board, notes = [], git, thread, incidentStatus }) {
       threadMatches: thread ? thread === board.lead : null,
     },
     git: { head: identifier(git.head), branch: identifier(git.branch), dirty: git.dirty },
+    ...(board && {
+      progress: progress(board, deliveries),
+      recovery: recoverySummary(view.report.recovery, canContinue ? availability : undefined),
+    }),
     latestDigest: latestDigest(notes, git.head, board),
     ...(incidentStatus && {
       incidents: {
@@ -240,7 +343,7 @@ export function handoff({ board, notes = [], git, thread, incidentStatus }) {
       },
     }),
     decisions: decisions(board?.history ?? []),
-    ...summarize(board?.tasks ?? []),
+    ...summarize(board?.tasks ?? [], view?.attempts),
   };
   return { ...report, nextActions: nextActions(report) };
 }

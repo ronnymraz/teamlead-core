@@ -1,4 +1,6 @@
 import { controlStatus, recoveryPlan } from "./teamlead-v2/controls.mjs";
+import { restore, restoreAt } from "./teamlead-v2/recovery.mjs";
+import { recoveryOptions } from "./teamlead-v2/supervision.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -585,4 +587,685 @@ test("proposals and first dispatch bind the enabled provider driver", (t) => {
     () => send(alpha, 3, "reserve", { ...reserve, catalog: changed }),
     /driver changed/,
   );
+});
+
+test("return after a lost wake keeps follow-ups, dependencies and suspended leads separate", (t) => {
+  const { init, send, run, get, read, path, recover } = fixture(t);
+  init(alpha);
+  init(beta);
+  send(beta, 1, "halt", { reason: "owner" });
+  const peer = get(beta, "show");
+  const tasks = [task, { ...task, id: "free" }, { ...task, id: "later", deps: ["work"] }];
+  send(alpha, 1, "propose", { catalog, tasks });
+  send(alpha, 2, "approve", { proposal: "k1", reason: "owner" });
+  send(alpha, 3, "reserve", reserve);
+  const { session } = get(alpha, "controls");
+  const work = { session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  const ids = { taskId: "first", runId: "r1", childThreadId: "child" };
+  send(alpha, 5, "observe", {
+    ...work, ...ids, clientRequestId, state: "waiting", question: "private question",
+  });
+  const followup = { taskId: "next", runId: "r2" };
+  send(alpha, 6, "observe", { ...work, state: "running", followup });
+  // Simulate a restart on an older, pre-index board without waiting on a clock.
+  const saved = get(alpha, "show");
+  const old = Date.now() - 24 * 60 * 60_000;
+  const historical = new Date(old).toISOString();
+  for (const [i, row] of saved.history.entries()) {
+    row.at = new Date(old + i).toISOString();
+    const event = JSON.parse(row.payload);
+    if (event.session) event.session = historical;
+    row.payload = JSON.stringify(event);
+  }
+  fs.writeFileSync(path("board.json"), JSON.stringify(saved));
+  fs.unlinkSync(path("sessions.json"));
+  const legacy = read("board.json");
+  assert.equal(get(alpha, "handoff").recovery.counts.stalled, 1);
+  assert.match(run(alpha, ["recover"]), /1 stalled/);
+  assert.equal(read("board.json"), legacy);
+  assert.equal(fs.existsSync(path("sessions.json")), false);
+  send(alpha, 7, "note", { reason: "back at my desk" });
+  const before = read("board.json");
+  const summary = read("supervision.json");
+  assert.equal(JSON.parse(summary).recovery.stalled, 1);
+  assert.doesNotMatch(summary, /private|r1|child|back at my desk/);
+  const report = get(alpha, "handoff");
+  assert.deepEqual(report.recovery.eligible, ["free"]);
+  assert.match(report.recovery.blockers.find((b) => b.id === "later").reason, /Dependency/);
+  assert.equal(report.progress.total, 3);
+  assert.deepEqual(report.recovery.runs.map((r) => r.classification), ["waiting", "stalled"]);
+  assert.equal(report.recovery.runs[1].lastActivityAt, saved.history[6].at);
+  assert.match(recover(alpha).content[0].text, /1 stalled, 1 waiting/);
+  const native = {
+    taskId: ids.taskId,
+    childThreadId: ids.childThreadId,
+    childRunId: ids.runId,
+    status: "completed",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+  };
+  const plan = (...signals) =>
+    JSON.parse(run(alpha, ["reconcile"], JSON.stringify({ ...alpha, session: historical, signals })));
+  assert.equal(plan().missed.length, 0);
+  const result = plan(native, native);
+  assert.equal(result.missed.length, 1);
+  assert.equal(result.conflicts.length, 0);
+  assert.deepEqual(result.recovery.runs.map((r) => r.classification), ["missed", "stalled"]);
+  assert.equal(plan(native, { ...native, status: "failed" }).recovery.counts.unknown, 1);
+  assert.equal(read("board.json"), before);
+  assert.equal(read("supervision.json"), summary);
+  const event = { ...work, session: historical, source: "wake", native };
+  send(alpha, 8, "reconcile", event);
+  send(alpha, 8, "reconcile", event);
+  assert.equal(plan(native).missed.length, 0);
+  assert.equal(get(alpha, "controls").recovery.counts.stalled, 1);
+  send(alpha, 9, "pause", { session: historical, reason: "owner" });
+  for (const lead of [alpha, beta]) {
+    const handoff = get(lead, "handoff");
+    assert.equal(handoff.recovery.eligible, null);
+    assert.match(handoff.nextActions.join(" "), /suspended/);
+  }
+  assert.deepEqual(get(beta, "show"), peer);
+  assert.equal(get(alpha, "show").tasks[0].state, "running");
+});
+
+test("a linked host disconnect makes outstanding work unknown without releasing it", (t) => {
+  const f = fixture(t);
+  const { init, send, get, run, read } = f;
+  const host = "linked";
+  const link = (connected, epoch) => JSON.parse(run(alpha, ["host", "update"], JSON.stringify({
+    environment: alpha.environment, host, epoch, connected, attempts: [],
+    link: { environmentId: host, status: "reachable", epoch },
+  })));
+  init(alpha);
+  const { epoch } = link(true, null);
+  send(alpha, 1, "propose", { catalog, tasks: [{ ...task, host }] });
+  send(alpha, 2, "approve", { proposal: "k1", reason: "owner" });
+  const remote = { ...catalog, environmentId: host };
+  const resources = { byHost: { [host]: { catalog: remote } } };
+  const { tickets } = JSON.parse(run(alpha, ["ready", "--stdin"], JSON.stringify(resources)));
+  send(alpha, 3, "reserve", { ...reserve, host, ticket: tickets.work, catalog: remote });
+  const { session } = get(alpha, "controls");
+  const work = { session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog: remote });
+  const remoteChild = { environmentId: host, threadId: "remote-thread" };
+  send(alpha, 5, "observe", {
+    ...work, clientRequestId, remoteChild, taskId: "n", runId: "r", state: "running",
+  });
+  assert.equal(get(alpha, "handoff").recovery.counts.active, 1);
+  const { root, hook } = f;
+  const common = join(root, ".git");
+  const registry = join(common, "teamlead-v2-hosts.json");
+  const saved = read("board.json");
+  const board = JSON.parse(saved);
+  const signal = {
+    taskId: "n", remoteChild, childRunId: "r", status: "running", workState: "working",
+    updatedAt: new Date().toISOString(), hasPendingChildRuns: false, hasPendingQuestion: false,
+  };
+  const snapshot = { ...alpha, session, signals: [signal] };
+  const options = recoveryOptions({ root, common }, board);
+  const verify = (connected) => {
+    const expected = connected ? "active" : "unknown";
+    for (const result of [
+      controlStatus(board, options), recoveryPlan(board, snapshot, options),
+      recoveryPlan(board, { ...snapshot, signals: [] }, options),
+    ]) {
+      assert.equal(result.recovery.runs[0].classification, expected);
+      assert.equal(result.pending.length, 1);
+    }
+    const context = restore(board, alpha.lead, undefined, options);
+    assert.match(context, connected ? /0 unknown/ : /1 unknown/);
+    assert.equal(restoreAt(common, alpha.lead, "legacy"), context);
+    assert.equal(hook(alpha), context);
+    assert.equal(read("board.json"), saved);
+  };
+  verify(true);
+  assert.equal(restoreAt(root, "other"), "");
+  assert.equal(restoreAt(root, undefined), "");
+  assert.equal(recoveryPlan(board, snapshot).recovery.counts.unknown, 1);
+  assert.match(restore(board, alpha.lead), /1 unknown/);
+  const backup = registry + ".saved";
+  fs.renameSync(registry, backup);
+  verify(false);
+  fs.symlinkSync(backup, registry);
+  verify(false);
+  fs.unlinkSync(registry);
+  fs.writeFileSync(registry, "{");
+  verify(false);
+  fs.renameSync(backup, registry);
+  verify(true);
+  link(false, epoch);
+  verify(false);
+  const before = read("board.json");
+  const { recovery } = get(alpha, "handoff");
+  assert.equal(recovery.counts.unknown, 1);
+  assert.match(recovery.runs[0].reason, /disconnected/);
+  assert.equal(get(alpha, "ready").seats.local, 2);
+  assert.equal(read("board.json"), before);
+  send(alpha, 6, "halt", { session, reason: "owner" });
+  assert.equal(JSON.parse(read("supervision.json")).recovery.unknown, 1);
+  assert.equal(get(alpha, "controls").status, "stopping");
+});
+
+test("v1 supervision drops only optional recovery counts at the UTF-8 byte cap", (t) => {
+  const { init, read, send } = fixture(t);
+  const binding = { ...alpha, project: "🚀".repeat(953) };
+  init(binding);
+  const before = JSON.parse(read("supervision.json"));
+  assert.equal(before.version, 1);
+  assert.equal(before.project, binding.project);
+  assert.equal(before.recovery, undefined);
+  assert.equal(before.incidents.total, 0);
+  send(binding, 1, "halt", { reason: "owner" });
+  assert.equal(JSON.parse(read("supervision.json")).revision, 2);
+  assert.ok(Buffer.byteLength(read("supervision.json")) <= 4096);
+});
+
+test("delayed wakes preserve saved questions and handoff until newer evidence or settlement", (t) => {
+  const { init, approve, send, get, path, read, run } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const { session } = get(alpha, "controls");
+  const work = { session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  const ids = { taskId: "native", runId: "run", childThreadId: "child" };
+  send(alpha, 5, "observe", {
+    ...work, taskId: ids.taskId, childThreadId: ids.childThreadId, clientRequestId, state: "running",
+  });
+  const board = get(alpha, "show");
+  const now = Date.now();
+  const ago = (minutes) => new Date(now - minutes * 60000).toISOString();
+  work.session = ago(600);
+  for (const [i, row] of board.history.entries()) {
+    row.at = ago(600 - i);
+    const payload = JSON.parse(row.payload);
+    if (payload.session) row.payload = JSON.stringify({ ...payload, session: work.session });
+  }
+  fs.writeFileSync(path("board.json"), JSON.stringify(board));
+  const running = {
+    taskId: ids.taskId, childRunId: ids.runId, childThreadId: ids.childThreadId,
+    status: "running", workState: "working", hasPendingChildRuns: false,
+  };
+  const stale = { ...running, updatedAt: ago(200) };
+  const wake = (rev, native, extra) =>
+    send(alpha, rev, "reconcile", { ...work, source: "wake", native, ...extra });
+  const verify = (state, classification, minutes, question) => {
+    const [saved] = get(alpha, "show").tasks;
+    assert.equal(saved.state, state);
+    assert.equal(saved.attempts[0].state, state);
+    assert.equal(saved.question, question);
+    const handoff = get(alpha, "handoff");
+    assert.equal(handoff.unfinished[0].question, question ?? undefined);
+    assert.equal(handoff.nextActions.some((text) => text.includes("questions")), !!question);
+    for (const report of [get(alpha, "controls"), handoff]) {
+      assert.equal(report.recovery.runs[0].classification, classification);
+      assert.equal(report.recovery.runs[0].lastActivityAt, ago(minutes));
+    }
+    assert.equal(JSON.parse(read("supervision.json")).recovery[classification], 1);
+  };
+  wake(6, running);
+  verify("running", "stalled", 595, null);
+  assert.equal(get(alpha, "controls").pending[0].runId, ids.runId);
+  const question = "Which target?";
+  wake(7, { ...running, updatedAt: ago(5), hasPendingQuestion: true }, { question });
+  for (const [i, signal] of [stale, running].entries()) {
+    const plan = JSON.parse(run(alpha, ["reconcile"], JSON.stringify({
+      ...alpha, session: work.session, signals: [signal],
+    })));
+    assert.equal(plan.recovery.counts.waiting, 1);
+    wake(8 + i, signal);
+    verify("waiting", "waiting", 5, question);
+  }
+  wake(10, { ...running, updatedAt: ago(2) });
+  wake(11, { ...stale, status: "waiting" }, { question });
+  verify("running", "active", 2, null);
+  wake(12, { ...stale, status: "completed", workState: "result_available" },
+    { result: "verified", commit: base });
+  assert.equal(get(alpha, "show").tasks[0].state, "completed");
+  assert.deepEqual(get(alpha, "controls").pending, []);
+});
+
+test("controls and handoff attribute run-only progress without guessing from the latest follow-up", (t) => {
+  const { init, approve, send, get, run } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const { session } = get(alpha, "controls");
+  const work = { session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  const ids = { taskId: "original", runId: "r1", childThreadId: "child" };
+  send(alpha, 5, "observe", { ...work, ...ids, clientRequestId, state: "running" });
+  send(alpha, 6, "observe", {
+    ...work, state: "running", followup: { taskId: "follow", runId: "r2" },
+  });
+  send(alpha, 7, "observe", { ...work, runId: "r1", state: "running" });
+  send(alpha, 8, "observe", { ...work, state: "waiting", question: "Unattributed question" });
+  const { history } = get(alpha, "show");
+  const latest = {
+    taskId: "follow", childRunId: "r2", childThreadId: "child",
+    status: "running", workState: "working", hasPendingChildRuns: false,
+  };
+  const stale = { ...latest, updatedAt: history[7].at };
+  const checkWait = () => {
+    const [task] = get(alpha, "show").tasks;
+    assert.equal(task.state, "waiting");
+    assert.equal(task.question, "Unattributed question");
+    assert.equal(task.attempts[0].executedModel, undefined);
+    const handoff = get(alpha, "handoff");
+    assert.equal(handoff.unfinished[0].question, task.question);
+    assert.match(handoff.nextActions.join(" "), /Verify pending questions/);
+    const recovery = run(alpha, ["recover"]);
+    assert.match(recovery, /1 waiting at attempt level/);
+    assert.doesNotMatch(recovery, /Unattributed/);
+    const controls = get(alpha, "controls");
+    assert.equal(controls.pending.length, 2);
+    const plan = JSON.parse(run(alpha, ["reconcile"], JSON.stringify({
+      ...alpha, session, signals: [stale, latest, stale],
+    })));
+    for (const { recovery } of [controls, handoff, plan]) {
+      assert.deepEqual(recovery.waitingAttempts, [{ id: "work", attempt: "k3" }]);
+      const rows = recovery.runs;
+      assert.deepEqual(rows.map((row) => [row.runId, row.classification, row.lastActivityAt]), [
+        ["r1", "active", history[7].at],
+        ["r2", "active", history[6].at],
+      ]);
+    }
+  };
+  checkWait();
+  for (const [i, native] of [stale, latest].entries())
+    send(alpha, 9 + i, "reconcile", { ...work, source: "wake", native, executedModel: "stale" });
+  checkWait();
+  send(alpha, 11, "reconcile", {
+    ...work, source: "wake", native: { ...latest, updatedAt: new Date().toISOString() },
+  });
+  assert.equal(get(alpha, "show").tasks[0].question, null);
+  assert.deepEqual(get(alpha, "controls").recovery.waitingAttempts, []);
+  const activity = get(alpha, "controls").recovery.runs[1].lastActivityAt;
+  send(alpha, 12, "observe", { ...work, state: "waiting", question: "Unattributed again" });
+  send(alpha, 13, "reconcile", {
+    ...work, source: "wake",
+    native: {
+      taskId: ids.taskId, childRunId: ids.runId, childThreadId: ids.childThreadId,
+      status: "completed", workState: "result_available", hasPendingChildRuns: false,
+    },
+  });
+  assert.equal(get(alpha, "controls").recovery.runs[0].lastActivityAt, activity);
+  assert.equal(get(alpha, "controls").recovery.waitingAttempts.length, 1);
+  send(alpha, 14, "observe", { ...work, state: "waiting", question: "Which branch?" });
+  const [remaining] = get(alpha, "controls").recovery.runs;
+  assert.equal(remaining.runId, "r2");
+  assert.equal(remaining.classification, "waiting");
+});
+
+test("CLI orders worker questions independently from local receipts across resume and follow-up", (t) => {
+  const { init, approve, send, get, path, read, run } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const work = { session: get(alpha, "controls").session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  // Put launch in the past, leaving room for worker updates before first observe.
+  const board = get(alpha, "show");
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const ago = (seconds) => new Date(now - seconds * 1000).toISOString();
+  work.session = ago(600);
+  for (const [i, row] of board.history.entries()) {
+    row.at = ago(600 - i);
+    const payload = JSON.parse(row.payload);
+    if (payload.session) row.payload = JSON.stringify({ ...payload, session: work.session });
+  }
+  fs.writeFileSync(path("board.json"), JSON.stringify(board));
+  let rev = 5;
+  const record = (op, fields) => send(alpha, rev++, op, { ...work, ...fields });
+  const ids = { taskId: "worker", runId: "first", childThreadId: "thread" };
+  record("observe", { ...ids, state: "running", clientRequestId });
+  const running = {
+    taskId: ids.taskId, childRunId: ids.runId, childThreadId: ids.childThreadId,
+    status: "running", workState: "working", hasPendingChildRuns: false,
+  };
+  const wake = (updatedAt, question, native = running) => record("reconcile", {
+    source: "wake", question, native: { ...native, updatedAt, hasPendingQuestion: !!question },
+  });
+  // Give the synthetic worker room to make progress after a persisted undated question.
+  const backdateReceipts = (start, seconds) => {
+    const saved = get(alpha, "show");
+    for (const [i, row] of saved.history.slice(start).entries()) row.at = ago(seconds - i);
+    fs.writeFileSync(path("board.json"), JSON.stringify(saved));
+  };
+  const verify = (question, time) => {
+    const [saved] = get(alpha, "show").tasks;
+    const state = question ? "waiting" : "running";
+    assert.equal(saved.state, state);
+    assert.equal(saved.attempts[0].state, state);
+    assert.equal(saved.question, question ?? null);
+    const handoff = get(alpha, "handoff");
+    assert.equal(handoff.unfinished[0].question, question);
+    assert.equal(handoff.nextActions.some((a) => a.includes("pending questions")), !!question);
+    for (const report of [handoff, get(alpha, "controls")]) {
+      const row = report.recovery.runs.at(-1);
+      assert.equal(row.classification, question ? "waiting" : "active");
+      assert.equal(row.lastActivityAt, time);
+    }
+    assert.equal(JSON.parse(read("supervision.json")).recovery.waiting, Number(!!question));
+    const recovery = run(alpha, ["recover"]);
+    assert.match(recovery, new RegExp(Number(!!question) + " waiting"));
+    assert.doesNotMatch(recovery + read("supervision.json"), /private question/);
+  };
+  wake(ago(120).replace(".000Z", "Z"), "private question 1");
+  verify("private question 1", ago(120));
+  wake(ago(120), "private question 2");
+  wake(ago(120));
+  verify("private question 2", ago(120));
+  wake(undefined, "private question 2b");
+  backdateReceipts(5, 119);
+  // Replaying the same event key cannot give this question a new receipt.
+  const persisted = get(alpha, "show").history.at(-1);
+  send(alpha, rev - 1, "reconcile", JSON.parse(persisted.payload));
+  assert.deepEqual(get(alpha, "show").history.at(-1), persisted);
+  const next = rev;
+  wake(ago(116));
+  verify("private question 2b", ago(120));
+  wake(ago(100));
+  verify(undefined, ago(100));
+  wake(undefined, "private question 3");
+  wake(ago(99));
+  verify("private question 3", ago(100));
+  wake(undefined);
+  wake(undefined, "private question 4");
+  backdateReceipts(next, 101);
+  wake(ago(110));
+  wake(ago(97));
+  verify("private question 4", ago(100));
+  const future = ago(-3600);
+  wake(future);
+  verify("private question 4", ago(100));
+  wake(ago(90));
+  verify(undefined, ago(90));
+  wake(future, "private question 5");
+  verify("private question 5", ago(90));
+  wake(undefined, "private question 5b");
+  wake(ago(80));
+  verify("private question 5b", ago(90));
+  const saved = get(alpha, "show");
+  const later = { now: now + 7200000 };
+  const replay = controlStatus(saved, later);
+  assert.equal(replay.recovery.runs[0].lastActivityAt, ago(90));
+  assert.equal(replay.recovery.counts.waiting, 1);
+  for (const delta of [-0.5, 0, 0.5]) {
+    const updatedAt = ago(-3600 - delta);
+    const { recovery } = recoveryPlan(saved, {
+      ...alpha, session: work.session, signals: [{ ...running, updatedAt }],
+    }, later);
+    assert.equal(recovery.counts.waiting, Number(delta <= 0));
+    assert.equal(recovery.runs[0].lastActivityAt, delta <= 0 ? ago(90) : updatedAt);
+  }
+  record("observe", { state: "unknown" });
+  record("pause", { reason: "owner" });
+  wake(ago(70));
+  verify(undefined, ago(70));
+  assert.equal(record("resume", { reason: "owner" }).phase, "open");
+  const followup = { taskId: "next", runId: "second" };
+  record("observe", { state: "running", followup });
+  wake(ago(75), "private question 6", {
+    ...running, taskId: followup.taskId, childRunId: followup.runId,
+  });
+  wake(ago(60));
+  verify("private question 6", ago(75));
+  record("halt", { reason: "owner" });
+  assert.throws(() => send(alpha, rev, "resume", { ...work, reason: "owner" }), /Reconcile/);
+});
+
+test("CLI preserves undated and local questions until newer progress or exact settlement", (t) => {
+  const { init, approve, send, get, run, read } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const session = get(alpha, "controls").session;
+  const work = { session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  const ids = { taskId: "native", runId: "run", childThreadId: "child" };
+  send(alpha, 5, "observe", { ...work, ...ids, clientRequestId, state: "running" });
+  const initial = get(alpha, "show").history.at(-1).at;
+  const running = {
+    taskId: ids.taskId, childThreadId: ids.childThreadId, childRunId: ids.runId,
+    status: "running", workState: "working", hasPendingChildRuns: false, hasPendingQuestion: false,
+  };
+  const wake = (rev, native, extra) =>
+    send(alpha, rev, "reconcile", { ...work, source: "wake", native, ...extra });
+  const outstanding = (question, activity) => {
+    const [task] = get(alpha, "show").tasks;
+    assert.equal(task.state, "waiting");
+    assert.equal(task.attempts[0].state, "waiting");
+    assert.equal(task.attempts[0].executedModel, undefined);
+    assert.equal(task.question, question);
+    const handoff = get(alpha, "handoff");
+    assert.equal(handoff.unfinished[0].question, question);
+    assert.match(handoff.nextActions.join(" "), /Verify pending questions/);
+    for (const report of [get(alpha, "controls"), handoff]) {
+      assert.equal(report.recovery.counts.waiting, 1);
+      assert.equal(report.recovery.runs[0].lastActivityAt, activity);
+    }
+    assert.equal(JSON.parse(read("supervision.json")).recovery.waiting, 1);
+    assert.match(run(alpha, ["recover"]), /1 waiting/);
+  };
+  wake(6, { ...running, hasPendingQuestion: true }, { question: "Which DB?" });
+  const stale = { ...running, updatedAt: initial };
+  for (const rev of [7, 7, 8]) wake(rev, stale, { executedModel: "stale" });
+  outstanding("Which DB?", initial);
+  const newer = { ...running, updatedAt: new Date().toISOString() };
+  assert.throws(() => wake(9, { ...newer, childRunId: "wrong" }), /run ID mismatch/);
+  wake(9, newer);
+  assert.equal(get(alpha, "show").tasks[0].question, null);
+  assert.equal(get(alpha, "controls").recovery.counts.active, 1);
+
+  send(alpha, 10, "observe", { ...work, state: "waiting", question: "Which branch?" });
+  const receipt = get(alpha, "show").history.at(-1).at;
+  // Later than the previous native clock, but earlier than the local question.
+  const delayed = { ...running, updatedAt: new Date(Date.parse(receipt) - 1).toISOString() };
+  const plan = JSON.parse(run(alpha, ["reconcile"], JSON.stringify({
+    ...alpha, session, signals: [delayed, delayed],
+  })));
+  assert.equal(plan.recovery.counts.waiting, 1);
+  wake(11, delayed, { executedModel: "stale" });
+  wake(12, { ...running, updatedAt: receipt });
+  outstanding("Which branch?", receipt);
+  wake(13, { ...stale, status: "completed", workState: "result_available" },
+    { result: "verified", commit: base });
+  const [done] = get(alpha, "show").tasks;
+  assert.equal(done.state, "completed");
+  assert.equal(done.question, null);
+  assert.deepEqual(get(alpha, "controls").pending, []);
+  assert.equal(get(alpha, "handoff").recovery.counts.waiting, 0);
+});
+
+test("delayed question text fills a local or child wait without replacing newer evidence", (t) => {
+  const { init, approve, send, get, read } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const { session } = get(alpha, "controls");
+  const work = { session, id: "work", attempt: "k3" };
+  const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog });
+  const ids = { taskId: "task", runId: "run", childThreadId: "child" };
+  send(alpha, 5, "observe", { ...work, ...ids, state: "running", clientRequestId });
+  const running = {
+    taskId: ids.taskId, childRunId: ids.runId, childThreadId: ids.childThreadId,
+    status: "running", workState: "working", hasPendingChildRuns: false,
+  };
+  let rev = 6;
+  const wake = (native, fields) =>
+    send(alpha, rev++, "reconcile", { ...work, source: "wake", native, ...fields });
+  const saved = () => JSON.parse(read("board.json")).tasks[0];
+  const activity = () => get(alpha, "controls").recovery.runs[0].lastActivityAt;
+  const metadata = { executedModel: "current", branch: "current", metrics: { steps: 5 } };
+  for (const wait of ["local", "child", "offset", "overflow"]) {
+    const updatedAt = new Date().toISOString();
+    wake({ ...running, updatedAt });
+    const stale = { ...running, updatedAt: new Date().toISOString() };
+    if (wait === "local") send(alpha, rev++, "observe", { ...work, state: "waiting", ...metadata });
+    else if (wait === "child") wake({ ...running, hasPendingChildRuns: true }, metadata);
+    else {
+      const bad = wait === "offset" ? updatedAt.replace("Z", "+00:00") : "2026-02-30T00:00:00Z";
+      wake({ ...running, updatedAt: bad, hasPendingQuestion: true }, { ...metadata, question: wait });
+    }
+    const before = saved();
+    const clock = activity();
+    assert.equal(before.state, "waiting");
+    if (wait !== "local") assert.equal(clock, updatedAt);
+    const question = before.question ?? "Which branch?";
+    for (const text of ["Which branch?", "Different question?"]) {
+      wake({ ...stale, hasPendingQuestion: true }, {
+        question: text, executedModel: "old", branch: "other", metrics: { steps: 1 },
+      });
+      wake(stale);
+      assert.deepEqual(saved(), { ...before, question });
+      assert.equal(activity(), clock);
+    }
+    assert.equal(get(alpha, "handoff").unfinished[0].question, question);
+    wake({ ...running, updatedAt: new Date().toISOString() });
+    assert.equal(saved().state, "running");
+    assert.equal(saved().question, null);
+  }
+});
+
+function liveRuns(t, count = 2) {
+  const { init, approve, send, get, read, run } = fixture(t);
+  init(alpha);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const { session } = get(alpha, "controls");
+  const work = { session, id: "work", attempt: "k3" };
+  let revision = 4;
+  function record(op, fields) {
+    const reply = send(alpha, revision, op, { ...work, ...fields });
+    revision++;
+    return reply;
+  }
+  const { clientRequestId } = record("launch", { proposal: "k1", catalog });
+  const ids = (i) => ({ taskId: "task" + i, runId: "run" + i });
+  record("observe", { ...ids(1), childThreadId: "child", clientRequestId, state: "running" });
+  if (count === 2) record("observe", { state: "running", followup: ids(2) });
+  const signal = (i, fields) => ({
+    taskId: ids(i).taskId, childRunId: ids(i).runId, childThreadId: "child",
+    status: "running", workState: "working", updatedAt: new Date().toISOString(),
+    hasPendingQuestion: false, hasPendingChildRuns: false, ...fields,
+  });
+  const reply = (native, question) =>
+    record("reconcile", { source: "reply", native, question, commit: base, result: "verified" });
+  const show = () => JSON.parse(read("board.json"));
+  const plan = (...signals) => JSON.parse(run(alpha, ["reconcile"],
+    JSON.stringify({ ...alpha, session, signals })));
+  function verify(state, question, waiting) {
+    const before = read("board.json");
+    const [task] = get(alpha, "show").tasks;
+    assert.equal(task.state, state);
+    assert.equal(task.attempts[0].state, state);
+    assert.equal(task.question ?? null, question);
+    const handoff = get(alpha, "handoff");
+    assert.equal(handoff.unfinished[0].question ?? null, question);
+    const saved = controlStatus(show()).recovery;
+    assert.equal(saved.counts.waiting, waiting);
+    assert.deepEqual(handoff.recovery.counts, saved.counts);
+    assert.deepEqual(get(alpha, "controls").recovery.counts, saved.counts);
+    const summary = read("supervision.json");
+    assert.ok(Buffer.byteLength(summary) <= 4096);
+    assert.doesNotMatch(summary, /private question/);
+    assert.deepEqual(JSON.parse(summary).recovery, {
+      ...saved.counts, waitingAttempts: saved.waitingAttempts.length,
+    });
+    assert.equal(read("board.json"), before);
+    return handoff;
+  }
+  return { record, signal, reply, show, plan, verify };
+}
+
+for (const first of [1, 2]) {
+  const second = 3 - first;
+  test("CLI retains concurrent questions and resolves the survivor after run " + first + " settles", (t) => {
+    const { record, signal, reply, show, plan, verify } = liveRuns(t);
+    const ask = (i) => reply(signal(i, { hasPendingQuestion: true }), "private question " + i);
+    const delayed = signal(second);
+    ask(first);
+    reply(delayed);
+    reply(signal(second, { status: "queued" }));
+    verify("waiting", "private question " + first, 1);
+    ask(second);
+    const report = verify("waiting", "private question " + second, 2);
+    assert.deepEqual(report.unfinished[0].questions.map((q) => q.runId),
+      ["run" + second, "run" + first]);
+    const before = show();
+    assert.equal(plan(signal(first)).recovery.counts.waiting, 1);
+    assert.deepEqual(show(), before);
+    reply(signal(second));
+    verify("waiting", "private question " + first, 1);
+    reply(signal(first));
+    verify("running", null, 0);
+
+    record("observe", { state: "waiting", question: "private question shared" });
+    const stale = signal(second, { updatedAt: show().history.at(-1).at });
+    const done = signal(first, { status: "completed", workState: "result_available" });
+    assert.equal(plan(done, stale).recovery.waitingAttempts.length, 1);
+    assert.equal(plan(done, signal(second)).recovery.waitingAttempts.length, 0);
+    reply(done);
+    reply(stale);
+    const partial = verify("waiting", "private question shared", 0);
+    assert.equal(partial.recovery.waitingAttempts.length, 1);
+    if (first === 1) {
+      reply(signal(second));
+      verify("running", null, 0);
+    }
+    ask(second);
+    verify("waiting", "private question " + second, 1);
+    reply(signal(second));
+    verify("running", null, 0);
+    reply(signal(second, { status: "completed", workState: "result_available" }));
+    assert.equal(show().tasks[0].state, "completed");
+  });
+
+  test("CLI needs both exact live runs after an ID-less unknown, starting with run " + first, (t) => {
+    const { record, signal, reply, show, plan, verify } = liveRuns(t);
+    reply(signal(first));
+    reply(signal(second));
+    const clocks = () => controlStatus(show()).recovery.runs.map((r) => r.lastActivityAt);
+    const prior = clocks();
+    record("observe", { state: "unknown" });
+    record("pause", { reason: "owner" });
+    const resume = () => record("resume", { reason: "owner" });
+    const one = signal(first, { updatedAt: undefined });
+    const two = signal(second, { updatedAt: undefined });
+    assert.equal(plan(one, one).recovery.counts.unknown, 1);
+    assert.equal(plan(one, two).recovery.counts.active, 2);
+    assert.throws(resume, /Reconcile/);
+    reply(one);
+    reply(one);
+    assert.equal(verify("unknown", null, 0).recovery.counts.unknown, 1);
+    assert.throws(resume, /Reconcile/);
+    assert.throws(() => reply({ ...two, childRunId: one.childRunId }), /mismatch/);
+    assert.throws(resume, /Reconcile/);
+    reply(two);
+    assert.equal(verify("running", null, 0).recovery.counts.active, 2);
+    assert.deepEqual(clocks(), prior);
+    assert.equal(resume().phase, "open");
+    record("halt", { reason: "owner" });
+    assert.throws(resume, /Reconcile/);
+  });
+}
+
+test("CLI child waits drop answered text and reject duplicates after native or local progress", (t) => {
+  const { record, signal, reply, verify } = liveRuns(t, 1);
+  for (const answer of ["children", "running", "local"]) {
+    const question = signal(1, { hasPendingQuestion: true });
+    reply(question, "private question " + answer);
+    if (answer === "local") record("observe", { state: "running" });
+    if (answer === "running") reply(signal(1));
+    reply(signal(1, { hasPendingChildRuns: true }));
+    verify("waiting", null, 1);
+    reply(question, "private question " + answer);
+    verify("waiting", null, 1);
+    reply(signal(1, { hasPendingQuestion: true }), "private question new");
+    verify("waiting", "private question new", 1);
+    reply(signal(1));
+  }
 });

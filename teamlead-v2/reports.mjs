@@ -1,10 +1,13 @@
 import { execFileSync } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
 import { memoryCommand } from "./memory.mjs";
 import { memory, requireThat as check } from "./files.mjs";
 import { memoryHealth } from "./health.mjs";
 import { deliveryReport } from "./delivery.mjs";
 import { handoff } from "./handoff.mjs";
-import { bindingId } from "./sessions.mjs";
+import { bindingId, projectBoards } from "./sessions.mjs";
+import { readiness } from "./scheduling.mjs";
+import { recoveryOptions } from "./supervision.mjs";
 
 export function checkout(root) {
   const status = execFileSync(
@@ -55,7 +58,41 @@ export function healthReport(project) {
   return memoryHealth(notes(project));
 }
 
-export function sessionReport(project, board, thread, mode) {
+export function verifyDispatchBase(project, board, git) {
+  return (assignment) => {
+    if (assignment.host !== board.environment || assignment.role === "review") return;
+    git ??= checkout(project.root);
+    check(
+      existsSync(assignment.repository) &&
+        realpathSync(assignment.repository) === realpathSync(project.root) &&
+        git.branch === assignment.branch &&
+        git.head === assignment.base,
+      "Dispatch checkout changed. Propose the new base for approval. Replace started tasks using new IDs.",
+    );
+  };
+}
+
+function candidates(project, board, thread, git, resources) {
+  if (!thread || board?.phase !== "open" || board.lead !== thread || board.proposal?.status !== "approved")
+    return;
+  try {
+    const { ready, blocked } = readiness(
+      board,
+      projectBoards(project.root),
+      resources,
+      verifyDispatchBase(project, board, git),
+      project,
+    );
+    const outstanding = new Set(
+      board.tasks.filter((t) => !["accepted", "completed"].includes(t.state)).map((t) => t.id),
+    );
+    return { ready, blocked: blocked.filter((t) => outstanding.has(t.id)) };
+  } catch {
+    // A damaged peer prevents a readiness claim, never inspection of this session.
+  }
+}
+
+export function sessionReport(project, board, thread, mode, { snapshot, resources, options } = {}) {
   check(mode === undefined || mode === "digest", "Use handoff [digest]");
   const git = checkout(project.root);
   if (mode === "digest") {
@@ -104,6 +141,7 @@ export function sessionReport(project, board, thread, mode) {
   }
   const entries = notes(project);
   const health = memoryHealth(entries);
+  const deliveries = deliveryReport(board).tasks;
   let incidentStatus;
   try {
     incidentStatus = memoryCommand(project, "status");
@@ -111,9 +149,24 @@ export function sessionReport(project, board, thread, mode) {
     // Losing access to incident evidence must not hide cancellation or recovery state.
   }
   return {
-    ...handoff({ board, notes: entries, git, thread, incidentStatus }),
-    ...(!incidentStatus && {incidents:{unavailable:true, reason:"Check the memory lock and run memory incident list before using incident evidence."}}),
-    deliveries: deliveryReport(board).tasks.flatMap(
+    ...handoff({
+      board,
+      notes: entries,
+      git,
+      thread,
+      incidentStatus,
+      deliveries,
+      snapshot,
+      options: { ...recoveryOptions(project, board), ...options },
+      availability: candidates(project, board, thread, git, resources),
+    }),
+    ...(!incidentStatus && {
+      incidents: {
+        unavailable: true,
+        reason: "Check the memory lock and run memory incident list before using incident evidence.",
+      },
+    }),
+    deliveries: deliveries.flatMap(
       ({ id, snapshot, integrated, transferred, pushed, installed, running }) =>
         snapshot
           ? [

@@ -1,8 +1,29 @@
-import { atomic, privateText } from "./files.mjs";
+import { lstatSync } from "node:fs";
+import { atomic, privateText, safe } from "./files.mjs";
+import { hostEpoch } from "./claims.mjs";
+import { controlStatus } from "./controls.mjs";
 import { incidents } from "./incidents.mjs";
 import { bindingId, sessionFile, sessions } from "./sessions.mjs";
 
 export const incidentSession = (state) => bindingId(state) + "/" + state.history[0].at;
+// Consult only the existing local connection fence. No peer calls on return.
+export function recoveryOptions(p, state) {
+  return {
+    connected(host) {
+      try {
+        // Reject special files and oversized registries before hostEpoch
+        // checks the checkout authority and the host's connection state.
+        const file = safe(p.common, "teamlead-v2-hosts.json");
+        const stat = lstatSync(file);
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) return false;
+        return hostEpoch(p, state.environment, host) !== null;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 const counts = () => ({
   incidents: { total: 0, unresolved: 0, missed: 0 },
   tests: { passed: 0, failed: 0 },
@@ -36,9 +57,21 @@ export function refreshSupervision(p, boards = sessions(p.root, undefined, () =>
         };
         const file = sessionFile(p.root, id, "supervision.json");
         const before = privateText(file, 4096);
-        const encode = (capturedAt) => JSON.stringify({ ...summary, capturedAt }) + "\n";
+        const now = Date.now();
+        const capturedAt = new Date(now).toISOString();
+        const encode = (at) => JSON.stringify({ ...summary, capturedAt: at }) + "\n";
+        // The v1 identity and incident counts take priority over optional fields.
+        try {
+          const { recovery } = controlStatus(state, { ...recoveryOptions(p, state), now });
+          summary.recovery = {
+            ...recovery.counts, waitingAttempts: recovery.waitingAttempts.length,
+          };
+          if (Buffer.byteLength(encode(capturedAt)) > 4096) delete summary.recovery;
+        } catch {
+          // An incomplete historical attempt must not suppress the base summary.
+        }
         if (before && before === encode(JSON.parse(before).capturedAt)) continue;
-        const next = encode(new Date().toISOString());
+        const next = encode(capturedAt);
         if (Buffer.byteLength(next) <= 4096) atomic(file, before, next);
       } catch {
         // A damaged dashboard file must not block another lead's controls.
