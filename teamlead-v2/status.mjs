@@ -1,0 +1,1251 @@
+// One status contract for lead chat, dashboard fixtures and the read-only observer.
+//
+//   statusSnapshot(board, { now, since, changeLimit, after, taskLimit })
+//   formatStatus(snapshot)       text summary on demand
+//   formatTransitions(snapshot)  meaningful changes only, or "" when there are none
+//   formatReport(snapshot)       both together, with the current state stated once
+//   parseStatusRequest(input)    strict check of the options a remote caller may set
+//
+// Everything here is pure. The caller reads the board and supplies the clock. A snapshot
+// holds identifiers, enums, counts, commits and timestamps only. Titles, goals, reasons,
+// questions, proofs, findings, branches, paths and native T3 IDs never enter it.
+//
+// "unknown" means the board cannot establish the value. null means it does not apply.
+// "withheld" means a value exists but is not a safe identifier. An unsafe task, attempt
+// or binding identifier becomes "ref-" plus 12 hex characters of its SHA-256, so equal
+// identifiers still match. All values are recorded board state, never a live T3 check.
+//
+// A stop or cancellation counts as confirmed only when valid terminal outcomes and the
+// recorded states agree. An attempt that is missing or contradicts itself is reported as
+// attempt-uncertain and stays unresolved.
+//
+// A change item says what its event left behind when it was applied. Later events never
+// alter it.
+//   outcome   for reconcile, the state of the whole attempt, as the board recorded it
+//   run       for reconcile, the one native run the evidence was about, as { number, total,
+//             status }. A run can fail or finish while the attempt continues, or be the
+//             last one to report after a newer run decided the result.
+//   requires  "assessment" on the review that made a fresh assessment mandatory
+// They are "unknown" when the history cannot be replayed to the recorded state.
+//
+// A task whose next step is a new reservation is checked against the approved proposal:
+//   outside-proposal   the approved proposal does not include the task
+//   proposal-mismatch  it does, but the task, assignment or last attempt differs from it
+// Its next step is then "approval", because reserve would refuse it.
+//
+// Integration seams. Status runs the core's own rules on scratch copies, so changes to
+// them carry over without an edit here:
+//   controls.reconcile              attempt state and run outcome (replay)
+//   policy.apply, review            the mandatory assessment rule (replay)
+//   proposal.authorizeReservation   the proposal check (proposalBlocker)
+// The replay relies on three details: reconcile stores outcome.key as the event key, sets
+// t.question from the event when it makes an attempt wait, and only reserve, launch,
+// observe and reconcile change an attempt's state.
+//
+// scheduling combines the phase with explicit owner approval and nothing else:
+//   allowed            open, and the current proposal is approved
+//   approval-required  open, but the proposal is missing, pending or rejected
+//   suspended, closed  the phase, whatever the proposal says
+//   unknown            open, but the recorded approval cannot be verified
+// "allowed" does not mean that a task is ready or that work may start. Dependencies,
+// seats and live capacity are checked when a task is reserved.
+import { active, checkRevision, controlStatus, reconcile } from "./controls.mjs";
+import { deliveryReport } from "./delivery.mjs";
+import { hash, requireThat as check } from "./files.mjs";
+import { summary } from "./incidents.mjs";
+import { integrationStatus, remainingCorrections } from "./integration.mjs";
+import { apply } from "./policy.mjs";
+import { authorizeReservation } from "./proposal.mjs";
+import { bindingId } from "./sessions.mjs";
+
+export const STATUS_SCHEMA = "teamlead.status";
+export const STATUS_VERSION = 1;
+
+const UNKNOWN = "unknown";
+const PAGE = 50;
+const LIST = 20;
+const PER_TASK = 10;
+const RESYNC_GAP = 500;
+
+const phases = new Set(["open", "pause", "halt", "closed"]);
+const taskStates = new Set([
+  "planned",
+  "reserved",
+  "running",
+  "waiting",
+  "unknown",
+  "stopping",
+  "completed",
+  "failed",
+  "cancelled",
+  "blocked",
+  "stale",
+  "accepted",
+]);
+const nativeStates = new Set([...taskStates, "queued", "starting", "interrupted"]);
+const terminalStates = new Set(["cancelled", "interrupted", "completed", "failed"]);
+const outcomeSources = new Set(["wake", "recovery", "reply"]);
+const cancelStates = new Set([
+  "needed",
+  "unidentified",
+  "requested",
+  "acknowledged",
+  "cancel_requested",
+  "failed",
+]);
+// Next steps that need a new reservation, and with it an approved proposal.
+const reservations = new Set(["dispatch", "retry", "revalidate"]);
+// Operations worth a chat line regardless of outcome. Others depend on what they report.
+const notable = new Set([
+  "propose",
+  "approve",
+  "reject",
+  "permission",
+  "extend",
+  "launch",
+  "cancel",
+  "change",
+  "assess",
+  "resolve",
+  "accept",
+  "approve-landing",
+  "delivery",
+  "pause",
+  "halt",
+  "resume",
+  "close",
+]);
+const schedulingOperations = new Set([
+  "propose",
+  "approve",
+  "reject",
+  "pause",
+  "halt",
+  "resume",
+  "close",
+]);
+const operations = new Set([
+  ...notable,
+  "init",
+  "plan",
+  "budget",
+  "reserve",
+  "observe",
+  "reconcile",
+  "check",
+  "review",
+  "note",
+]);
+
+const count = (n) => Number.isSafeInteger(n) && n >= 0;
+const limit = (n) => n === "unlimited" || count(n);
+const smaller = (a, b) => (a === "unlimited" ? b : b === "unlimited" ? a : Math.min(a, b));
+const sha = (s) => typeof s === "string" && /^[a-f0-9]{40}$/.test(s);
+const list = (v) => (Array.isArray(v) ? v : []);
+const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const oneOf = (set, v) => (set.has(v) ? v : UNKNOWN);
+const known = (ok, v) => (ok ? v : UNKNOWN);
+const timestamp = (s) =>
+  typeof s === "string" &&
+  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(s) &&
+  Number.isFinite(Date.parse(s));
+
+// Shape alone admits a pasted token, so reuse the credential checks of private memory.
+function safe(value, pattern = /^\w[\w.:@+-]{0,127}$/) {
+  if (typeof value !== "string" || !pattern.test(value) || value.includes("..")) return false;
+  try {
+    summary(value, 128);
+    return true;
+  } catch {
+    return false;
+  }
+}
+const ref = (value) =>
+  value == null ? null : safe(value) ? value : "ref-" + hash(String(value)).slice(0, 12);
+
+// Model names can hold slashes, such as org/model:tag, so paths and URIs need their own
+// check. Every segment must start with a word character, which excludes empty, dot and
+// trailing segments. A colon is allowed only in the last segment and never after a drive
+// letter or URI scheme. A common system or home directory cannot be an earlier segment.
+const routeShape = /^(?:\w[\w.@+[\]-]*\/)*\w[\w.:@+[\]-]*$/;
+const pathShape =
+  /(?:^|\/)(?:(?:[a-z]|data|file|mailto|urn):|(?:users|volumes|home|root|etc|private|var|tmp)\/)/i;
+// A relative file path has the same shape as a route, so a known file extension at the end
+// decides. Versions such as model-2.5 or model.v2 and dotted vendor names are not listed.
+const fileShape = new RegExp(
+  "/[^/]*\\.(?:" +
+    [
+      "json[5cl]?|ndjson|ya?ml|toml|ini|cfg|conf|config|env|properties|xml|plist|tf|tfvars|hcl",
+      "csv|tsv|txt|mdx?|rst|log|pdf|docx?|xlsx?|pptx?|od[pst]|rtf|html?|css|scss|less",
+      "[cm]?[jt]s|[jt]sx|vue|svelte|py|pyi|ipynb|rb|go|rs|java|kts?|swift|scala|php|pl|lua",
+      "sh|bash|zsh|fish|ps1|bat|cmd|c|h|cc|cpp|cxx|hpp|cs|r|sql|proto|graphql|gradle|cmake|mk",
+      "db|sqlite3?|parquet|lock|patch|diff|bak|orig|old|tmp|swp|zip|tar|t?gz|bz2|xz|7z|rar",
+      "pem|key|crt|cer|p12|pfx|jks|gpg|asc|png|jpe?g|gif|svg|webp|ico|mp[34]|wav|mov",
+      "dmg|exe|dll|so|dylib|jar|war|wasm|gguf|safetensors|onnx|ckpt|pth?|bin|pkl|npy",
+    ].join("|") +
+    ")(?:\\.\\w+)*(?:[:@[].*)?$",
+  "i",
+);
+const label = (value) =>
+  typeof value !== "string" || !value.trim()
+    ? UNKNOWN
+    : value.length <= 128 &&
+        safe(value, routeShape) &&
+        !pathShape.test(value) &&
+        !fileShape.test(value)
+      ? value
+      : "withheld";
+
+const mark = ({ key, at }) => hash(JSON.stringify([key, at])).slice(0, 16);
+
+function bounded(items, size = LIST) {
+  return {
+    total: items.length,
+    items: items.slice(0, size),
+    omitted: Math.max(0, items.length - size),
+  };
+}
+
+// A remote caller can choose a starting point and page sizes. It can never name a
+// path, project or thread, and a rejected request does not echo what was sent.
+export function parseStatusRequest(input = {}) {
+  const fields = (value, allowed) =>
+    check(
+      object(value) && Object.keys(value).every((k) => allowed.includes(k)),
+      "Invalid status request",
+    );
+  fields(input, ["since", "changeLimit", "after", "taskLimit"]);
+  const { since, after, changeLimit = LIST, taskLimit = 25 } = input;
+  if (since !== undefined) {
+    fields(since, ["session", "revision", "mark"]);
+    check(
+      timestamp(since.session) &&
+        count(since.revision) &&
+        (since.mark === undefined ||
+          (typeof since.mark === "string" && /^[a-f0-9]{16}$/.test(since.mark))),
+      "Invalid status request",
+    );
+  }
+  if (after !== undefined) {
+    fields(after, ["session", "revision", "offset"]);
+    check(
+      timestamp(after.session) && count(after.revision) && count(after.offset),
+      "Invalid status request",
+    );
+  }
+  for (const size of [changeLimit, taskLimit])
+    check(count(size) && size > 0 && size <= PAGE, "Invalid status request");
+  return { since, after, changeLimit, taskLimit };
+}
+
+function settledRun({ outcome: o }) {
+  return (
+    object(o) &&
+    terminalStates.has(o.status) &&
+    (o.source === undefined || outcomeSources.has(o.source)) &&
+    (o.key === undefined || (typeof o.key === "string" && o.key.trim() !== ""))
+  );
+}
+
+const runs = (a) => [a, ...a.followups];
+
+// Early boards settled an attempt without outcomes. Once a run has an outcome, a
+// cancellation or a tracked launch, every run needs an outcome and the last one must match.
+function settledAttempt(a) {
+  if (!["completed", "failed", "cancelled"].includes(a.state)) return false;
+  const all = runs(a);
+  const tracked =
+    (a.clientRequestId && a.taskId) ||
+    all.some((run) => run.outcome != null || run.cancellation != null);
+  if (!tracked) return true;
+  if (!all.every(settledRun)) return false;
+  const { status } = all.at(-1).outcome;
+  return a.state === (status === "interrupted" ? "cancelled" : status);
+}
+
+// Says whether the attempts account for all work the task may have started.
+// "partial" means that an attempt is missing or unreadable.
+function activity(raw, t) {
+  const entries = raw.attempts ?? [];
+  const complete =
+    Array.isArray(entries) &&
+    entries.every(
+      (a) =>
+        object(a) &&
+        (a.followups == null || (Array.isArray(a.followups) && a.followups.every(object))),
+    ) &&
+    t.attempts.slice(0, -1).every(settledAttempt);
+  const last = t.attempts.at(-1);
+  if (!last)
+    return complete &&
+      ["planned", "completed", "accepted", "failed", "cancelled", "blocked"].includes(t.state)
+      ? "verified"
+      : "partial";
+  if (active(last)) {
+    const settled = runs(last).filter(settledRun).length;
+    const claimed = runs(last).filter((run) => run.outcome != null).length;
+    // The outcome of the last open run would have settled the attempt as well.
+    return complete && claimed === settled && settled < runs(last).length
+      ? "verified"
+      : "inconsistent";
+  }
+  if (!settledAttempt(last)) return "inconsistent";
+  return complete && !active(t) ? "verified" : "partial";
+}
+
+// The control report trusts any outcome and any inactive attempt. Give it a copy in which
+// only valid outcomes remain and work that cannot be ruled out stays outstanding.
+function outstanding(t) {
+  const attempts = t.attempts.map((a) => {
+    const [first, ...followups] = runs(a).map((run) =>
+      settledRun(run) ? run : { ...run, outcome: undefined },
+    );
+    return { ...first, followups };
+  });
+  const last = attempts.at(-1);
+  if (t.activity === "inconsistent") {
+    if (!active(last)) last.state = UNKNOWN;
+    if (runs(last).every(settledRun)) (last.followups.at(-1) ?? last).outcome = undefined;
+  } else if (t.activity === "partial")
+    attempts.push({ state: UNKNOWN, followups: [], missing: true });
+  return { ...t, attempts };
+}
+
+// Older boards can lack later fields. Fill what the shared reports need on a copy and
+// remember which evidence was missing, so an absent list is not reported as empty.
+function normalize(t) {
+  check(object(t) && typeof t.id === "string" && t.id, "Cannot verify TeamLead board");
+  const attempts = list(t.attempts)
+    .filter(object)
+    .map((a) => ({ ...a, followups: list(a.followups).filter(object) }));
+  return {
+    ...t,
+    attempts,
+    activity: activity(t, { ...t, attempts }),
+    deps: list(t.deps),
+    pins: object(t.pins) ? t.pins : {},
+    checks: list(t.checks).filter(object),
+    reviews: list(t.reviews).filter(object),
+    decisions: list(t.decisions).filter(object),
+    resolved: list(t.resolved),
+  };
+}
+
+// A malformed or ambiguous list is unknown. An empty one means no options were set.
+// optionsOmitted counts the options that a long list leaves out.
+function options(value) {
+  const pairs = Array.isArray(value)
+    ? value.map((o) => [o?.id, o?.value])
+    : object(value)
+      ? Object.entries(value)
+      : null;
+  if (
+    !pairs?.every(([k]) => typeof k === "string" && k.trim()) ||
+    new Set(pairs.map(([k]) => k)).size !== pairs.length
+  )
+    return { options: UNKNOWN, optionsOmitted: UNKNOWN };
+  const { items, omitted } = bounded(pairs, PER_TASK);
+  return {
+    options: Object.fromEntries(
+      items.map(([k, v]) => [ref(k), typeof v === "boolean" ? v : label(v)]),
+    ),
+    optionsOmitted: omitted,
+  };
+}
+
+function model(t, a) {
+  const target = a?.target ?? t.assignment?.target;
+  const ran = a?.executedModel;
+  const comparable = [ran, target?.model].every((m) => typeof m === "string" && m.trim());
+  return {
+    requested: object(target)
+      ? {
+          provider: label(target.providerInstanceId),
+          model: label(target.model),
+          ...options(target.options),
+        }
+      : UNKNOWN,
+    confirmed: a ? { model: label(ran), ...options(a.actualOptions) } : null,
+    // Compares model IDs only. A missing report is never treated as a match.
+    matches: a ? known(comparable, ran === target?.model) : null,
+  };
+}
+
+// The launch record is written before T3 is called. It proves a claim, not delivery.
+function launch(a) {
+  const sent = a.launch
+    ? "recorded"
+    : a.state === "reserved" && a.clientRequestId
+      ? "not-sent"
+      : UNKNOWN;
+  return { sent, confirmed: Boolean(a.taskId) };
+}
+
+function cancellation(run, value) {
+  const status = oneOf(cancelStates, value);
+  const unsent = ["needed", "unidentified"].includes(status);
+  // Without the attempt or a readable status, nothing shows what was sent.
+  const unclear = run.missing || status === UNKNOWN;
+  return {
+    kind: "cancel",
+    status,
+    sent: unclear ? UNKNOWN : unsent ? "not-sent" : "recorded",
+    receipt: unclear
+      ? UNKNOWN
+      : ({ acknowledged: "received", cancel_requested: "received", failed: "failed" }[status] ??
+        (status === "requested" ? UNKNOWN : null)),
+    // Only a reconciled terminal outcome proves the work stopped.
+    confirmed: settledRun(run),
+  };
+}
+
+function controls(board) {
+  const items = [];
+  // A missing attempt is listed in addition to the last one on record.
+  for (const [t, a] of board.tasks.flatMap((t) =>
+    t.attempts.slice(t.attempts.at(-1)?.missing ? -2 : -1).map((a) => [t, a]),
+  )) {
+    const id = { task: ref(t.id), attempt: ref(a.key) };
+    if (a.launch && !a.taskId && active(a))
+      items.push({
+        ...id,
+        run: 1,
+        kind: "launch",
+        status: "claimed",
+        sent: "recorded",
+        receipt: UNKNOWN,
+        confirmed: false,
+      });
+    for (const [i, run] of runs(a).entries()) {
+      const status =
+        run.cancellation != null
+          ? (run.cancellation.status ?? UNKNOWN)
+          : board.phase === "halt" && active(a) && !run.outcome
+            ? run.taskId
+              ? "needed"
+              : "unidentified"
+            : undefined;
+      if (status) items.push({ ...id, run: i + 1, ...cancellation(run, status) });
+    }
+  }
+  return items.sort((x, y) => x.confirmed - y.confirmed);
+}
+
+// Reservations and launches require an approved proposal with unchanged tasks. A pending or
+// rejected amendment replaces the earlier approval, so the earlier one no longer counts.
+function approval(p) {
+  if (p == null) return null;
+  if (!["pending", "approved", "rejected"].includes(p.status)) return UNKNOWN;
+  const intact =
+    Array.isArray(p.tasks) &&
+    (p.digest === undefined || p.digest === hash(JSON.stringify(p.tasks)));
+  return known(p.status !== "approved" || intact, p.status);
+}
+
+function scheduling(phase, approved) {
+  if (phase !== "open") return phase === "closed" ? "closed" : "suspended";
+  return { approved: "allowed", [UNKNOWN]: UNKNOWN }[approved] ?? "approval-required";
+}
+
+// Asks the core whether the approved proposal still covers a new attempt at this task.
+// Task state matters only for a dispatch or retry. A result can need revalidation before
+// the board marks it stale.
+function proposalBlocker(board, raw, action) {
+  const { assignment } = raw;
+  const state = action === "revalidate" ? "stale" : raw.state;
+  try {
+    authorizeReservation(
+      { ...board, phase: "open", tasks: [{ ...raw, state }] },
+      {
+        id: raw.id,
+        proposal: board.proposal.key,
+        attempt: raw.attempts?.at(-1)?.key,
+        base: assignment?.base,
+        target: assignment?.target,
+        host: assignment?.host,
+      },
+    );
+    return null;
+  } catch {
+    return board.proposal.tasks.some((item) => item?.id === raw.id)
+      ? "proposal-mismatch"
+      : "outside-proposal";
+  }
+}
+
+const proven = (v) => (v === true ? "verified" : v === false ? "mismatch" : UNKNOWN);
+
+function delivery(board, t) {
+  let report;
+  try {
+    [report] = deliveryReport({ ...board, tasks: [t] }).tasks;
+  } catch {
+    // A damaged snapshot proves nothing.
+  }
+  const snapshot = report?.snapshot;
+  return {
+    capturedAt: known(timestamp(snapshot?.capturedAt), snapshot?.capturedAt),
+    integrationCommit: known(sha(snapshot?.integration?.commit), snapshot?.integration?.commit),
+    integrated: proven(report?.integrated),
+    transferred: proven(report?.transferred),
+    pushed: proven(report?.pushed),
+    installed: proven(report?.installed),
+    running: proven(report?.running),
+  };
+}
+
+function describe(board, raw, t, approved) {
+  const a = t.attempts.at(-1);
+  let gate;
+  // While suspended the gate reports only "stop". This is the step that waits behind it.
+  let step;
+  try {
+    gate = integrationStatus(board, t.id);
+    step = integrationStatus({ ...board, phase: "open" }, t.id).action;
+  } catch {
+    // Incomplete older evidence cannot establish a verdict.
+  }
+  const uncertain = t.activity !== "verified";
+  const limits = [board.limit, t.allowance ?? board.limit, board.teamLimit ?? board.limit];
+  const used = known(count(t.corrections), t.corrections);
+  const remaining =
+    used !== UNKNOWN && limits.every(limit) ? remainingCorrections(board, t) : UNKNOWN;
+  const currentEvent = (e) =>
+    e.attempt === a?.key &&
+    e.commit === t.commit &&
+    (a?.resultRev == null || e.rev > a.resultRev);
+  const checkEvent = t.checks.findLast(currentEvent);
+  const checks = !Array.isArray(raw.checks)
+    ? UNKNOWN
+    : checkEvent
+      ? typeof checkEvent.pass === "boolean"
+        ? checkEvent.pass
+          ? "passed"
+          : "failed"
+        : UNKNOWN
+      : "none";
+  const reviewed = Array.isArray(raw.reviews) && gate;
+  // A review without a clear verdict cannot count as clean, advisory or rejected.
+  const clear = reviewed && raw.reviews.every((r) => typeof r?.reject === "boolean");
+  const rejected = t.reviews.some(
+    (r) => r.reject === true && r.commit === t.commit && !t.resolved.includes(r.key),
+  );
+  const open = known(clear, gate?.objections.length);
+  const verdict = !reviewed
+    ? UNKNOWN
+    : rejected
+      ? "rejected"
+      : !clear
+        ? UNKNOWN
+        : gate.review
+          ? "verified"
+          : t.reviews.some((r) => currentEvent(r) && !t.resolved.includes(r.key))
+            ? "advisory"
+            : "none";
+  // A task stays blocked until acceptance, even after a passing recheck or a verified
+  // withdrawal, so the integration gate decides. Unreadable evidence cannot show that the
+  // block was resolved.
+  let limited = t.state === "blocked" && remaining === 0;
+  if (limited && clear && checks !== UNKNOWN) limited = step === "limit";
+  const reserving = !uncertain && reservations.has(step);
+  const uncovered =
+    reserving && approved === "approved" ? proposalBlocker(board, raw, step) : null;
+  const accepted = t.state === "accepted" && !t.stale;
+  const dependencies = t.deps.map((id) => {
+    const upstream = board.tasks.find((item) => item.id === id);
+    return {
+      task: ref(id),
+      state: oneOf(taskStates, upstream?.state),
+      satisfied: upstream ? upstream.state === "accepted" && !upstream.stale : UNKNOWN,
+    };
+  });
+  const blockers = [];
+  const block = (when, code) => when && blockers.push(code);
+  block(t.stale || t.state === "stale", "upstream-changed");
+  block(!accepted && !active(a) && dependencies.some((d) => d.satisfied !== true), "dependency");
+  block(a?.state === "waiting", "question");
+  block(a?.state === "unknown" || uncertain, "attempt-uncertain");
+  block(a?.state === "stopping", "attempt-stopping");
+  block(a?.state === "failed", "attempt-failed");
+  block(a?.state === "cancelled", "attempt-cancelled");
+  block(t.hold, "assessment-required");
+  block(t.assessment?.hold && t.assessment.commit === t.commit, "assessment-held");
+  block(checks === "failed", "check-failed");
+  block(verdict === "rejected", "review-rejected");
+  block(limited, "correction-limit");
+  block(uncovered, uncovered);
+  return {
+    id: ref(t.id),
+    role: known(["implementation", "review"].includes(t.assignment?.role), t.assignment?.role),
+    state: oneOf(taskStates, t.state),
+    attempt: a
+      ? {
+          key: ref(a.key),
+          number: t.attempts.length,
+          state: oneOf(taskStates, a.state),
+          host: ref(a.host) ?? UNKNOWN,
+          launch: launch(a),
+          followups: a.followups.length,
+        }
+      : null,
+    model: model(t, a),
+    corrections: {
+      used,
+      remaining,
+      allowance: t.allowance === undefined ? null : known(limit(t.allowance), t.allowance),
+      rejections: known(count(t.rejections), t.rejections),
+    },
+    dependencies: bounded(dependencies, PER_TASK),
+    reviews: {
+      verdict,
+      total: known(Array.isArray(raw.reviews), t.reviews.length),
+      openObjections: open,
+      priorObjections: known(clear, gate?.priorObjections.length),
+      withdrawn: known(reviewed, t.resolved.length),
+    },
+    blockers,
+    evidence: {
+      commit: t.commit == null ? null : known(sha(t.commit), t.commit),
+      checks,
+      accepted: known(gate, gate?.localAccepted),
+    },
+    delivery: delivery(board, t),
+    next:
+      uncertain && board.phase === "open"
+        ? "reconcile"
+        : // The proposal does not permit the reservation that this step needs.
+          reservations.has(gate?.action) && (approved !== "approved" || uncovered)
+          ? "approval"
+          : (gate?.action ?? UNKNOWN),
+  };
+}
+
+function decisions(board, tasks, history) {
+  if (board.phase === "closed") return [];
+  const items = [];
+  const add = (kind, task = null, attempt = null) => items.push({ kind, task, attempt });
+  if (board.phase !== "open") add("resume");
+  if (board.proposal?.status === "pending") add("proposal");
+  // Landing approval lapses on any later event, so only the newest one still counts.
+  const last = history.at(-1)?.event;
+  for (const t of tasks) {
+    const attempt = t.attempt?.key ?? null;
+    if (t.blockers.includes("question")) add("question", t.id, attempt);
+    if (t.blockers.includes("correction-limit")) add("correction-limit", t.id, attempt);
+    if (
+      t.next === "preflight" &&
+      t.delivery.integrated !== "verified" &&
+      t.delivery.transferred !== "verified" &&
+      !(last?.op === "approve-landing" && ref(last.id) === t.id)
+    )
+      add("landing", t.id, attempt);
+  }
+  return items;
+}
+
+// Each record moves the board from its index to index + 1. An unreadable one is null.
+function records(board) {
+  const history = list(board.history);
+  if (history.length !== board.revision) return [];
+  return history.map((h) => {
+    if (typeof h?.key !== "string" || !h.key || !timestamp(h.at)) return null;
+    try {
+      const event = JSON.parse(h.payload);
+      return object(event) && event.key === h.key ? { key: h.key, at: h.at, event } : null;
+    } catch {
+      return null;
+    }
+  });
+}
+
+const overtakes = ({ op, rev }, revision) =>
+  ["pause", "halt"].includes(op) && count(rev) && rev < revision;
+
+// Checks the records from a cursor onwards, including the one it points to. A key may occur
+// only once on the whole board. Every event must carry this team's binding and the revision
+// it was applied to. checkRevision accepts a pause or halt that overtook other progress.
+// Outcomes are replayed from the start, so earlier records must be readable and in order.
+function continuous(board, history, revision) {
+  const keys = board.history.map((h) => h?.key).filter((key) => typeof key === "string");
+  if (new Set(keys).size !== keys.length) return false;
+  const stamps = ["rev", "environment", "project", "lead"];
+  // A board without any stamps has only its keys. A partly stamped one is damaged.
+  const stamped = history.some((h) => h && stamps.some((k) => Object.hasOwn(h.event, k)));
+  const start = Math.max(0, revision - 1);
+  const ordered = history
+    .slice(0, start)
+    .every((h, i) => h && ([undefined, i].includes(h.event.rev) || overtakes(h.event, i)));
+  if (!ordered) return false;
+  return history.slice(start).every((h, i) => {
+    if (!h || !stamped) return Boolean(h);
+    try {
+      checkRevision({ history: board.history, revision: start + i }, h.event);
+      return bindingId(h.event) === bindingId(board);
+    } catch {
+      return false;
+    }
+  });
+}
+
+const slot = (id, attempt) => JSON.stringify([id, attempt]);
+
+// A scratch attempt that starts before its first event. The board supplies identity, which
+// never changes once recorded. Facts without an event of their own, as on older boards,
+// count as present from the start.
+function traceAttempt(a, logged) {
+  const all = runs(a).map((saved) => ({
+    saved,
+    from: -1,
+    run: {
+      taskId: saved.taskId,
+      outcome: logged.has(saved.outcome?.key) ? undefined : saved.outcome,
+    },
+  }));
+  const { key, clientRequestId, host, launch: claim, childThreadId, remoteChild } = a;
+  const identity = { key, clientRequestId, host, launch: claim, childThreadId, remoteChild };
+  Object.assign(all[0].run, { ...identity, state: "reserved" });
+  return {
+    all,
+    state: a.state,
+    broken: all.some(({ saved }) => saved.outcome != null && !settledRun(saved)),
+    effects: [],
+  };
+}
+
+// The scratch task keeps only what decides whether a review makes an assessment mandatory.
+function traceReviews(t, history, logged) {
+  const own = history.map((h) => h.event).filter((e) => e.id === t.id);
+  const rejected = own.filter((e) => e.op === "review" && e.reject === true).length;
+  const assessed = own.filter((e) => e.op === "assess").map((e) => e.commit);
+  return {
+    task: {
+      id: t.id,
+      deps: [],
+      pins: {},
+      reviews: t.reviews.filter((r) => !logged.has(r.key)),
+      rejections: count(t.rejections) ? Math.max(0, t.rejections - rejected) : 0,
+      assessed: list(t.assessed).filter((commit) => !assessed.includes(commit)),
+      hold: false,
+    },
+    held: Boolean(t.hold),
+    effects: [],
+  };
+}
+
+function replayReconcile(binding, trace, e, index) {
+  const visible = trace.all.filter(({ from }) => from <= index);
+  for (const { run, saved } of visible)
+    if (visible.filter((other) => other.run.taskId === run.taskId).length > 1)
+      run.runId ??= saved.runId;
+  const [a, ...followups] = visible.map(({ run }) => run);
+  a.followups = followups;
+  const before = a.state;
+  const t = { attempts: [a], question: null };
+  // The event key stands in for the question, which shows whether this evidence asked one.
+  reconcile({ ...binding, phase: "open", tasks: [t] }, t, a, { ...e, question: e.key });
+  const all = runs(a);
+  const n = e.native;
+  const ended = all.find((run) => run.outcome?.key === e.key);
+  const same = all.filter((run) => run.taskId === n.taskId);
+  const about =
+    ended ??
+    (same.length === 1
+      ? same[0]
+      : same.find((run) => run.runId === (n.childRunId ?? n.remoteChild?.runId)));
+  const asked = a.state === "waiting" && (before !== a.state || t.question === e.key);
+  return {
+    outcome: a.state,
+    run: {
+      number: known(about, all.indexOf(about) + 1),
+      total: all.length,
+      status: oneOf(nativeStates, ended ? ended.outcome.status : n.status),
+    },
+    notable: Boolean(ended) || asked,
+  };
+}
+
+function replayReview({ environment, project, lead, history }, { task: t }, e) {
+  const { hold } = t;
+  const s = { environment, project, lead, phase: "open", revision: 1, tasks: [t] };
+  Object.assign(t, { commit: e.commit, attempts: [{ key: e.attempt, state: "completed" }] });
+  // Independence was checked when the review was recorded and does not affect this rule.
+  const { reviewerAttempt, ...event } = e;
+  const stamps = { environment, project, lead, rev: 1, session: history[0].at };
+  apply({ ...s, history: [...history] }, { ...event, ...stamps });
+  return !hold && t.hold ? "assessment" : null;
+}
+
+// What each reconcile and review left behind, by history index. Every step sees only the
+// events before it. A replay that does not end at the recorded state proves nothing.
+function replay({ environment, project, lead, history: [{ at }], tasks }, history) {
+  const binding = { environment, project, lead, history: [{ at }] };
+  const logged = new Set(history.map((h) => h.key));
+  const attempts = new Map();
+  const reviews = new Map();
+  for (const t of tasks) {
+    reviews.set(t.id, traceReviews(t, history, logged));
+    for (const a of t.attempts) attempts.set(slot(t.id, a.key), traceAttempt(a, logged));
+  }
+  for (const [i, { event: e }] of history.entries()) {
+    if (e.op !== "observe" || !object(e.followup)) continue;
+    const { taskId, runId } = e.followup;
+    const added = attempts
+      .get(slot(e.id, e.attempt))
+      ?.all.slice(1)
+      .find(({ saved, from }) => from < 0 && saved.taskId === taskId && saved.runId === runId);
+    if (added) added.from = i;
+  }
+  for (const [i, { event: e }] of history.entries()) {
+    const trace = attempts.get(slot(e.id, e.attempt));
+    const a = trace?.all[0].run;
+    if (e.op === "launch" && a) a.state = UNKNOWN;
+    else if (e.op === "observe" && a) a.state = e.state;
+    else if (e.op === "reconcile" && a) {
+      try {
+        trace.effects.push([i, replayReconcile(binding, trace, e, i)]);
+      } catch {
+        trace.broken = true;
+      }
+    } else if (e.op === "assess" && reviews.has(e.id)) {
+      const { task } = reviews.get(e.id);
+      task.assessed.push(e.commit);
+      task.hold = false;
+    } else if (e.op === "review" && reviews.has(e.id)) {
+      const review = reviews.get(e.id);
+      try {
+        review.effects.push([i, { requires: replayReview(binding, review, e) }]);
+      } catch {
+        review.broken = true;
+      }
+    }
+  }
+  const effects = new Map();
+  for (const { all, state, broken, effects: found } of attempts.values()) {
+    const agrees = all.every(
+      ({ run, saved }) => saved.outcome == null || run.outcome?.status === saved.outcome.status,
+    );
+    if (!broken && agrees && all[0].run.state === state)
+      for (const [i, effect] of found) effects.set(i, effect);
+  }
+  for (const { task, held, broken, effects: found } of reviews.values())
+    if (!broken && Boolean(task.hold) === held)
+      for (const [i, effect] of found) effects.set(i, effect);
+  return effects;
+}
+
+const identifier = (v) => (typeof v === "string" && v ? ref(v) : UNKNOWN);
+
+function change(history, index, effect) {
+  const { event: e, at } = history[index];
+  const op = oneOf(operations, e.op);
+  let outcome = null;
+  let value = null;
+  let targets = null;
+  let run = null;
+  let requires = null;
+  let show = notable.has(op);
+  switch (op) {
+    // An amendment waits for the owner. The other owner decisions here took effect.
+    case "propose":
+      outcome = "pending";
+      break;
+    case "approve":
+      outcome = "approved";
+      break;
+    case "reject":
+      outcome = "rejected";
+      break;
+    case "observe":
+      outcome = oneOf(taskStates, e.state);
+      show = outcome !== "running";
+      break;
+    case "reconcile":
+      outcome = effect ? oneOf(taskStates, effect.outcome) : UNKNOWN;
+      run = effect ? effect.run : UNKNOWN;
+      show = effect ? effect.notable : true;
+      break;
+    case "check":
+      outcome = typeof e.pass === "boolean" ? (e.pass ? "passed" : "failed") : UNKNOWN;
+      show = outcome !== "passed";
+      break;
+    case "review":
+      outcome =
+        e.reject === true
+          ? "rejected"
+          : e.reject !== false
+            ? UNKNOWN
+            : e.reviewerAttempt === undefined
+              ? "advisory"
+              : known(typeof e.reviewerAttempt === "string" && e.reviewerAttempt, "verified");
+      requires = effect ? effect.requires : UNKNOWN;
+      show = outcome !== "advisory" || requires !== null;
+      break;
+    case "assess":
+      outcome = typeof e.hold === "boolean" ? (e.hold ? "held" : "cleared") : UNKNOWN;
+      break;
+    case "cancel":
+      outcome = oneOf(cancelStates, e.status);
+      break;
+    case "permission":
+      value = e.limit === null ? null : known(limit(e.limit), e.limit);
+      outcome = value === null ? "revoked" : known(value !== UNKNOWN, "granted");
+      break;
+    case "extend":
+      // Rounds are what each target had left after this event. They replace an earlier
+      // extension and are not added to it.
+      outcome = "applied";
+      value = known(limit(e.rounds), e.rounds);
+      targets =
+        Array.isArray(e.targets) && e.targets.length
+          ? bounded(
+              e.targets.map((t) => ({
+                task: identifier(t?.id),
+                attempt: identifier(t?.attempt),
+              })),
+              PER_TASK,
+            )
+          : UNKNOWN;
+      break;
+    case "budget":
+      value = known(count(e.external), e.external);
+      break;
+    case UNKNOWN:
+      show = true;
+  }
+  return {
+    revision: index + 1,
+    at,
+    op,
+    task: ref(e.id),
+    attempt: ref(op === "reserve" ? e.key : e.attempt),
+    outcome,
+    value,
+    targets,
+    run,
+    requires,
+    notable: show,
+  };
+}
+
+function changes(board, state, history, cursor, since, size) {
+  const { revision } = board;
+  const resync = (reason) => ({
+    status: "resync",
+    reason,
+    from: null,
+    to: revision,
+    items: [],
+    more: false,
+    next: cursor,
+  });
+  if (!cursor) return resync("history-unavailable");
+  if (since.session !== cursor.session) return resync("session-changed");
+  if (since.revision > revision) return resync("revision-ahead");
+  if (revision - since.revision > RESYNC_GAP) return resync("too-far-behind");
+  const start = history[since.revision - 1];
+  if (since.revision && !start) return resync("history-unavailable");
+  if (since.mark && (!start || mark(start) !== since.mark)) return resync("history-diverged");
+  if (!continuous(board, history, since.revision)) return resync("history-unavailable");
+  const to = Math.min(revision, since.revision + size);
+  const effects = to > since.revision ? replay(state, history) : null;
+  const items = [];
+  for (let i = since.revision; i < to; i++) items.push(change(history, i, effects.get(i)));
+  return {
+    status: items.length ? "changes" : "current",
+    reason: null,
+    from: since.revision,
+    to,
+    items,
+    more: to < revision,
+    next: { session: cursor.session, revision: to, mark: mark(history[to - 1]) },
+  };
+}
+
+function page(all, session, revision, after, size) {
+  const reset = after && (after.session !== session || after.revision !== revision);
+  const offset = after && !reset ? Math.min(after.offset, all.length) : 0;
+  const end = offset + size;
+  return {
+    total: all.length,
+    offset,
+    // The board moved between pages. Discard earlier pages and start from this one.
+    resync: Boolean(reset),
+    items: all.slice(offset, end),
+    next:
+      end < all.length && session !== UNKNOWN ? { session, revision, offset: end } : null,
+  };
+}
+
+export function statusSnapshot(board, { now, ...request } = {}) {
+  check(
+    object(board) &&
+      board.version === 2 &&
+      phases.has(board.phase) &&
+      Number.isSafeInteger(board.revision) &&
+      board.revision > 0 &&
+      [board.environment, board.project, board.lead].every((v) => typeof v === "string" && v) &&
+      Array.isArray(board.tasks),
+    "Cannot verify TeamLead board",
+  );
+  check(now === undefined || timestamp(now), "Supply now as an ISO timestamp");
+  const { since, after, changeLimit, taskLimit } = parseStatusRequest(request);
+  const { phase, revision } = board;
+  const session = known(timestamp(board.history?.[0]?.at), board.history?.[0]?.at);
+  const state = {
+    ...board,
+    history: [{ at: session }],
+    tasks: board.tasks.map(normalize),
+  };
+  const history = records(board);
+  const latest = history.at(-1);
+  const cursor =
+    latest && session !== UNKNOWN ? { session, revision, mark: mark(latest) } : null;
+  const approved = approval(board.proposal);
+  const schedule = scheduling(phase, approved);
+  const tasks = state.tasks.map((t, i) =>
+    describe(state, board.tasks[i], t, approved),
+  );
+  const work = { ...state, tasks: state.tasks.map(outstanding) };
+  const { status, pending } = controlStatus(work);
+  const sent = controls(work);
+  // An attempt that is missing or contradicts itself may still hold a seat.
+  const seated = state.tasks.map(
+    (t) => active(t.attempts.at(-1)) || (t.activity !== "verified" ? UNKNOWN : false),
+  );
+  const working = known(!seated.includes(UNKNOWN), seated.filter(Boolean).length);
+  const external = known(count(board.external), board.external);
+  const cap = known(count(board.cap) && board.cap > 0, board.cap);
+  const occupied = [external, working].includes(UNKNOWN) ? UNKNOWN : 1 + external + working;
+  const age = now && latest ? Math.floor((Date.parse(now) - Date.parse(latest.at)) / 1000) : -1;
+  const states = {};
+  for (const t of tasks) states[t.state] = (states[t.state] ?? 0) + 1;
+  const ceiling = board.teamLimit ?? null;
+  return {
+    schema: STATUS_SCHEMA,
+    version: STATUS_VERSION,
+    session: {
+      binding: bindingId(board),
+      startedAt: session,
+      environment: ref(board.environment),
+      // Usually an absolute checkout path. The binding identifies it without exposing it.
+      project: safe(board.project) ? board.project : "withheld",
+      lead: ref(board.lead),
+    },
+    revision,
+    cursor,
+    freshness: {
+      source: "board",
+      changedAt: latest?.at ?? UNKNOWN,
+      observedAt: now ?? UNKNOWN,
+      ageSeconds: known(age >= 0, age),
+      liveState: UNKNOWN,
+    },
+    phase,
+    status,
+    scheduling: schedule,
+    proposal: board.proposal
+      ? {
+          key: ref(board.proposal.key),
+          status: approved,
+          tasks: known(Array.isArray(board.proposal.tasks), board.proposal.tasks?.length),
+        }
+      : null,
+    budgets: {
+      seats: {
+        cap,
+        occupied,
+        working,
+        external,
+        free: occupied === UNKNOWN || cap === UNKNOWN ? UNKNOWN : Math.max(0, cap - occupied),
+        // The shared project limit depends on other boards, which this one cannot see.
+        projectFree: UNKNOWN,
+      },
+      corrections: {
+        projectDefault: known(limit(board.limit), board.limit),
+        teamCeiling: ceiling === null ? null : known(limit(ceiling), ceiling),
+        // A ceiling above the default grants nothing until a blocked task is extended.
+        perTask: known(
+          [board.limit, ceiling ?? board.limit].every(limit),
+          smaller(board.limit, ceiling ?? board.limit),
+        ),
+        extendableTo: known(limit(ceiling ?? board.limit), ceiling ?? board.limit),
+      },
+    },
+    counts: {
+      states,
+      blocked: tasks.filter((t) => t.blockers.length).length,
+      unresolved: pending.length,
+    },
+    decisions: bounded(decisions(board, tasks, history)),
+    blockers: bounded(
+      tasks.filter((t) => t.blockers.length).map((t) => ({ task: t.id, codes: t.blockers })),
+    ),
+    controls: {
+      suspension: ["pause", "halt"].includes(phase)
+        ? {
+            kind: phase,
+            // A pause stops scheduling only. A halt also has to stop outstanding work.
+            stopped: phase === "halt" ? !pending.length : null,
+          }
+        : null,
+      unconfirmed: sent.filter((i) => !i.confirmed).length,
+      ...bounded(sent),
+    },
+    tasks: page(tasks, session, revision, after, taskLimit),
+    changes: since ? changes(board, state, history, cursor, since, changeLimit) : null,
+  };
+}
+
+const plural = (n, noun) => n + " " + noun + (n === 1 ? "" : "s");
+const more = (n) => (n ? " and " + n + " more" : "");
+
+const decisionText = ({ items, omitted }) =>
+  items.map((d) => d.kind + (d.task ? " " + d.task : "")).join(", ") + more(omitted);
+
+function modelText({ requested, confirmed }) {
+  const text = (m, prefix = "") => {
+    const settings = Object.entries(m.options === UNKNOWN ? {} : m.options);
+    const shown = settings.map((o) => " " + o.join("=")).join("");
+    const rest = m.optionsOmitted;
+    const omitted = rest > 0 ? more(rest) + (rest > 1 ? " options" : " option") : "";
+    return prefix + m.model + shown + omitted;
+  };
+  return (
+    "requested " +
+    (requested === UNKNOWN ? UNKNOWN : text(requested, requested.provider + "/")) +
+    (confirmed ? ", confirmed " + text(confirmed) : "")
+  );
+}
+
+function taskText(t) {
+  const { corrections: c, reviews: r, delivery: d, attempt: a } = t;
+  const waiting = t.dependencies.items.filter((x) => x.satisfied !== true).map((x) => x.task);
+  const delivered = ["integrated", "transferred", "pushed", "installed", "running"]
+    .filter((k) => d[k] !== UNKNOWN)
+    .map((k) => k + " " + d[k]);
+  return [
+    t.id + " [" + t.state + "]" + (a ? " attempt " + a.number + " (" + a.key + ")" : ""),
+    modelText(t.model),
+    "corrections " + c.used + " used, " + c.remaining + " remaining",
+    ...(a
+      ? [
+          "checks " +
+            t.evidence.checks +
+            ", review " +
+            r.verdict +
+            (r.openObjections > 0 ? " (" + r.openObjections + " open)" : ""),
+          "commit " + (t.evidence.commit?.slice(0, 12) ?? "none"),
+          "delivery " + (delivered.join(", ") || UNKNOWN),
+        ]
+      : []),
+    ...(waiting.length ? ["waits on " + waiting.join(", ")] : []),
+    ...(t.blockers.length ? ["blocked by " + t.blockers.join(", ")] : []),
+  ].join("; ");
+}
+
+const schedulingText = {
+  allowed: "Scheduling allowed by phase and approval. Task readiness not checked.",
+  "approval-required": "Scheduling blocked until the owner approves a proposal.",
+  [UNKNOWN]: "Scheduling unknown. The recorded approval cannot be verified.",
+};
+
+export function formatStatus(s) {
+  const { seats, corrections: c } = s.budgets;
+  const { suspension } = s.controls;
+  const unconfirmed = s.controls.items.filter((i) => !i.confirmed);
+  const lines = [
+    "TeamLead " + s.status + ", revision " + s.revision + ", session " + s.session.startedAt,
+    "Recorded " +
+      s.freshness.changedAt +
+      (s.freshness.ageSeconds === UNKNOWN ? "" : " (" + s.freshness.ageSeconds + "s ago)") +
+      ". Live T3 state not checked.",
+    "Seats " + seats.occupied + "/" + seats.cap + ", " + seats.free + " free on this team.",
+    "Corrections per task " +
+      c.perTask +
+      " (team ceiling " +
+      (c.teamCeiling ?? "not set") +
+      ", project default " +
+      c.projectDefault +
+      ").",
+  ];
+  if (s.proposal) lines.push("Proposal " + s.proposal.key + " " + s.proposal.status + ".");
+  else if (s.phase !== "closed") lines.push("No proposal recorded.");
+  if (schedulingText[s.scheduling]) lines.push(schedulingText[s.scheduling]);
+  if (suspension)
+    lines.push(
+      "Scheduling suspended by " +
+        suspension.kind +
+        (suspension.stopped === false
+          ? ". Stop not confirmed for " + plural(s.counts.unresolved, "run") + "."
+          : suspension.stopped
+            ? ". No outstanding work."
+            : "."),
+    );
+  if (s.decisions.total)
+    lines.push("Pending decisions: " + decisionText(s.decisions) + ".");
+  if (unconfirmed.length)
+    lines.push(
+      "Unconfirmed controls: " +
+        unconfirmed.map((i) => i.kind + " " + i.task + " " + i.status).join(", ") +
+        more(s.controls.unconfirmed - unconfirmed.length) +
+        ".",
+    );
+  for (const t of s.tasks.items) lines.push("- " + taskText(t));
+  const { offset, total } = s.tasks;
+  const shown = offset + s.tasks.items.length;
+  if (s.tasks.next) lines.push("Tasks " + (offset + 1) + " to " + shown + " of " + total + ".");
+  return lines.join("\n");
+}
+
+function transitionText(i) {
+  switch (i.op) {
+    case "propose":
+      return "proposal pending owner approval";
+    case "approve":
+    case "reject":
+      return "proposal " + i.outcome + " by owner";
+    case "extend": {
+      const { targets } = i;
+      const scope =
+        targets === UNKNOWN
+          ? "unknown tasks"
+          : targets.items.map((t) => t.task + " (" + t.attempt + ")").join(", ") +
+            more(targets.omitted);
+      const each = targets.total > 1 ? " each" : "";
+      return "extend applied, remaining rounds set to " + i.value + each + " for " + scope;
+    }
+  }
+  const parts = [[i.task, i.op, i.outcome, i.value].filter((v) => v !== null).join(" ")];
+  // Say which run ended when that alone does not explain the state of the attempt.
+  const { run } = i;
+  if (terminalStates.has(run?.status) && (run.total > 1 || run.status !== i.outcome))
+    parts.push("run " + run.number + " of " + run.total + " " + run.status);
+  if (i.requires === "assessment") parts.push("assessment required");
+  else if (i.requires === UNKNOWN) parts.push("assessment requirement unknown");
+  return parts.join("; ");
+}
+
+// The status text already states what applies now, so a combined report leaves that out.
+export function formatReport(s) {
+  const changed = formatTransitions(s, { current: false });
+  return formatStatus(s) + (changed && "\n\n" + changed);
+}
+
+export function formatTransitions(s, { current = true } = {}) {
+  const c = s.changes;
+  if (!c) return "";
+  if (c.status === "resync")
+    return "Changes unavailable (" + c.reason + "). Use the full status at revision " + c.to + ".";
+  const shown = c.items.filter((i) => i.notable);
+  const lines = shown.map((i) => "r" + i.revision + " " + transitionText(i));
+  if (c.more) lines.push("More changes after revision " + c.to + ".");
+  if (!current) return lines.join("\n");
+  // An event alone does not say what applies now. An approval can precede a pause, and
+  // extending one task leaves other decisions open.
+  const now = [];
+  if (shown.some((i) => schedulingOperations.has(i.op))) now.push("scheduling " + s.scheduling);
+  if (shown.length && s.decisions.total)
+    now.push("pending decisions: " + decisionText(s.decisions));
+  if (now.length) lines.push("At revision " + s.revision + ": " + now.join("; ") + ".");
+  return lines.join("\n");
+}

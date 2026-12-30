@@ -1,0 +1,1975 @@
+// Tests and shared fixtures for the status contract.
+//   node --test status.test.mjs        run the tests
+//   node status.test.mjs --fixtures    print deterministic synthetic fixtures as JSON
+// Fixture shape: { schema, version, fixtures: { name: { board, request, snapshot, summary,
+// transitions } } }. snapshot equals statusSnapshot(board, request) exactly.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { apply, start } from "./teamlead-v2/policy.mjs";
+import { compactBoard } from "./teamlead-v2/retention.mjs";
+import {
+  STATUS_SCHEMA,
+  STATUS_VERSION,
+  formatReport,
+  formatStatus,
+  formatTransitions,
+  parseStatusRequest,
+  statusSnapshot,
+} from "./teamlead-v2/status.mjs";
+
+const bind = { environment: "mac", project: "fixture", lead: "lead-thread" };
+const base = "a".repeat(40);
+const result = "b".repeat(40);
+const fixed = "c".repeat(40);
+const now = "2030-01-01T01:00:00.000Z";
+// Planted in every free-form field. None of it may reach a snapshot or its text.
+const secret = "PRIVATE sk-abcdefghijklmnop /Users/someone/repo owner@example.com";
+const targets = {
+  codex: { providerInstanceId: "codex", model: "sol", options: { effort: "high" } },
+  claude: { providerInstanceId: "claude", model: "opus", options: {} },
+};
+const catalog = {
+  providers: [
+    {
+      providerInstanceId: "codex",
+      driverKind: "codex",
+      canRunChildTask: true,
+      models: [{ id: "sol", options: [{ id: "effort", values: ["high"] }] }],
+    },
+    {
+      providerInstanceId: "claude",
+      driverKind: "claudeAgent",
+      canRunChildTask: true,
+      models: [{ id: "opus", options: [] }],
+    },
+  ],
+};
+const work = (id, extra = {}) => ({
+  id,
+  title: secret,
+  role: "implementation",
+  scope: secret,
+  checks: secret,
+  base,
+  repository: "/Users/someone/repo",
+  branch: "private/branch",
+  target: targets.codex,
+  why: secret,
+  ...extra,
+});
+const review = (id, dep) => work(id, { role: "review", deps: [dep], target: targets.claude });
+
+// Real policy events with a fixed clock, so fixtures are identical on every run.
+function team({ minute = 0, ...options } = {}) {
+  const s = start({ ...bind, goal: secret, ...options });
+  const send = (op, fields = {}, resources = {}) => {
+    const rev = s.revision;
+    apply(
+      s,
+      {
+        ...bind,
+        key: "e" + rev,
+        rev,
+        op,
+        ...(rev && { session: s.history[0].at }),
+        ...fields,
+      },
+      { catalog, verifyBase() {}, ...resources },
+    );
+    s.history.at(-1).at = new Date(Date.UTC(2030, 0, 1, 0, minute, rev)).toISOString();
+  };
+  const last = (id) => s.tasks.find((t) => t.id === id).attempts.at(-1);
+  const plan = (...tasks) => {
+    send("propose", { tasks });
+    send("approve", { proposal: s.proposal.key, reason: secret });
+  };
+  const reserve = (id, strategy = secret) =>
+    send("reserve", {
+      id,
+      proposal: s.proposal.key,
+      ...(last(id) && { attempt: last(id).key }),
+      target: s.tasks.find((t) => t.id === id).assignment.target,
+      base,
+      strategy,
+      why: secret,
+    });
+  const launch = (id) =>
+    send("launch", { id, attempt: last(id).key, proposal: s.proposal.key });
+  const observe = (id, state, extra = {}) =>
+    send("observe", {
+      id,
+      attempt: last(id).key,
+      state,
+      clientRequestId: last(id).clientRequestId,
+      taskId: "native-task-" + id,
+      childThreadId: "native-thread-" + id,
+      ...extra,
+    });
+  const finish = (id, commit = result, status = "completed") =>
+    send("reconcile", {
+      id,
+      attempt: last(id).key,
+      source: "wake",
+      clientRequestId: last(id).clientRequestId,
+      executedModel: last(id).target.model,
+      actualOptions: [{ id: "effort", value: "high" }],
+      native: {
+        taskId: "native-task-" + id,
+        childThreadId: "native-thread-" + id,
+        status,
+        workState: "result_available",
+        hasPendingChildRuns: false,
+      },
+      ...(status === "completed" && { commit, result: secret }),
+    });
+  const run = (id, commit) => {
+    reserve(id);
+    launch(id);
+    finish(id, commit);
+  };
+  const on = (id, op, extra) =>
+    send(op, { id, attempt: last(id).key, commit: last(id).commit, proof: secret, ...extra });
+  send("init", { goal: secret });
+  return { s, send, last, plan, reserve, launch, observe, finish, run, on };
+}
+
+function scenarios() {
+  const out = {};
+  const add = (name, board, request = {}) => (out[name] = { board, request: { now, ...request } });
+
+  const proposed = team();
+  proposed.send("propose", { tasks: [work("build"), review("review", "build")] });
+  add("proposed", proposed.s, { since: { session: proposed.s.history[0].at, revision: 1 } });
+
+  add("unproposed", team().s);
+  const rejected = team();
+  rejected.send("propose", { tasks: [work("build")] });
+  rejected.send("reject", { proposal: rejected.s.proposal.key, reason: secret });
+  add("rejected", rejected.s, { since: { session: rejected.s.history[0].at, revision: 1 } });
+
+  // The amendment replaces the approval that started "live" and queued "next".
+  const amended = team();
+  amended.plan(work("live"), work("next"));
+  amended.reserve("live");
+  amended.launch("live");
+  amended.observe("live", "running");
+  amended.send("propose", { tasks: [work("live"), work("next"), work("extra")] });
+  add("amended", amended.s, { since: { session: amended.s.history[0].at, revision: 2 } });
+
+  const working = team({ limit: 2, cap: 6 });
+  working.plan(...["running", "question", "claimed", "reserved", "queued"].map((id) => work(id)));
+  working.send("budget", { external: 1 });
+  for (const id of ["running", "question", "claimed", "reserved"]) working.reserve(id);
+  for (const id of ["running", "question", "claimed"]) working.launch(id);
+  working.observe("running", "running", { executedModel: "terra" });
+  working.observe("question", "waiting", { question: secret });
+  add("working", working.s, { since: { session: working.s.history[0].at, revision: 8 } });
+
+  const correcting = team({ limit: 1 });
+  correcting.plan(work("build"), review("review", "build"));
+  correcting.send("permission", { limit: 3, reason: secret });
+  correcting.run("build");
+  correcting.on("build", "check", { pass: true });
+  correcting.on("build", "review", { reviewer: "peer", findings: [secret], reject: true });
+  add("blocked", structuredClone(correcting.s));
+  correcting.on("build", "change", { commit: fixed });
+  correcting.on("build", "check", { pass: false });
+  add("correction-limit", structuredClone(correcting.s));
+  correcting.send("extend", {
+    targets: [{ id: "build", attempt: correcting.last("build").key }],
+    rounds: 2,
+    reason: secret,
+  });
+  add("extended", correcting.s, {
+    since: { session: correcting.s.history[0].at, revision: correcting.s.revision - 1 },
+  });
+
+  // More targets than one change lists, with one task still waiting for the owner.
+  const many = team({ limit: 0, cap: 10 });
+  const ids = Array.from({ length: 13 }, (_, i) => "t" + i);
+  many.plan(...ids.map((id) => work(id)));
+  many.send("permission", { limit: "unlimited", reason: secret });
+  for (const id of ids) {
+    many.run(id);
+    many.on(id, "check", { pass: false });
+  }
+  many.send("extend", {
+    targets: ids.slice(1).map((id) => ({ id, attempt: many.last(id).key })),
+    rounds: "unlimited",
+    reason: secret,
+  });
+  add("extended-many", many.s, {
+    since: { session: many.s.history[0].at, revision: many.s.revision - 1 },
+  });
+
+  const delivered = team();
+  delivered.plan(work("build"), review("review", "build"));
+  delivered.run("build");
+  delivered.on("build", "check", { pass: true });
+  delivered.on("build", "accept", { reason: secret });
+  delivered.run("review");
+  delivered.on("build", "review", {
+    reviewer: "native-thread-review",
+    reviewerAttempt: delivered.last("review").key,
+    findings: [],
+    reject: false,
+  });
+  add("landing", structuredClone(delivered.s));
+  const git = { repo: "/Users/someone/repo", branch: "private/branch", head: fixed, clean: true };
+  delivered.send(
+    "delivery",
+    { id: "build", attempt: delivered.last("build").key, commit: result },
+    {
+      captureDelivery: () => ({
+        capturedAt: "2030-01-01T00:30:00.000Z",
+        commit: result,
+        worker: null,
+        integration: { ...git, commit: fixed, filesChanged: 0, containsWorker: true },
+        destination: null,
+      }),
+    },
+  );
+  add("delivered", delivered.s, {
+    since: { session: delivered.s.history[0].at, revision: 3 },
+    changeLimit: 4,
+  });
+
+  const paused = team();
+  paused.plan(work("build"));
+  paused.send("pause", { reason: secret });
+  add("paused", paused.s);
+
+  const halted = team();
+  halted.plan(...["requested", "receipt", "failed", "needed", "unlaunched"].map((id) => work(id)));
+  for (const id of ["requested", "receipt", "failed", "needed", "unlaunched"]) halted.reserve(id);
+  for (const id of ["requested", "receipt", "failed", "needed"]) {
+    halted.launch(id);
+    halted.observe(id, "running");
+  }
+  halted.send("halt", { reason: secret });
+  for (const [id, status] of [
+    ["requested"],
+    ["receipt", "acknowledged"],
+    ["failed", "failed"],
+  ]) {
+    const cancel = { id, attempt: halted.last(id).key, taskId: "native-task-" + id };
+    halted.send("cancel", { ...cancel, status: "requested" });
+    if (status)
+      halted.send("cancel", {
+        ...cancel,
+        status,
+        request: "e" + (halted.s.revision - 1),
+        reason: secret,
+      });
+  }
+  add("halted", halted.s);
+
+  // A failed task that the current approved proposal leaves out, beside one it keeps.
+  const excluded = team();
+  excluded.plan(work("dropped"), work("kept"));
+  for (const id of ["dropped", "kept"]) {
+    excluded.reserve(id);
+    excluded.launch(id);
+    excluded.finish(id, result, "failed");
+  }
+  excluded.plan(work("kept"));
+  add("excluded", excluded.s);
+
+  // The fourth distinct advisory finding makes an assessment mandatory.
+  const advised = team();
+  advised.plan(work("build"));
+  advised.run("build");
+  const advise = (reviewer, ...findings) =>
+    advised.on("build", "review", { reviewer, findings, reject: false });
+  advise("one", secret + 1, secret + 2, secret + 3);
+  advise("two", secret + 3);
+  advise("three", secret + 4);
+  add("assessment", advised.s, {
+    since: { session: advised.s.history[0].at, revision: advised.s.revision - 3 },
+  });
+
+  // The newer run completes first and the original run fails last.
+  const reordered = team();
+  reordered.plan(work("build"));
+  reordered.reserve("build");
+  reordered.launch("build");
+  reordered.observe("build", "running");
+  const next = { taskId: "native-next", childRunId: "native-run" };
+  reordered.observe("build", "running", {
+    followup: { taskId: next.taskId, runId: next.childRunId },
+  });
+  for (const [native, status] of [
+    [next, "completed"],
+    [{ taskId: "native-task-build" }, "failed"],
+  ])
+    reordered.send("reconcile", {
+      id: "build",
+      attempt: reordered.last("build").key,
+      source: "wake",
+      native: {
+        childThreadId: "native-thread-build",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+        status,
+        ...native,
+      },
+      commit: result,
+      result: secret,
+    });
+  add("reordered", reordered.s, {
+    since: { session: reordered.s.history[0].at, revision: reordered.s.revision - 2 },
+  });
+
+  // Only the fields an early V2 board had. Evidence lists are absent, not empty.
+  const session = "2029-12-31T00:00:00.000Z";
+  add("legacy", {
+    ...bind,
+    version: 2,
+    phase: "open",
+    revision: 1,
+    tasks: [
+      { id: "old", title: secret, state: "completed", commit: result },
+      { id: "next", title: secret, state: "planned", deps: ["old", "gone"], attempts: [] },
+    ],
+    history: [{ key: "init", at: session, payload: JSON.stringify({ key: "init", op: "init" }) }],
+  });
+  const trimmed = structuredClone(working.s);
+  trimmed.history = trimmed.history.slice(0, 1).concat(trimmed.history.slice(4));
+  add("resync", trimmed, { since: { session: trimmed.history[0].at, revision: 2 } });
+  return out;
+}
+
+function fixtures() {
+  return Object.fromEntries(
+    Object.entries(scenarios()).map(([name, { board, request }]) => {
+      const snapshot = statusSnapshot(board, request);
+      return [
+        name,
+        {
+          board,
+          request,
+          snapshot,
+          summary: formatStatus(snapshot),
+          transitions: formatTransitions(snapshot),
+        },
+      ];
+    }),
+  );
+}
+
+if (process.argv.includes("--fixtures")) {
+  console.log(
+    JSON.stringify(
+      { schema: STATUS_SCHEMA + ".fixtures", version: STATUS_VERSION, fixtures: fixtures() },
+      null,
+      2,
+    ),
+  );
+} else tests();
+
+function tests() {
+  const all = fixtures();
+  const task = (s, id) => s.tasks.items.find((t) => t.id === id);
+  const cursor = (s, revision) => ({ session: s.history[0].at, revision });
+  // Applies a real event to a copy, so boards change only in ways the core allows.
+  const act = (board, op, fields = {}) => {
+    const s = structuredClone(board);
+    const rev = s.revision;
+    const event = { ...bind, key: "x" + rev, rev, session: s.history[0].at, op, reason: secret };
+    apply(s, { ...event, ...fields }, { catalog, verifyBase() {} });
+    return s;
+  };
+  const settle = (board, id, status = "cancelled", extra = {}) => {
+    const a = board.tasks.find((t) => t.id === id).attempts.at(-1);
+    if (!a.taskId) return act(board, "observe", { id, attempt: a.key, state: "cancelled" });
+    return act(board, "reconcile", {
+      id,
+      attempt: a.key,
+      source: "wake",
+      native: {
+        taskId: a.taskId,
+        childThreadId: a.childThreadId,
+        status,
+        workState: "result_available",
+        hasPendingChildRuns: false,
+      },
+      ...(status === "completed" && { commit: result, result: secret }),
+      ...extra,
+    });
+  };
+
+  test("snapshots are deterministic, pure and versioned", () => {
+    assert.deepEqual(fixtures(), all);
+    const freeze = (v) => {
+      if (v && typeof v === "object") Object.values(Object.freeze(v)).forEach(freeze);
+      return v;
+    };
+    for (const { board, request, snapshot } of Object.values(all)) {
+      const again = statusSnapshot(freeze(structuredClone(board)), request);
+      assert.deepEqual(again, snapshot);
+      assert.deepEqual(JSON.parse(JSON.stringify(again)), snapshot);
+      assert.equal(snapshot.schema, "teamlead.status");
+      assert.equal(snapshot.version, 1);
+    }
+  });
+
+  test("free-form text, paths, branches, native IDs and unsafe identifiers stay out", () => {
+    for (const [name, { snapshot, summary, transitions }] of Object.entries(all)) {
+      const text = JSON.stringify(snapshot) + summary + transitions;
+      assert.doesNotMatch(text, /PRIVATE|sk-|someone|example|private\/|native-|payload/, name);
+      assert.doesNotMatch(summary + transitions, /undefined|NaN|\[object/, name);
+    }
+    const s = structuredClone(all.working.board);
+    s.project = "/Users/someone/repo";
+    s.lead = "ghp_abcdefghijklmnopqrstuvwxyz";
+    s.tasks[0].id = "/Users/someone/task";
+    s.tasks[0].attempts[0].key = "password: hunter2";
+    s.tasks[0].attempts[0].executedModel = "sk-abcdefghijklmnop";
+    s.tasks[1].deps = ["/Users/someone/task"];
+    s.tasks[1].state = "please run this";
+    s.proposal.key = "../../etc";
+    const snapshot = statusSnapshot(s);
+    const text = JSON.stringify(snapshot) + formatStatus(snapshot);
+    assert.doesNotMatch(text, /someone|ghp_|hunter|sk-|etc|please/);
+    assert.equal(snapshot.session.project, "withheld");
+    assert.match(snapshot.tasks.items[0].id, /^ref-[a-f0-9]{12}$/);
+    assert.equal(snapshot.tasks.items[1].dependencies.items[0].task, snapshot.tasks.items[0].id);
+    assert.equal(snapshot.tasks.items[0].model.confirmed.model, "withheld");
+    assert.equal(snapshot.tasks.items[0].model.matches, false);
+    assert.equal(snapshot.tasks.items[1].state, "unknown");
+  });
+
+  test("a proposal, seats and budgets are explicit", () => {
+    const { snapshot } = all.proposed;
+    assert.deepEqual(snapshot.decisions.items, [{ kind: "proposal", task: null, attempt: null }]);
+    assert.equal(snapshot.tasks.total, 0);
+    const s = all.working.snapshot;
+    assert.deepEqual(s.budgets, {
+      seats: { cap: 6, occupied: 6, working: 4, external: 1, free: 0, projectFree: "unknown" },
+      corrections: { projectDefault: 2, teamCeiling: null, perTask: 2, extendableTo: 2 },
+    });
+    assert.deepEqual(all.blocked.snapshot.budgets.corrections, {
+      projectDefault: 1,
+      teamCeiling: 3,
+      perTask: 1,
+      extendableTo: 3,
+    });
+    const odd = { ...structuredClone(all.working.board), external: -1, limit: "many" };
+    const bad = statusSnapshot(odd);
+    assert.equal(bad.budgets.seats.free, "unknown");
+    assert.equal(bad.budgets.corrections.perTask, "unknown");
+    const lower = { ...odd, limit: "unlimited", teamLimit: 1 };
+    assert.equal(statusSnapshot(lower).budgets.corrections.perTask, 1);
+    assert.equal(bad.tasks.items[0].corrections.remaining, "unknown");
+  });
+
+  test("scheduling needs an open phase and an approved proposal", () => {
+    const expected = {
+      unproposed: "approval-required",
+      proposed: "approval-required",
+      rejected: "approval-required",
+      amended: "approval-required",
+      legacy: "approval-required",
+      working: "allowed",
+      paused: "suspended",
+      halted: "suspended",
+    };
+    for (const [name, scheduling] of Object.entries(expected)) {
+      const { snapshot, summary } = all[name];
+      assert.equal(snapshot.scheduling, scheduling, name);
+      const blocked = /Scheduling blocked until the owner approves a proposal\./;
+      (scheduling === "approval-required" ? assert.match : assert.doesNotMatch)(summary, blocked);
+      const allowed = /Scheduling allowed by phase and approval\. Task readiness not checked\./;
+      (scheduling === "allowed" ? assert.match : assert.doesNotMatch)(summary, allowed);
+    }
+    assert.match(all.unproposed.summary, /No proposal recorded\./);
+    assert.match(all.rejected.summary, /Proposal e1 rejected\./);
+
+    // The amendment does not affect running work, but nothing queued may start.
+    const { snapshot } = all.amended;
+    assert.equal(task(snapshot, "live").state, "running");
+    assert.equal(task(snapshot, "live").next, "reconcile");
+    assert.equal(task(snapshot, "next").next, "approval");
+    assert.equal(task(all.working.snapshot, "queued").next, "dispatch");
+    assert.deepEqual(snapshot.decisions.items.map((d) => d.kind), ["proposal"]);
+
+    // The phase wins over any proposal, and approval never outlives a changed proposal.
+    const phase = (value, status) => {
+      const s = structuredClone(all.working.board);
+      s.phase = value;
+      s.proposal.status = status;
+      return statusSnapshot(s).scheduling;
+    };
+    for (const status of ["pending", "approved", "rejected", "maybe"]) {
+      assert.equal(phase("pause", status), "suspended");
+      assert.equal(phase("halt", status), "suspended");
+      assert.equal(phase("closed", status), "closed");
+    }
+    assert.equal(phase("open", "approved"), "allowed");
+    assert.equal(phase("open", "maybe"), "unknown");
+    for (const change of [(p) => (p.tasks[0].title = "changed"), (p) => delete p.tasks]) {
+      const s = structuredClone(all.working.board);
+      change(s.proposal);
+      const changed = statusSnapshot(s);
+      assert.equal(changed.scheduling, "unknown");
+      assert.equal(changed.proposal.status, "unknown");
+      assert.match(formatStatus(changed), /Scheduling unknown\./);
+    }
+    const older = structuredClone(all.working.board);
+    delete older.proposal.digest;
+    assert.equal(statusSnapshot(older).scheduling, "allowed");
+  });
+
+  test("proposal transitions separate a pending request from an owner decision", () => {
+    assert.equal(
+      all.proposed.transitions,
+      "r2 proposal pending owner approval\n" +
+        "At revision 2: scheduling approval-required; pending decisions: proposal.",
+    );
+    assert.equal(
+      all.rejected.transitions,
+      "r2 proposal pending owner approval\nr3 proposal rejected by owner\n" +
+        "At revision 3: scheduling approval-required.",
+    );
+    assert.match(all.amended.transitions, /^r3 proposal approved by owner$/m);
+    assert.match(all.amended.transitions, /^r7 proposal pending owner approval$/m);
+    assert.match(all.amended.transitions, /^At revision 7: scheduling approval-required; /m);
+    assert.deepEqual(
+      all.amended.snapshot.changes.items.map((c) => [c.op, c.outcome, c.targets]),
+      [
+        ["approve", "approved", null],
+        ["reserve", null, null],
+        ["launch", null, null],
+        ["observe", "running", null],
+        ["propose", "pending", null],
+      ],
+    );
+    // An approval followed by a pause does not read as schedulable.
+    const { board } = all.paused;
+    const text = formatTransitions(statusSnapshot(board, { since: cursor(board, 2) }));
+    assert.match(text, /r3 proposal approved by owner\nr4 pause\nAt revision 4: scheduling suspen/);
+  });
+
+  test("an extension names its targets and the rounds they have left", () => {
+    const { snapshot, transitions } = all.extended;
+    const { key } = task(snapshot, "build").attempt;
+    const [item] = snapshot.changes.items;
+    assert.equal(item.outcome, "applied");
+    assert.equal(item.value, 2);
+    assert.deepEqual(item.targets, {
+      total: 1,
+      items: [{ task: "build", attempt: key }],
+      omitted: 0,
+    });
+    assert.equal(task(snapshot, "build").corrections.remaining, 2);
+    assert.equal(
+      transitions,
+      "r" + item.revision + " extend applied, remaining rounds set to 2 for build (" + key + ")",
+    );
+
+    const many = all["extended-many"];
+    const [wide] = many.snapshot.changes.items;
+    assert.equal(wide.value, "unlimited");
+    const { total, items, omitted } = wide.targets;
+    assert.deepEqual([total, items.length, omitted], [12, 10, 2]);
+    assert.deepEqual(items[0], {
+      task: "t1",
+      attempt: task(many.snapshot, "t1").attempt.key,
+    });
+    assert.match(many.transitions, /set to unlimited each for t1 \(e\d+\), .* and 2 more$/m);
+    assert.match(many.transitions, /pending decisions: correction-limit t0\.$/);
+
+    const { board } = all.extended;
+    const extend = (fields) => {
+      const s = structuredClone(board);
+      const last = s.history.at(-1);
+      last.payload = JSON.stringify({ ...JSON.parse(last.payload), ...fields });
+      const result = statusSnapshot(s, { since: cursor(s, s.revision - 1) });
+      return { item: result.changes.items[0], text: formatTransitions(result) };
+    };
+    // Repeating an extension replaces the rounds. Zero is a value, not a missing one.
+    const zero = extend({ rounds: 0 });
+    assert.equal(zero.item.value, 0);
+    assert.match(zero.text, /remaining rounds set to 0 for build/);
+    const pair = extend({ targets: [{ id: "a", attempt: "e1" }, { id: "b", attempt: "e2" }] });
+    assert.match(pair.text, /set to 2 each for a \(e1\), b \(e2\)$/m);
+    const unsafe = extend({ targets: [{ id: "/Users/someone/task", attempt: "../../etc" }] });
+    assert.match(unsafe.text, /for ref-[a-f0-9]{12} \(ref-[a-f0-9]{12}\)$/m);
+    assert.doesNotMatch(JSON.stringify(unsafe), /someone|etc/);
+    for (const targets of [undefined, [], "build", {}])
+      assert.equal(extend({ targets }).item.targets, "unknown");
+    assert.match(extend({ targets: "build" }).text, /for unknown tasks/);
+    assert.deepEqual(extend({ targets: [null, { id: {}, attempt: 3 }] }).item.targets.items, [
+      { task: "unknown", attempt: "unknown" },
+      { task: "unknown", attempt: "unknown" },
+    ]);
+    assert.equal(extend({ rounds: "many" }).item.value, "unknown");
+  });
+
+  // Both routes, all three kinds of value, JSON and chat.
+  const routed = (value) => {
+    const s = structuredClone(all.working.board);
+    Object.assign(s.tasks[0].attempts[0], {
+      target: { providerInstanceId: value, model: value, options: { effort: value } },
+      executedModel: value,
+      actualOptions: [{ id: "effort", value }],
+    });
+    const snapshot = statusSnapshot(s);
+    return { model: snapshot.tasks.items[0].model, summary: formatStatus(snapshot) };
+  };
+  const route = (value) => ({
+    requested: { provider: value, model: value, options: { effort: value }, optionsOmitted: 0 },
+    confirmed: { model: value, options: { effort: value }, optionsOmitted: 0 },
+    matches: true,
+  });
+
+  test("path and URI shapes stay out of every route value", () => {
+    for (const value of [
+      "C:/Users/Synthetic/work",
+      "C:\\Users\\Synthetic",
+      "C:synthetic",
+      "org/C:/synthetic",
+      "/synthetic/work",
+      "~/synthetic",
+      "Users/Synthetic/work",
+      "mnt/c/Users/Synthetic/work",
+      "home/synthetic",
+      "file:///synthetic",
+      "file:/synthetic/work",
+      "file:synthetic",
+      "https://synthetic.test/work",
+      "localhost:8080/synthetic",
+      "synthetic//work",
+      "./synthetic",
+      "synthetic/./work",
+      "synthetic/.",
+      "synthetic/.hidden",
+      "../synthetic",
+      "synthetic/../work",
+      "synthetic/..",
+      "synthetic/",
+      "synthetic/work/",
+      "config/synthetic/acme.json",
+      "org/synthetic/config.yaml",
+      "synthetic/README.MD",
+      "synthetic/server.log.1",
+      "synthetic/backup.tar.gz",
+      "synthetic/main.rs:12",
+      "synthetic/client.pem@main",
+      "synthetic/prod.env",
+      ".",
+      "..",
+      "s".repeat(129),
+    ]) {
+      const { model, summary } = routed(value);
+      assert.deepEqual(model, route("withheld"), value);
+      assert.match(summary, /requested withheld\/withheld effort=withheld, confirmed withheld eff/);
+      assert.doesNotMatch(summary, /synthetic|Synthetic/);
+    }
+  });
+
+  test("valid route values are kept unchanged", () => {
+    for (const value of [
+      "sol",
+      "claude-opus-5-6",
+      "claude-opus-5-6[1m]",
+      "org/model",
+      "org/model:free",
+      "llama3:8b",
+      "openrouter/org/model:free",
+      "vertex/gemini-2.5-pro@001",
+      "accounts/org/models/model-v3p1",
+      "us.vendor.model-20300101-v1:0",
+      "bedrock/us.vendor.model-20300101-v1:0",
+      "bedrock/vendor.model",
+      "org/model-3.1-8B-Instruct",
+      "org/model2.5",
+      "org/model.v2",
+      "org/model.r1",
+      "z.ai/model-4.5-air:free",
+    ]) {
+      const { model, summary } = routed(value);
+      assert.deepEqual(model, route(value));
+      assert.ok(
+        summary.includes(
+          `requested ${value}/${value} effort=${value}, confirmed ${value} effort=${value};`,
+        ),
+      );
+    }
+  });
+
+  test("malformed routes, options and review verdicts stay unknown", () => {
+    const attempt = (fields) => {
+      const s = structuredClone(all.working.board);
+      Object.assign(s.tasks[0].attempts[0], fields);
+      return statusSnapshot(s).tasks.items[0].model;
+    };
+    for (const value of [{}, [], 7, true, "", " "]) {
+      const { confirmed, matches } = attempt({ executedModel: value });
+      assert.deepEqual([confirmed.model, matches], ["unknown", "unknown"]);
+    }
+    assert.equal(attempt({ target: "sol" }).requested, "unknown");
+    const duplicate = [{ id: "effort", value: "low" }, { id: "effort", value: "high" }];
+    for (const value of ["high", 7, true, [null], ["high"], [{ value: "high" }], duplicate])
+      assert.equal(attempt({ actualOptions: value }).confirmed.options, "unknown");
+    const options = (value) => attempt({ actualOptions: value }).confirmed.options;
+    assert.deepEqual(options([]), {});
+    assert.deepEqual(options({ fast: false, effort: 7 }), { fast: false, effort: "unknown" });
+    assert.match(Object.keys(options({ "/Users/someone": "high" }))[0], /^ref-[a-f0-9]{12}$/);
+
+    const verdict = (fields, extra = []) => {
+      const s = structuredClone(all.landing.board);
+      Object.assign(s.tasks[0].reviews[0], fields);
+      s.tasks[0].reviews.push(...extra);
+      const last = s.history.at(-1);
+      last.payload = JSON.stringify({ ...JSON.parse(last.payload), ...fields });
+      const result = statusSnapshot(s, { since: cursor(s, s.revision - 1) });
+      return [task(result, "build").reviews, result.changes.items[0].outcome];
+    };
+    assert.deepEqual([verdict({})[0].verdict, verdict({})[1]], ["verified", "verified"]);
+    for (const reject of [undefined, null, "false", "yes", 0]) {
+      const [reviews, outcome] = verdict({ reject });
+      assert.deepEqual(
+        [reviews.verdict, reviews.openObjections, outcome],
+        ["unknown", "unknown", "unknown"],
+      );
+    }
+    assert.equal(verdict({}, [null])[0].verdict, "unknown");
+    // A clear rejection still blocks when another record is unreadable.
+    const reject = { id: "build", key: "x", commit: result, reject: true, findings: [] };
+    assert.equal(verdict({}, [null, reject])[0].verdict, "rejected");
+  });
+
+  test("requested and confirmed models and launches are separate", () => {
+    const s = all.working.snapshot;
+    assert.deepEqual(task(s, "running").model, {
+      requested: {
+        provider: "codex",
+        model: "sol",
+        options: { effort: "high" },
+        optionsOmitted: 0,
+      },
+      confirmed: { model: "terra", options: "unknown", optionsOmitted: "unknown" },
+      matches: false,
+    });
+    assert.equal(task(s, "claimed").model.confirmed.model, "unknown");
+    assert.equal(task(s, "claimed").model.matches, "unknown");
+    assert.equal(task(s, "queued").model.confirmed, null);
+    assert.deepEqual(task(s, "claimed").attempt.launch, { sent: "recorded", confirmed: false });
+    assert.deepEqual(task(s, "running").attempt.launch, { sent: "recorded", confirmed: true });
+    assert.deepEqual(task(s, "reserved").attempt.launch, { sent: "not-sent", confirmed: false });
+    assert.deepEqual(task(s, "claimed").blockers, ["attempt-uncertain"]);
+    assert.deepEqual(
+      s.controls.items.map((i) => [i.task, i.kind, i.receipt, i.confirmed]),
+      [["claimed", "launch", "unknown", false]],
+    );
+    assert.deepEqual(s.decisions.items, [
+      { kind: "question", task: "question", attempt: task(s, "question").attempt.key },
+    ]);
+  });
+
+  test("rejections, used and remaining corrections and the limit", () => {
+    const blocked = task(all.blocked.snapshot, "build");
+    // The team ceiling is not itself authority to exceed the project default per task.
+    assert.deepEqual(blocked.corrections, {
+      used: 0,
+      remaining: 1,
+      allowance: null,
+      rejections: 1,
+    });
+    assert.equal(blocked.reviews.verdict, "rejected");
+    assert.equal(blocked.reviews.openObjections, 1);
+    assert.deepEqual(blocked.blockers, ["review-rejected"]);
+    assert.deepEqual(task(all.blocked.snapshot, "review").blockers, ["dependency"]);
+    assert.equal(task(all.blocked.snapshot, "review").dependencies.items[0].satisfied, false);
+    const limited = task(all["correction-limit"].snapshot, "build");
+    assert.equal(limited.corrections.used, 1);
+    assert.equal(limited.corrections.remaining, 0);
+    assert.deepEqual(limited.blockers, ["check-failed", "correction-limit"]);
+    assert.equal(limited.reviews.priorObjections, 1);
+    assert.equal(limited.next, "limit");
+    assert.equal(all["correction-limit"].snapshot.decisions.items[0].kind, "correction-limit");
+  });
+
+  test("review, evidence and delivery only claim what was verified", () => {
+    const landing = all.landing.snapshot;
+    assert.equal(task(landing, "build").reviews.verdict, "verified");
+    assert.deepEqual(task(landing, "build").evidence, {
+      commit: result,
+      checks: "passed",
+      accepted: true,
+    });
+    assert.equal(task(landing, "build").delivery.integrated, "unknown");
+    assert.deepEqual(landing.decisions.items.map((d) => d.kind), ["landing"]);
+    const { delivery } = task(all.delivered.snapshot, "build");
+    assert.equal(delivery.integrated, "verified");
+    assert.equal(delivery.integrationCommit, fixed);
+    for (const k of ["pushed", "installed", "running"]) assert.equal(delivery[k], "unknown");
+    assert.equal(all.delivered.snapshot.decisions.total, 0);
+  });
+
+  test("pause and halt keep requests, receipts and confirmed stops apart", () => {
+    const { paused, halted } = all;
+    assert.equal(paused.snapshot.scheduling, "suspended");
+    assert.deepEqual(paused.snapshot.controls.suspension, { kind: "pause", stopped: null });
+    assert.equal(paused.snapshot.decisions.items[0].kind, "resume");
+    const s = halted.snapshot;
+    assert.equal(s.status, "stopping");
+    assert.deepEqual(s.controls.suspension, { kind: "halt", stopped: false });
+    assert.deepEqual(
+      s.controls.items.map((i) => [i.task, i.status, i.sent, i.receipt, i.confirmed]),
+      [
+        ["requested", "requested", "recorded", "unknown", false],
+        ["receipt", "acknowledged", "recorded", "received", false],
+        ["failed", "failed", "recorded", "failed", false],
+        ["needed", "needed", "not-sent", null, false],
+        ["unlaunched", "unidentified", "not-sent", null, false],
+      ],
+    );
+    assert.match(halted.summary, /Stop not confirmed for 5 runs/);
+    const after = statusSnapshot(settle(halted.board, "requested"));
+    assert.equal(after.controls.unconfirmed, 4);
+    assert.deepEqual(
+      after.controls.items.filter((i) => i.confirmed).map((i) => i.task),
+      ["requested"],
+    );
+  });
+
+  const halt = (board, edit = () => {}) => {
+    const s = structuredClone(board);
+    edit(s.tasks[0].attempts?.at(-1), s.tasks[0], s);
+    const snapshot = statusSnapshot(s);
+    return { snapshot, text: formatStatus(snapshot) };
+  };
+  const unresolved = (board, edit, name) => {
+    const { snapshot, text } = halt(board, edit);
+    assert.equal(snapshot.status, "stopping", name);
+    assert.deepEqual(snapshot.controls.suspension, { kind: "halt", stopped: false }, name);
+    assert.ok(snapshot.counts.unresolved > 0, name);
+    assert.match(text, /^TeamLead stopping, /);
+    assert.match(text, /Stop not confirmed for \d+ run/);
+    assert.doesNotMatch(text, /No outstanding work/);
+    assert.ok(task(snapshot, "requested").blockers.includes("attempt-uncertain"), name);
+    return snapshot;
+  };
+  const others = ["receipt", "failed", "needed", "unlaunched"];
+
+  test("only a valid terminal outcome confirms a stop or cancellation", () => {
+    // Everything except "requested" has really settled.
+    const board = others.reduce((s, id) => settle(s, id), all.halted.board);
+    assert.equal(halt(board).snapshot.status, "stopping");
+    assert.equal(halt(board).snapshot.controls.unconfirmed, 1);
+    for (const outcome of [
+      {},
+      [],
+      true,
+      "cancelled",
+      { status: "running" },
+      { status: "requested" },
+      { status: "waiting", source: "wake", key: "x" },
+      { status: ["cancelled"] },
+      { status: "cancelled", source: "cancel", key: "x" },
+      { status: "cancelled", source: "wake", key: "" },
+      { status: "cancelled", source: "wake", key: " " },
+      { status: "cancelled", source: "wake", key: "\t\n" },
+      // The outcome of the only run would have settled the attempt too.
+      { status: "cancelled", source: "wake", key: "x" },
+    ]) {
+      const name = JSON.stringify(outcome);
+      const s = unresolved(board, (a) => (a.outcome = outcome), name);
+      const item = s.controls.items.find((i) => i.task === "requested");
+      assert.deepEqual([item.status, item.confirmed], ["requested", false], name);
+      assert.equal(s.controls.unconfirmed, 1);
+      assert.equal(s.budgets.seats.working, 1);
+      const cancelled = (a, t) => {
+        a.outcome = outcome;
+        a.state = t.state = "completed";
+      };
+      const seats = unresolved(board, cancelled, name).budgets.seats;
+      assert.deepEqual([seats.occupied, seats.free], ["unknown", "unknown"]);
+    }
+    // A blank key identifies no event, even when the recorded states agree with it.
+    for (const key of ["", " ", "\t\n"])
+      unresolved(board, (a, t) => {
+        a.outcome = { status: "cancelled", source: "wake", key };
+        a.state = t.state = "cancelled";
+      });
+    // Every real terminal result still confirms the stop.
+    for (const status of ["cancelled", "interrupted", "completed", "failed"]) {
+      const { snapshot, text } = halt(settle(board, "requested", status));
+      assert.equal(snapshot.status, "stopped", status);
+      assert.equal(snapshot.controls.suspension.stopped, true);
+      assert.equal(snapshot.controls.unconfirmed, 0);
+      assert.equal(snapshot.controls.items.find((i) => i.task === "requested").confirmed, true);
+      assert.equal(snapshot.budgets.seats.occupied, 1);
+      assert.match(text, /No outstanding work/);
+      assert.ok(!task(snapshot, "requested").blockers.includes("attempt-uncertain"));
+    }
+  });
+
+  test("missing or contradictory attempts never read as stopped", () => {
+    const board = ["requested", ...others].reduce((s, id) => settle(s, id), all.halted.board);
+    assert.equal(halt(board).snapshot.status, "stopped");
+    const running = (t) => (t.state = "running");
+    for (const [name, edit] of Object.entries({
+      "no list": (a, t) => running(t) && delete t.attempts,
+      "empty list": (a, t) => running(t) && (t.attempts = []),
+      "unknown task state": (a, t) => {
+        t.attempts = [];
+        t.state = "odd";
+      },
+      "malformed list": (a, t) => (t.attempts = { 0: a }),
+      "unreadable last attempt": (a, t) => t.attempts.push(null),
+      "unreadable follow-up": (a) => (a.followups = [null]),
+      "malformed follow-ups": (a) => (a.followups = "none"),
+      "task still running": (a, t) => running(t),
+      "earlier attempt active": (a, t) => t.attempts.unshift({ key: "old", state: "running" }),
+      "unknown attempt state": (a) => (a.state = "done"),
+      "missing attempt state": (a) => delete a.state,
+      "different result": (a) => (a.state = "completed"),
+      "missing outcome": (a) => delete a.outcome,
+      "missing outcome and cancellation": (a) => {
+        delete a.outcome;
+        delete a.cancellation;
+      },
+    })) {
+      const { budgets, controls } = unresolved(board, edit, name);
+      assert.equal(budgets.seats.free, "unknown", name);
+      assert.ok(controls.unconfirmed > 0, name);
+    }
+    // A lost attempt shows neither that a request was sent nor that it was not.
+    const lost = unresolved(board, (a, t) => running(t) && delete t.attempts);
+    assert.deepEqual(lost.controls.items[0], {
+      task: "requested",
+      attempt: null,
+      run: 1,
+      kind: "cancel",
+      status: "unidentified",
+      sent: "unknown",
+      receipt: "unknown",
+      confirmed: false,
+    });
+    const odd = unresolved(all.halted.board, (a) => {
+      a.cancellation = {};
+      a.outcome = {};
+    });
+    const { status, sent, receipt } = odd.controls.items[0];
+    assert.deepEqual([status, sent, receipt], ["unknown", "unknown", "unknown"]);
+    // While open, damaged work must be reconciled and not dispatched again.
+    const open = structuredClone(all.working.board);
+    delete open.tasks[0].attempts;
+    const { tasks, budgets } = statusSnapshot(open);
+    assert.deepEqual([tasks.items[0].next, budgets.seats.free], ["reconcile", "unknown"]);
+  });
+
+  test("follow-ups are confirmed one by one", () => {
+    const t = team();
+    t.plan(work("build"));
+    t.reserve("build");
+    t.launch("build");
+    t.observe("build", "running");
+    t.observe("build", "running", { followup: { taskId: "native-next", runId: "native-run" } });
+    t.send("halt", { reason: secret });
+    const { key: attempt } = t.last("build");
+    for (const taskId of ["native-task-build", "native-next"])
+      t.send("cancel", { id: "build", attempt, taskId, status: "requested" });
+    const confirmed = (board) => {
+      const { status, controls } = statusSnapshot(board);
+      const items = controls.items.toSorted((a, b) => a.run - b.run);
+      return [status, ...items.map((i) => i.confirmed)];
+    };
+    const first = settle(t.s, "build");
+    const native = {
+      taskId: "native-next",
+      childThreadId: "native-thread-build",
+      childRunId: "native-run",
+      status: "cancelled",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+    };
+    const both = settle(first, "build", "cancelled", { native });
+    assert.deepEqual(confirmed(t.s), ["stopping", false, false]);
+    assert.deepEqual(confirmed(first), ["stopping", true, false]);
+    assert.deepEqual(confirmed(both), ["stopped", true, true]);
+    for (const outcome of [{}, { status: "running" }]) {
+      const s = structuredClone(first);
+      s.tasks[0].attempts[0].followups[0].outcome = outcome;
+      assert.deepEqual(confirmed(s), ["stopping", true, false]);
+      const damaged = structuredClone(both);
+      damaged.tasks[0].attempts[0].followups[0].outcome = outcome;
+      assert.deepEqual(confirmed(damaged), ["stopping", true, false]);
+    }
+    // A bad outcome of an earlier run counts, whether or not the last run has settled.
+    for (const outcome of [{}, { status: "running" }, { status: "cancelled", source: "cancel" }]) {
+      const s = structuredClone(first);
+      s.tasks[0].attempts[0].outcome = outcome;
+      assert.deepEqual(confirmed(s), ["stopping", false, false]);
+      const damaged = structuredClone(both);
+      const { followups } = damaged.tasks[0].attempts[0];
+      followups.unshift({ ...followups[0], outcome });
+      assert.deepEqual(confirmed(damaged), ["stopping", true, false, true]);
+    }
+  });
+
+  test("an early board that settled work without outcomes still reads as stopped", () => {
+    const s = structuredClone(all.legacy.board);
+    s.phase = "halt";
+    const attempt = { key: "a", state: "completed", commit: result, taskId: "native-old" };
+    s.tasks[0].attempts = [{ ...attempt, followups: [{ taskId: "native-b", runId: "native-c" }] }];
+    const { status, tasks } = statusSnapshot(s);
+    assert.equal(status, "stopped");
+    assert.deepEqual(tasks.items[0].blockers, []);
+    assert.equal(statusSnapshot({ ...all.legacy.board, phase: "halt" }).status, "stopped");
+  });
+
+  test("an old board reports missing evidence as unknown", () => {
+    const s = all.legacy.snapshot;
+    const old = task(s, "old");
+    assert.equal(old.evidence.checks, "unknown");
+    assert.equal(old.reviews.verdict, "unknown");
+    assert.equal(old.reviews.total, "unknown");
+    assert.equal(old.corrections.used, "unknown");
+    assert.equal(old.model.requested, "unknown");
+    assert.equal(old.role, "unknown");
+    assert.equal(s.budgets.seats.occupied, "unknown");
+    assert.deepEqual(
+      task(s, "next").dependencies.items.map((d) => [d.task, d.state, d.satisfied]),
+      [
+        ["old", "completed", false],
+        ["gone", "unknown", "unknown"],
+      ],
+    );
+    const bare = structuredClone(all.legacy.board);
+    delete bare.history;
+    const unknown = statusSnapshot(bare, { now });
+    assert.equal(unknown.session.startedAt, "unknown");
+    assert.equal(unknown.cursor, null);
+    assert.equal(unknown.freshness.ageSeconds, "unknown");
+    formatStatus(unknown);
+    for (const board of [null, {}, { ...bare, version: 1 }, { ...bare, tasks: undefined }])
+      assert.throws(() => statusSnapshot(board), /Cannot verify TeamLead board/);
+  });
+
+  test("freshness uses the supplied clock and refuses a clock behind the board", () => {
+    const { board } = all.paused;
+    const at = board.history.at(-1).at;
+    assert.equal(statusSnapshot(board, { now: at }).freshness.ageSeconds, 0);
+    assert.equal(statusSnapshot(board).freshness.ageSeconds, "unknown");
+    const early = statusSnapshot(board, { now: "2029-01-01T00:00:00.000Z" });
+    assert.equal(early.freshness.ageSeconds, "unknown");
+    assert.throws(() => statusSnapshot(board, { now: "yesterday" }), /ISO/);
+  });
+
+  test("changes page through every missed revision once", () => {
+    const { board } = all.delivered;
+    const seen = [];
+    let since = cursor(board, 0);
+    for (let i = 0; i < 20; i++) {
+      const { changes } = statusSnapshot(board, { since, changeLimit: 4 });
+      assert.ok(changes.items.length <= 4);
+      // A duplicate request returns the same page and cannot advance twice.
+      assert.deepEqual(statusSnapshot(board, { since, changeLimit: 4 }).changes, changes);
+      seen.push(...changes.items.map((c) => c.revision));
+      since = changes.next;
+      if (!changes.more) break;
+    }
+    assert.deepEqual(
+      seen,
+      board.history.map((_, i) => i + 1),
+    );
+    const { changes } = statusSnapshot(board, { since });
+    assert.deepEqual([changes.status, changes.items, changes.more], ["current", [], false]);
+    assert.deepEqual(changes.next, all.delivered.snapshot.cursor);
+  });
+
+  test("changes resync when continuity cannot be proven", () => {
+    const { board } = all.working;
+    const reason = (s, since) => {
+      const snapshot = statusSnapshot(s, { since });
+      const { changes } = snapshot;
+      assert.equal(changes.status, "resync");
+      assert.deepEqual(changes.items, []);
+      assert.deepEqual(changes.next, snapshot.cursor);
+      assert.match(formatTransitions(snapshot), /Changes unavailable/);
+      return changes.reason;
+    };
+    assert.equal(all.resync.snapshot.changes.reason, "history-unavailable");
+    assert.equal(
+      reason(board, { session: "2020-01-01T00:00:00.000Z", revision: 1 }),
+      "session-changed",
+    );
+    assert.equal(reason(board, cursor(board, board.revision + 1)), "revision-ahead");
+    assert.equal(
+      reason(board, { ...cursor(board, 3), mark: "0".repeat(16) }),
+      "history-diverged",
+    );
+    const damage = (edit) => {
+      const s = structuredClone(board);
+      edit(s.history);
+      return reason(s, cursor(s, 3));
+    };
+    assert.equal(damage((h) => (h[5].payload = "{")), "history-unavailable");
+    assert.equal(damage((h) => (h[5] = structuredClone(h[4]))), "history-unavailable");
+    const long = structuredClone(all.paused.board);
+    while (long.history.length < 600) {
+      const rev = long.history.length;
+      const event = { ...bind, key: "n" + rev, rev, op: "note" };
+      long.history.push({ key: event.key, at: now, payload: JSON.stringify(event) });
+    }
+    long.revision = long.history.length;
+    assert.equal(reason(long, cursor(long, 1)), "too-far-behind");
+    assert.equal(statusSnapshot(long, { since: cursor(long, 550) }).changes.items.length, 20);
+  });
+
+  test("changes need unique keys, this binding and the applied revisions", () => {
+    const { board } = all.working;
+    const at = (s, revision) =>
+      statusSnapshot({ ...s, revision, history: s.history.slice(0, revision) }).cursor;
+    const patch = (h, i, fields) =>
+      (h[i].payload = JSON.stringify({ ...JSON.parse(h[i].payload), ...fields }));
+    const since = at(board, 8);
+    assert.match(since.mark, /^[a-f0-9]{16}$/);
+    const read = (edit, from = since) => {
+      const s = structuredClone(board);
+      edit(s.history);
+      const snapshot = statusSnapshot(s, { since: from, changeLimit: 1 });
+      assert.deepEqual(statusSnapshot(s, { since: from, changeLimit: 1 }), snapshot);
+      return snapshot.changes;
+    };
+    const clean = read(() => {});
+    assert.deepEqual([clean.status, clean.items[0].revision, clean.more], ["changes", 9, true]);
+    for (const [name, edit] of Object.entries({
+      "copy of the marked record": (h) => (h[8] = structuredClone(h[7])),
+      "copy of an older record": (h) => (h[9] = structuredClone(h[2])),
+      "copy with a corrected revision": (h) => {
+        h[8] = structuredClone(h[7]);
+        patch(h, 8, { rev: 8 });
+      },
+      "swapped records": (h) => ([h[8], h[9]] = [h[9], h[8]]),
+      "swapped records after this page": (h) => ([h[11], h[12]] = [h[12], h[11]]),
+      "later revision": (h) => patch(h, 8, { rev: 29 }),
+      "earlier revision": (h) => patch(h, 8, { rev: 7 }),
+      "missing revision": (h) => patch(h, 8, { rev: undefined }),
+      "text revision": (h) => patch(h, 8, { rev: "8" }),
+      "changed marked record": (h) => patch(h, 7, { rev: 3 }),
+      "other lead": (h) => patch(h, 8, { lead: "other" }),
+      "other project": (h) => patch(h, 8, { project: "other" }),
+      "missing environment": (h) => patch(h, 8, { environment: undefined }),
+      "other session": (h) => patch(h, 8, { session: now }),
+    })) {
+      const { status, reason, items } = read(edit);
+      assert.deepEqual([status, reason, items], ["resync", "history-unavailable", []], name);
+    }
+    // A pause or halt may overtake progress, but only with its session and a real revision.
+    const later = act(board, "halt", { rev: 2 });
+    const { changes } = statusSnapshot(later, { since: at(board, 13) });
+    assert.deepEqual([changes.status, changes.items[0].op], ["changes", "halt"]);
+    for (const fields of [{ rev: 0 }, { rev: 14 }, { session: undefined }, { op: "note" }]) {
+      const s = structuredClone(later);
+      patch(s.history, 13, fields);
+      assert.equal(statusSnapshot(s, { since: at(board, 13) }).changes.status, "resync");
+    }
+    // Compaction keeps every record, so a cursor from before it still works.
+    const text = compactBoard(act(later, "note", { reason: "q".repeat(1100000) }));
+    const compact = JSON.parse(text);
+    assert.ok(compact.pageHash);
+    const kept = statusSnapshot(compact, { since: at(board, 13) }).changes;
+    assert.deepEqual(kept.items.map((i) => i.op), ["halt", "note"]);
+    // A board from before stamped events has only its keys to compare.
+    const old = all.legacy.board;
+    assert.equal(statusSnapshot(old, { since: cursor(old, 0) }).changes.status, "changes");
+  });
+
+  test("a native question is a transition while the run is still going", () => {
+    const { board } = all.working;
+    const a = board.tasks[0].attempts[0];
+    const ask = (s, native, extra) =>
+      act(s, "reconcile", {
+        id: "running",
+        attempt: a.key,
+        source: "reply",
+        native: { taskId: a.taskId, childThreadId: a.childThreadId, ...native },
+        ...extra,
+      });
+    const read = (s) => {
+      const snapshot = statusSnapshot(s, { since: cursor(s, s.revision - 1) });
+      const [{ outcome, notable, run }] = snapshot.changes.items;
+      const { state, blockers } = task(snapshot, "running");
+      // The outcome is always the state the board recorded. The native status is separate.
+      assert.equal(outcome, state);
+      return { outcome, notable, run, state, blockers, text: formatTransitions(snapshot) };
+    };
+    for (const status of ["queued", "starting", "running"]) {
+      const asked = read(ask(board, { status, hasPendingQuestion: true }, { question: secret }));
+      assert.deepEqual([asked.outcome, asked.notable, asked.state], ["waiting", true, "waiting"]);
+      assert.deepEqual(asked.blockers, ["question"]);
+      assert.match(asked.text, /^r14 running reconcile waiting\nAt revision 14: /);
+      assert.match(asked.text, /pending decisions: question running, /);
+      assert.doesNotMatch(asked.text, /PRIVATE/);
+      for (const hasPendingQuestion of [false, undefined]) {
+        const quiet = read(ask(board, { status, hasPendingQuestion }));
+        assert.deepEqual([quiet.outcome, quiet.notable, quiet.text], ["running", false, ""]);
+        assert.deepEqual(quiet.run, { number: 1, total: 1, status });
+      }
+      // The core ignores a legacy result until the native task itself has ended.
+      const legacyRun = { threadId: a.childThreadId, runId: "native-run", status: "completed" };
+      const early = read(ask(board, { status, hasPendingQuestion: false }, { legacyRun }));
+      assert.deepEqual([early.outcome, early.run.status], ["running", status]);
+    }
+    assert.equal(read(ask(board, { status: "waiting" })).outcome, "waiting");
+    const done = {
+      status: "failed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+      hasPendingQuestion: false,
+    };
+    assert.equal(read(ask(board, done)).outcome, "failed");
+
+    // Evidence for an earlier run or a stopping attempt leaves the attempt as it was.
+    const native = { status: "running", hasPendingQuestion: true };
+    const observe = (s, state, extra) =>
+      act(s, "observe", { id: "running", attempt: a.key, state, ...extra });
+    const followup = { taskId: "native-next", runId: "native-run" };
+    const followed = observe(board, "running", { followup });
+    const stale = read(ask(followed, native));
+    assert.deepEqual([stale.outcome, stale.notable, stale.state], ["running", false, "running"]);
+    const fresh = { ...native, taskId: "native-next", childRunId: "native-run" };
+    assert.deepEqual(read(ask(followed, fresh)).state, "waiting");
+    assert.deepEqual(read(ask(followed, fresh)).outcome, "waiting");
+    // A follow-up recorded later does not rewrite an earlier question.
+    const asked = observe(ask(board, native), "running", { followup });
+    const { items } = statusSnapshot(asked, { since: cursor(asked, 13) }).changes;
+    assert.deepEqual(items.map((i) => i.outcome), ["waiting", "running"]);
+    const stopping = read(ask(observe(board, "stopping"), native));
+    assert.deepEqual([stopping.outcome, stopping.notable], ["stopping", false]);
+    // An explicit wait follows the same rules as a pending question.
+    const waits = { status: "waiting" };
+    for (const s of [followed, observe(board, "stopping")]) {
+      const ignored = read(ask(s, waits));
+      assert.deepEqual([ignored.notable, ignored.text], [false, ""]);
+      assert.equal(ignored.run.status, "waiting");
+      assert.ok(!ignored.blockers.includes("question"));
+    }
+    const real = read(ask(followed, { ...fresh, status: "waiting" }));
+    assert.deepEqual([real.outcome, real.notable], ["waiting", true]);
+    assert.deepEqual(real.run, { number: 2, total: 2, status: "waiting" });
+    // A repeated question is announced again. Evidence for the older run is not.
+    const waiting = ask(followed, { ...fresh, status: "waiting" });
+    assert.equal(read(ask(waiting, { ...fresh, status: "waiting" })).notable, true);
+    assert.deepEqual([read(ask(waiting, waits)).outcome, read(ask(waiting, waits)).notable], [
+      "waiting",
+      false,
+    ]);
+  });
+
+  // Tries the reservation that the next step would need.
+  const reserves = (board, id) => {
+    const t = board.tasks.find((item) => item.id === id);
+    try {
+      act(board, "reserve", {
+        id,
+        proposal: board.proposal.key,
+        ...(t.attempts.length && { attempt: t.attempts.at(-1).key }),
+        target: t.assignment.target,
+        base,
+        strategy: "another",
+        why: "fit",
+      });
+      return true;
+    } catch (error) {
+      return error.message;
+    }
+  };
+  const amend = (board, tasks) => {
+    const s = act(board, "propose", { tasks });
+    return act(s, "approve", { proposal: s.proposal.key });
+  };
+
+  test("a new attempt is suggested only when the approved proposal covers it", () => {
+    const { board, snapshot, summary } = all.excluded;
+    const dropped = task(snapshot, "dropped");
+    assert.equal(snapshot.scheduling, "allowed");
+    assert.deepEqual(dropped.blockers, ["attempt-failed", "outside-proposal"]);
+    assert.equal(dropped.next, "approval");
+    assert.match(summary, /^- dropped .*; blocked by attempt-failed, outside-proposal$/m);
+    assert.equal(reserves(board, "dropped"), "Task outside approved proposal");
+    const kept = task(snapshot, "kept");
+    assert.deepEqual([kept.blockers, kept.next], [["attempt-failed"], "retry"]);
+    assert.equal(reserves(board, "kept"), true);
+    // Including the task again clears the block. A pause hides the step but not the reason.
+    const again = amend(board, [work("dropped"), work("kept")]);
+    assert.equal(task(statusSnapshot(again), "dropped").next, "retry");
+    assert.equal(reserves(again, "dropped"), true);
+    const paused = task(statusSnapshot(act(board, "pause")), "dropped");
+    assert.deepEqual([paused.next, paused.blockers], ["stop", dropped.blockers]);
+    // Until an amendment is approved, the approval itself is what is missing.
+    const pending = act(board, "propose", { tasks: [work("kept")] });
+    for (const id of ["dropped", "kept"]) {
+      const { next, blockers } = task(statusSnapshot(pending), id);
+      assert.deepEqual([next, blockers], ["approval", ["attempt-failed"]]);
+    }
+
+    // A changed dependency needs a new attempt as well.
+    const t = team();
+    t.plan(work("up"), work("down", { deps: ["up"] }));
+    t.run("up");
+    t.on("up", "check", { pass: true });
+    t.on("up", "accept", { reason: secret });
+    t.run("down");
+    t.on("up", "change", { commit: fixed });
+    t.on("up", "check", { pass: true });
+    t.on("up", "accept", { reason: secret });
+    const down = (s) => task(statusSnapshot(s), "down");
+    assert.deepEqual([down(t.s).next, reserves(t.s, "down")], ["revalidate", true]);
+    const without = amend(t.s, [work("other")]);
+    assert.equal(down(without).next, "approval");
+    assert.deepEqual(down(without).blockers, ["upstream-changed", "outside-proposal"]);
+    assert.equal(reserves(without, "down"), "Task outside approved proposal");
+    // A held dependency asks for revalidation before the board marks the result stale.
+    const four = { reviewer: "peer", findings: ["1", "2", "3", "4"], reject: false };
+    const { key, commit } = t.last("up");
+    const current = structuredClone(t.s);
+    Object.assign(current.tasks[1], { state: "completed", stale: false, pins: { up: commit } });
+    const held = act(current, "review", { id: "up", attempt: key, commit, proof: secret, ...four });
+    assert.deepEqual([down(held).next, down(held).blockers], ["revalidate", []]);
+    // An accepted result needs no reservation, so leaving it out blocks nothing.
+    assert.deepEqual(task(statusSnapshot(without), "up").blockers, []);
+
+    // A correction can use change, which the proposal does not restrict.
+    const blocked = amend(all.blocked.board, [work("other")]);
+    const build = task(statusSnapshot(blocked), "build");
+    assert.deepEqual([build.next, build.blockers], ["correct", ["review-rejected"]]);
+    const { key: attempt } = blocked.tasks[0].attempts[0];
+    const changed = act(blocked, "change", { id: "build", attempt, commit: fixed });
+    assert.equal(changed.tasks[0].commit, fixed);
+    // Work that is still running is reconciled, whatever the proposal says.
+    const live = amend(all.amended.board, [work("next")]);
+    assert.deepEqual(task(statusSnapshot(live), "live").blockers, []);
+    assert.equal(task(statusSnapshot(live), "live").next, "reconcile");
+  });
+
+  test("an assignment that differs from the approved proposal is blocked", () => {
+    // Early proposals had no digest, so only the assignment itself shows the difference.
+    const older = (source, id, edit) => {
+      const s = structuredClone(source);
+      delete s.proposal.digest;
+      edit(
+        s.proposal.tasks.find((item) => item.id === id),
+        s.tasks.find((item) => item.id === id),
+        s.proposal,
+      );
+      const { next, blockers } = task(statusSnapshot(s), id);
+      return [next, blockers.at(-1), reserves(s, id) === true];
+    };
+    // A free seat, so that only the assignment can refuse the reservation.
+    const queued = { ...all.working.board, cap: 10 };
+    const { board } = all.excluded;
+    assert.deepEqual(older(queued, "queued", () => {}), ["dispatch", undefined, true]);
+    assert.deepEqual(older(board, "kept", () => {}), ["retry", "attempt-failed", true]);
+    const mismatch = ["approval", "proposal-mismatch", false];
+    for (const edit of [
+      (p) => (p.scope = "other"),
+      (p) => (p.base = fixed),
+      (p) => (p.target = targets.claude),
+      (p) => (p.host = "windows"),
+      (p, t) => (t.title = "other"),
+      (p, t) => (t.assignment = undefined),
+    ]) {
+      assert.deepEqual(older(queued, "queued", edit), mismatch, String(edit));
+      assert.deepEqual(older(board, "kept", edit), mismatch, String(edit));
+    }
+    for (const edit of [
+      (p, t) => (t.attempts[0].target = targets.claude),
+      (p, t) => (t.attempts[0].base = fixed),
+    ])
+      assert.deepEqual(older(board, "kept", edit), mismatch, String(edit));
+    const missing = (p, t, proposal) => proposal.tasks.splice(proposal.tasks.indexOf(p), 1);
+    assert.deepEqual(older(queued, "queued", missing), ["approval", "outside-proposal", false]);
+  });
+
+  // The change item of the last event, checked against the board it produced.
+  const latest = (s) => {
+    const snapshot = statusSnapshot(s, { since: cursor(s, s.revision - 1) });
+    const [item] = snapshot.changes.items;
+    return { item, text: formatTransitions(snapshot), snapshot };
+  };
+
+  test("the review that makes an assessment mandatory is announced once", () => {
+    const { snapshot, transitions } = all.assessment;
+    assert.deepEqual(
+      snapshot.changes.items.map((c) => [c.outcome, c.requires, c.notable]),
+      [
+        ["advisory", null, false],
+        ["advisory", null, false],
+        ["advisory", "assessment", true],
+      ],
+    );
+    assert.equal(transitions, "r9 build review advisory; assessment required");
+    assert.deepEqual(task(snapshot, "build").blockers, ["assessment-required"]);
+    assert.equal(task(snapshot, "build").next, "assess");
+
+    const on = (s, op, fields) => {
+      const { key: attempt, commit } = s.tasks[0].attempts.at(-1);
+      return act(s, op, { id: "build", attempt, commit, proof: secret + s.revision, ...fields });
+    };
+    const review = (s, findings, reject = false) =>
+      on(s, "review", { reviewer: "peer", findings, reject });
+    const requires = (s) => {
+      const { item, text, snapshot: after } = latest(s);
+      assert.equal(/assessment required/.test(text), item.requires === "assessment");
+      return [item.requires, task(after, "build").blockers.includes("assessment-required")];
+    };
+    const { board } = all.assessment;
+    // More findings while the assessment is outstanding do not announce it again.
+    assert.deepEqual(requires(review(board, ["five"])), [null, true]);
+    const assessed = on(board, "assess", { model: "gemini-4", reviewer: "fresh", hold: false });
+    assert.deepEqual(requires(review(assessed, ["five", "six"])), [null, false]);
+    // A changed result starts again with its own findings.
+    const changed = on(assessed, "change", { commit: fixed });
+    assert.deepEqual(requires(review(changed, ["1", "2", "3"])), [null, false]);
+    assert.deepEqual(requires(review(changed, ["1", "2", "3", "3"])), [null, false]);
+    const once = review(changed, ["1", "2", "3", "4"]);
+    assert.deepEqual(requires(once), ["assessment", true]);
+    // The fourth rejection needs one too, with a single finding on each.
+    let s = act(assessed, "permission", { limit: "unlimited" });
+    s = on(s, "change", { commit: fixed });
+    for (let i = 1; i <= 4; i++) {
+      s = review(s, ["same"], true);
+      assert.deepEqual(requires(s), i === 4 ? ["assessment", true] : [null, false]);
+      assert.equal(latest(s).item.outcome, "rejected");
+    }
+    assert.match(latest(s).text, /^r\d+ build review rejected; assessment required$/m);
+    // A hold that the history does not explain is reported as unknown, not left out.
+    const odd = review(changed, ["1"]);
+    odd.tasks[0].hold = true;
+    assert.deepEqual([latest(odd).item.requires, latest(odd).item.notable], ["unknown", true]);
+    // Evidence recorded without events still counts, as on an imported board.
+    const older = structuredClone(changed);
+    older.tasks[0].reviews.push({ key: "old", commit: fixed, findings: ["1", "2", "3"] });
+    assert.deepEqual(requires(review(older, ["4"])), ["assessment", true]);
+    older.tasks[0].assessed.push(fixed);
+    assert.deepEqual(requires(review(older, ["4"])), [null, false]);
+    const counted = structuredClone(changed);
+    counted.tasks[0].rejections = 3;
+    assert.deepEqual(requires(review(counted, ["1"], true)), ["assessment", true]);
+  });
+
+  const ended = { workState: "result_available", hasPendingChildRuns: false };
+  const evidence = (s, native, extra) => {
+    const t = s.tasks[0];
+    const a = t.attempts.at(-1);
+    return act(s, "reconcile", {
+      id: t.id,
+      attempt: a.key,
+      source: "reply",
+      native: { taskId: a.taskId, childThreadId: a.childThreadId, ...ended, ...native },
+      commit: result,
+      result: secret,
+      ...extra,
+    });
+  };
+  const followup = { taskId: "native-next", runId: "native-run" };
+  const second = { taskId: "native-next", childRunId: "native-run" };
+  const follow = (s, next = followup) => {
+    const { key: attempt } = s.tasks[0].attempts.at(-1);
+    return act(s, "observe", { id: s.tasks[0].id, attempt, state: "running", followup: next });
+  };
+
+  test("a run result is separate from the result of the attempt, in both orders", () => {
+    const start = follow(all.working.board);
+    const read = (s) => {
+      const { item, text } = latest(s);
+      assert.equal(item.outcome, s.tasks[0].state);
+      return [item.outcome, item.run.number, item.run.status, text.split("\n")[0]];
+    };
+    const early = evidence(start, { status: "failed" });
+    assert.deepEqual(read(early), [
+      "running",
+      1,
+      "failed",
+      "r15 running reconcile running; run 1 of 2 failed",
+    ]);
+    assert.deepEqual(read(evidence(early, { ...second, status: "completed" })).slice(0, 3), [
+      "completed",
+      2,
+      "completed",
+    ]);
+    const newest = evidence(start, { ...second, status: "completed" });
+    assert.deepEqual(read(newest), [
+      "running",
+      2,
+      "completed",
+      "r15 running reconcile running; run 2 of 2 completed",
+    ]);
+    assert.deepEqual(read(evidence(newest, { status: "failed" })), [
+      "completed",
+      1,
+      "failed",
+      "r16 running reconcile completed; run 1 of 2 failed",
+    ]);
+    // The newest run decides, so its failure stands after an older completion.
+    const lost = evidence(evidence(start, { ...second, status: "failed" }), {
+      status: "completed",
+    });
+    assert.deepEqual(read(lost).slice(0, 3), ["failed", 1, "completed"]);
+    // An attempt with one run needs no extra detail unless the names differ.
+    const { board } = all.working;
+    assert.equal(read(evidence(board, { status: "failed" }))[3], "r14 running reconcile failed");
+    assert.equal(
+      read(evidence(board, { status: "interrupted" }))[3],
+      "r14 running reconcile cancelled; run 1 of 1 interrupted",
+    );
+  });
+
+  test("remote runs and halted work follow the board as well", () => {
+    const read = (s) => {
+      const { item } = latest(s);
+      assert.equal(item.outcome, s.tasks[0].attempts[0].state);
+      return [item.outcome, item.run.number, item.run.status, item.notable];
+    };
+    const t = team();
+    t.plan(work("build", { host: "windows" }));
+    t.send("reserve", {
+      id: "build",
+      proposal: t.s.proposal.key,
+      host: "windows",
+      target: targets.codex,
+      base,
+      strategy: secret,
+      why: secret,
+    });
+    t.launch("build");
+    const remoteChild = { environmentId: "windows", threadId: "native-remote" };
+    t.observe("build", "running", { childThreadId: undefined, remoteChild });
+    const remote = (s, taskId, runId, status) =>
+      evidence(
+        s,
+        { taskId, childThreadId: undefined, childRunId: null, remoteChild, status },
+        {
+          remoteStop: {
+            ...remoteChild,
+            taskId,
+            runId,
+            active: false,
+            queued: false,
+            evidence: secret,
+          },
+        },
+      );
+    const next = follow(t.s);
+    const done = remote(next, "native-next", "native-run", "completed");
+    assert.deepEqual(read(done), ["running", 2, "completed", true]);
+    const last = remote(done, "native-task-build", "native-first", "failed");
+    assert.deepEqual(read(last), ["completed", 1, "failed", true]);
+
+    // A halt and its cancellation receipts leave the attempt running until evidence arrives.
+    const { taskId, key: attempt } = all.working.board.tasks[0].attempts[0];
+    const halted = act(follow(all.working.board), "halt");
+    const asked = act(halted, "cancel", { id: "running", attempt, taskId, status: "requested" });
+    const first = evidence(asked, { status: "cancelled" });
+    assert.deepEqual(read(first), ["running", 1, "cancelled", true]);
+    const both = evidence(first, { ...second, status: "interrupted" });
+    assert.deepEqual(read(both), ["cancelled", 2, "interrupted", true]);
+  });
+
+  test("a legacy run result counts only for a repeated task ID", () => {
+    const { board } = all.working;
+    const thread = board.tasks[0].attempts[0].childThreadId;
+    for (const legacyRun of [
+      { status: "completed", threadId: thread, runId: "different" },
+      { status: "running" },
+      { status: "completed" },
+    ]) {
+      const { item } = latest(evidence(board, { status: "failed" }, { legacyRun }));
+      assert.deepEqual([item.outcome, item.run.status], ["failed", "failed"]);
+    }
+    // Older boards could reuse a task ID and hold runs that no event describes.
+    const old = structuredClone(board);
+    const a = old.tasks[0].attempts[0];
+    a.runId = "one";
+    a.followups = [{ taskId: a.taskId, runId: "two" }];
+    const run = (s, runId, status) =>
+      evidence(
+        s,
+        {
+          childRunId: "one",
+          status: "cancelled",
+          latestTerminalRunId: "two",
+          latestTerminalStatus: "completed",
+        },
+        { legacyRun: { threadId: thread, runId, status } },
+      );
+    for (const order of [
+      [["one", "cancelled"], ["two", "completed"]],
+      [["two", "completed"], ["one", "cancelled"]],
+    ]) {
+      const first = run(old, ...order[0]);
+      const last = run(first, ...order[1]);
+      for (const [s, [id, status], state] of [
+        [first, order[0], "running"],
+        [last, order[1], "completed"],
+      ]) {
+        const { item } = latest(s);
+        assert.equal(s.tasks[0].state, state);
+        const number = id === "one" ? 1 : 2;
+        assert.deepEqual([item.outcome, item.run], [state, { number, total: 2, status }]);
+      }
+    }
+    // The same holds for an outcome without an event, but not for an unreadable one.
+    const newest = (outcome) => {
+      const s = follow(board);
+      s.tasks[0].attempts[0].outcome = outcome;
+      return latest(evidence(s, { ...second, status: "completed" })).item;
+    };
+    const { outcome, run: about } = newest({ status: "failed", source: "wake", key: "gone" });
+    assert.deepEqual([outcome, about.number, about.status], ["completed", 2, "completed"]);
+    assert.equal(newest(undefined).outcome, "running");
+    assert.equal(newest({ status: "failed", source: "wake", key: " " }).outcome, "unknown");
+  });
+
+  test("a history that does not lead to the recorded state proves no outcome", () => {
+    const { board, request } = all.reordered;
+    const read = (edit) => {
+      const s = structuredClone(board);
+      edit(s.tasks[0].attempts[0], s);
+      const { changes } = statusSnapshot(s, request);
+      return changes.items?.map((c) => [c.outcome, c.run.status ?? c.run, c.notable]) ?? changes;
+    };
+    assert.deepEqual(read(() => {}), [
+      ["running", "completed", true],
+      ["completed", "failed", true],
+    ]);
+    const patch = (s, fields) => {
+      const last = s.history.at(-1);
+      last.payload = JSON.stringify({ ...JSON.parse(last.payload), ...fields });
+    };
+    const unknown = Array(2).fill(["unknown", "unknown", true]);
+    for (const edit of [
+      (a) => (a.state = "failed"),
+      (a) => (a.outcome = {}),
+      (a) => (a.outcome.status = "completed"),
+      (a) => (a.outcome.key = " "),
+      (a) => (a.followups = []),
+      (a, s) => (s.tasks[0].attempts = []),
+      (a, s) => patch(s, { native: undefined }),
+      (a, s) => patch(s, { native: { taskId: "other", status: "failed" } }),
+    ])
+      assert.deepEqual(read(edit), unknown, String(edit));
+    // Outcomes depend on every earlier record, so an unreadable one needs a full resync.
+    for (const edit of [
+      (a, s) => (s.history[2].payload = "{"),
+      (a, s) => ([s.history[5], s.history[6]] = [s.history[6], s.history[5]]),
+    ])
+      assert.deepEqual(read(edit), []);
+  });
+
+  test("every change matches what the board recorded at that revision", () => {
+    // Random real events. The policy decides which ones are valid.
+    const walk = (seed) => {
+      let n = seed;
+      const random = (size) => {
+        n = (n + 0x6d2b79f5) | 0;
+        let x = Math.imul(n ^ (n >>> 15), 1 | n);
+        x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+        return Math.floor((((x ^ (x >>> 14)) >>> 0) / 2 ** 32) * size);
+      };
+      const pick = (items) => items[random(items.length)];
+      const boards = [team({ limit: "unlimited" }).s];
+      boards.push(act(boards[0], "propose", { tasks: [work("build")] }));
+      boards.push(act(boards[1], "approve", { proposal: boards[1].proposal.key }));
+      for (let i = 0; i < 150; i++) {
+        const s = boards.at(-1);
+        const [t] = s.tasks;
+        const a = t.attempts.at(-1);
+        const at = { id: "build", attempt: a?.key };
+        const on = { ...at, commit: t.commit, proof: "p" + i };
+        const run = a && pick([a, ...(a.followups ?? [])]);
+        const steps = {
+          reserve: () => ({
+            ...at,
+            proposal: s.proposal.key,
+            target: targets.codex,
+            base,
+            strategy: "s" + i,
+            why: "fit",
+          }),
+          launch: () => ({ ...at, proposal: s.proposal.key }),
+          observe: () => ({
+            ...at,
+            state: pick(["running", "running", "waiting", "stopping"]),
+            clientRequestId: a.clientRequestId,
+            taskId: a.taskId ?? "native-" + i,
+            childThreadId: "native-thread",
+            ...(a.taskId && !random(3) && { followup: { taskId: "f" + i, runId: "r" + i } }),
+          }),
+          reconcile: () => ({
+            ...at,
+            source: "wake",
+            commit: i.toString(16).padStart(40, "0"),
+            result: secret,
+            native: {
+              taskId: run.taskId,
+              childRunId: run.runId,
+              childThreadId: a.childThreadId,
+              status: pick([
+                ...["running", "queued", "waiting"],
+                ...["completed", "failed", "cancelled", "interrupted"],
+              ]),
+              hasPendingQuestion: !random(4),
+              ...ended,
+            },
+            ...(!random(3) && { legacyRun: { status: pick(["completed", "running"]) } }),
+          }),
+          review: () => ({
+            ...on,
+            reviewer: "peer",
+            findings: Array.from({ length: random(4) }, () => "f" + random(6)),
+            reject: !random(3),
+          }),
+          assess: () => ({ ...on, model: "gemini-4", reviewer: "fresh", hold: !random(2) }),
+          change: () => ({ ...at, commit: i.toString(16).padStart(40, "f") }),
+          note: () => ({}),
+        };
+        // Reviews repeat, so that findings can add up before the result changes.
+        const op = pick([...Object.keys(steps), "review", "review", "review", "review"]);
+        try {
+          boards.push(act(s, op, steps[op]()));
+        } catch {
+          // Not a valid step here.
+        }
+      }
+      return boards;
+    };
+    const seen = {};
+    const tally = (name) => (seen[name] = (seen[name] ?? 0) + 1);
+    for (let seed = 1; seed <= 40; seed++) {
+      const boards = walk(seed);
+      const final = boards.at(-1);
+      const items = [];
+      for (let since = cursor(final, 0), more = true; more; ) {
+        const { changes } = statusSnapshot(final, { since, changeLimit: 7 });
+        assert.equal(changes.status, "changes");
+        items.push(...changes.items);
+        ({ next: since, more } = changes);
+      }
+      const compact = JSON.parse(compactBoard(final));
+      for (const [i, s] of boards.entries()) {
+        const { item } = latest(s);
+        const name = "seed " + seed + " revision " + s.revision + " " + item.op;
+        // Reading it later, from the final or compacted board, changes nothing.
+        assert.deepEqual(items[s.revision - 1], item, name);
+        const since = cursor(final, s.revision - 1);
+        assert.deepEqual(
+          statusSnapshot(compact, { since, changeLimit: 1 }).changes.items[0],
+          item,
+          name,
+        );
+        const t = s.tasks[0];
+        const { key } = s.history.at(-1);
+        if (item.op === "reconcile") {
+          const a = t.attempts.at(-1);
+          const all = [a, ...(a.followups ?? [])];
+          const settled = all.findIndex((run) => run.outcome?.key === key);
+          assert.equal(item.outcome, a.state, name);
+          assert.equal(item.run.total, all.length, name);
+          if (settled >= 0) {
+            assert.equal(item.run.number, settled + 1, name);
+            assert.equal(item.run.status, all[settled].outcome.status, name);
+            tally(a.state === "running" ? "partial" : "settled");
+          } else if (item.notable) {
+            assert.equal(a.state, "waiting", name);
+            tally("question");
+          } else tally("quiet");
+          const before = boards[i - 1].tasks[0].state;
+          if (before !== a.state && a.state === "waiting") assert.ok(item.notable, name);
+        } else assert.equal(item.run, null, name);
+        if (item.op === "review") {
+          const raised = Boolean(t.hold) && !boards[i - 1].tasks[0].hold;
+          assert.equal(item.requires, raised ? "assessment" : null, name);
+          assert.equal(item.notable, raised || item.outcome === "rejected", name);
+          tally(raised ? "raised" : "review");
+        } else assert.equal(item.requires, null, name);
+      }
+    }
+    // The walks have to reach each case for the comparison to mean anything.
+    for (const name of ["partial", "settled", "question", "quiet", "raised", "review"])
+      assert.ok(seen[name] >= 10, name + " " + seen[name]);
+  });
+
+  test("a resolved block no longer asks for a correction-limit decision", () => {
+    const { board } = all["correction-limit"];
+    const { key: attempt, commit } = board.tasks[0].attempts[0];
+    const on = (s, op, fields) =>
+      act(s, op, { id: "build", attempt, commit, proof: secret, ...fields });
+    const read = (s) => {
+      const snapshot = statusSnapshot(s);
+      const build = task(snapshot, "build");
+      const kinds = snapshot.decisions.items.map((d) => d.kind);
+      const limited = build.blockers.includes("correction-limit");
+      assert.equal(kinds.includes("correction-limit"), limited);
+      assert.equal(/correction-limit/.test(formatStatus(snapshot)), limited);
+      return { kinds, blockers: build.blockers, next: build.next };
+    };
+    const checked = on(board, "check", { pass: true });
+    assert.deepEqual(read(checked), { kinds: [], blockers: [], next: "accept" });
+    assert.equal(on(checked, "accept").tasks[0].state, "accepted");
+    assert.deepEqual(read(act(checked, "pause")).kinds, ["resume"]);
+
+    // The first objection was on the previous commit. A new one blocks this result.
+    const reject = { reviewer: "peer", findings: [secret], reject: true };
+    const rejected = on(checked, "review", reject);
+    assert.deepEqual(read(rejected), {
+      kinds: ["correction-limit"],
+      blockers: ["review-rejected", "correction-limit"],
+      next: "limit",
+    });
+    const review = rejected.tasks[0].reviews.at(-1).key;
+    const withdrawn = on(rejected, "resolve", { review, reviewer: "peer" });
+    assert.deepEqual(read(withdrawn), { kinds: [], blockers: [], next: "accept" });
+    // A withdrawal does not excuse a failed check, nor a passing check an objection.
+    const failed = on(rejected, "check", { pass: false });
+    const half = on(failed, "resolve", { review, reviewer: "peer" });
+    assert.deepEqual(read(half).blockers, ["check-failed", "correction-limit"]);
+    const passed = on(failed, "check", { pass: true });
+    assert.deepEqual(read(passed).blockers, ["review-rejected", "correction-limit"]);
+
+    // A suspension hides the gate's reason but not a block that still applies.
+    for (const op of ["pause", "halt"]) {
+      const { kinds, next } = read(act(board, op));
+      assert.deepEqual([kinds, next], [["resume", "correction-limit"], "stop"]);
+    }
+    // Missing evidence cannot show that the block was resolved.
+    for (const list of ["checks", "reviews"]) {
+      const s = structuredClone(checked);
+      delete s.tasks[0][list];
+      assert.deepEqual(read(s).kinds, ["correction-limit"]);
+    }
+  });
+
+  test("options beyond the shown ones are counted", () => {
+    const read = (n, shape) => {
+      const s = structuredClone(all.working.board);
+      const pairs = Array.from({ length: n }, (_, i) => ["option" + i, true]);
+      const value = shape(pairs);
+      s.tasks[0].attempts[0].target.options = value;
+      s.tasks[0].attempts[0].actualOptions = value;
+      const snapshot = statusSnapshot(s);
+      const line = formatStatus(snapshot).split("\n").find((l) => l.startsWith("- running"));
+      return { ...task(snapshot, "running").model, line };
+    };
+    const rows = (pairs) => pairs.map(([id, value]) => ({ id, value }));
+    for (const shape of [rows, Object.fromEntries])
+      for (const [n, omitted, text] of [
+        [0, 0, ""],
+        [10, 0, ""],
+        [11, 1, " and 1 more option"],
+        [13, 3, " and 3 more options"],
+      ]) {
+        const { requested, confirmed, line } = read(n, shape);
+        for (const side of [requested, confirmed]) {
+          assert.equal(Object.keys(side.options).length, Math.min(n, 10));
+          assert.equal(side.optionsOmitted, omitted);
+        }
+        assert.equal(line.split(" more option").length - 1, omitted ? 2 : 0);
+        if (text) assert.ok(line.includes("option9=true" + text + ", confirmed "), line);
+      }
+  });
+
+  test("confirmed options are shown without a confirmed model", () => {
+    const read = (fields) => {
+      const s = structuredClone(all.working.board);
+      Object.assign(s.tasks[1].attempts[0], fields);
+      const line = formatStatus(statusSnapshot(s)).split("\n").find((l) => /^- question/.test(l));
+      return /, confirmed (.*?);/.exec(line)[1];
+    };
+    const actualOptions = Array.from({ length: 12 }, (_, i) => ({ id: "o" + i, value: true }));
+    const shown = actualOptions.slice(0, 10).map((o) => " " + o.id + "=true").join("");
+    assert.equal(read({ actualOptions }), "unknown" + shown + " and 2 more options");
+    assert.equal(read({ actualOptions: { effort: "low" } }), "unknown effort=low");
+    assert.equal(
+      read({ actualOptions: { effort: "low" }, executedModel: "/Users/someone" }),
+      "withheld effort=low",
+    );
+    assert.equal(
+      read({ actualOptions: { effort: "low" }, executedModel: "sol" }),
+      "sol effort=low",
+    );
+    for (const value of [undefined, [], "high", [null]])
+      assert.equal(read({ actualOptions: value }), "unknown");
+  });
+
+  test("a combined report states the current situation once", () => {
+    for (const [name, { snapshot, summary, transitions }] of Object.entries(all)) {
+      const text = formatReport(snapshot);
+      assert.ok(text.startsWith(summary), name);
+      assert.equal(text.match(/pending decisions/gi)?.length ?? 0, +!!snapshot.decisions.total);
+      assert.doesNotMatch(text, /^At revision/m);
+      // Nothing else is lost, and the separate transitions keep their context.
+      const events = transitions.split("\n").filter((l) => l && !l.startsWith("At revision"));
+      assert.equal(text, [summary, events.join("\n")].filter(Boolean).join("\n\n"), name);
+    }
+    assert.match(all.proposed.transitions, /pending decisions: proposal\.$/);
+    assert.match(formatReport(all.proposed.snapshot), /\n\nr2 proposal pending owner approval$/);
+  });
+
+  test("task pages stay bounded and restart when the board moves", () => {
+    const t = team();
+    t.plan(...Array.from({ length: 60 }, (_, i) => work("t" + i)));
+    const ids = [];
+    let after;
+    do {
+      const { tasks } = statusSnapshot(t.s, { after });
+      assert.ok(tasks.items.length <= 25);
+      ids.push(...tasks.items.map((item) => item.id));
+      after = tasks.next;
+    } while (after);
+    assert.equal(new Set(ids).size, 60);
+    assert.equal(ids.length, 60);
+    const { next } = statusSnapshot(t.s).tasks;
+    t.send("note", { reason: secret });
+    const { tasks } = statusSnapshot(t.s, { after: next });
+    assert.deepEqual([tasks.offset, tasks.resync, tasks.items[0].id], [0, true, "t0"]);
+    const full = statusSnapshot(t.s, { taskLimit: 50, since: cursor(t.s, 0), changeLimit: 50 });
+    assert.ok(Buffer.byteLength(JSON.stringify(full)) < 64 * 1024);
+  });
+
+  test("chat transitions skip routine progress", () => {
+    assert.equal(formatTransitions(all.paused.snapshot), "");
+    const { changes } = all.working.snapshot;
+    assert.equal(changes.items.find((c) => c.outcome === "running").notable, false);
+    assert.match(all.working.transitions, /question observe waiting/);
+    assert.doesNotMatch(all.working.transitions, /observe running/);
+    const { board } = all.blocked;
+    const text = formatTransitions(statusSnapshot(board, { since: cursor(board, 0) }));
+    assert.match(text, /permission granted 3/);
+    assert.match(text, /build review rejected/);
+    assert.doesNotMatch(text, /check passed|reserve/);
+  });
+
+  test("request parsing is strict and never echoes input", () => {
+    const at = now;
+    for (const bad of [
+      null,
+      [],
+      { path: "/tmp/other" },
+      { since: 3 },
+      { since: { session: at } },
+      { since: { session: at, revision: -1 } },
+      { since: { session: at, revision: 1.5 } },
+      { since: { session: "/tmp/other", revision: 1 } },
+      { since: { session: at, revision: 1, mark: "zz" } },
+      { since: { session: at, revision: 1, lead: "other" } },
+      { after: { session: at, revision: 1 } },
+      { changeLimit: 0 },
+      { taskLimit: 51 },
+      { taskLimit: "9" },
+    ])
+      assert.throws(() => parseStatusRequest(bad), { message: "Invalid status request" });
+    assert.deepEqual(parseStatusRequest(), {
+      since: undefined,
+      after: undefined,
+      changeLimit: 20,
+      taskLimit: 25,
+    });
+  });
+}
