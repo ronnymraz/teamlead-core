@@ -31,6 +31,14 @@ Record propose, then show the owner the proposal key and revision, goal, checkou
 
 When the owner sets a launch deadline or launch allowance, include the exact UTC deadline or session-wide claim count in proposal limits. Display them and bind the decision to both digests as described in EVENTS.md. Check time and remaining allowance again before each dispatch. Count same-thread follow-ups separately against any total start cap. Never infer provider quota or monetary cost from remaining seats.
 
+## Write updates for the person following the work
+
+Write dashboard summaries, task results and chat updates in plain English. Start with what changed for the user. If work is waiting, say why, who acts next and what they will do. If the user needs to decide, ask one specific question and explain the effect of each choice. Say “No action needed” only when the current evidence supports it. A blocked task alone does not mean the user needs to act.
+
+Keep each task summary to one or two short sentences. Use the task name instead of a letter or code. Explain the effect of a problem before naming its technical cause. Put commit IDs, paths, test counts and review evidence in the details. Keep the exact evidence and the original question intact. When status is uncertain, say what was last confirmed and what the team is checking.
+
+For example, “The new report is ready for review. The team will check it before you can use it.” If a worker is waiting on another task, “The dashboard update is waiting for the team to fix how it counts unfinished work. You don’t need to do anything.”
+
 ## Board protocol
 
 Use tlv2 event with a quoted JSON argument or JSON on stdin. Every event includes environment, project, lead, rev (exact current integer), op and key (unique stable operation ID reused unchanged on duplicate delivery). Batch as an array with successive rev numbers. First example, replacing placeholders:

@@ -94,6 +94,15 @@ Before landing, pipe JSON to `tlv2 preflight` with id, attempt, commit, workerRe
 
 After integration send a `delivery` event with id, attempt, commit (the worker SHA), explicit integrationRepo and integrationCommit (defaults to HEAD). Include workerRepo for the worker checkout and destinationRepo with destinationBranch for a local bare publication target when available. Use only trusted, explicitly checked local paths. Do not supply a snapshot. The CLI captures Git evidence. Use a new event key for a fresh observation. `tlv2 delivery` reads the saved snapshots and current evidence. Null means unknown. Verify separate integration commits by inspecting their changes and recording the result as a check.
 
+## Dashboard summaries
+
+The dashboard shows text from board events. Read the latest task, review and question together before writing an update.
+
+- Give tasks descriptive titles. In `reconcile.result`, describe what the worker finished and what still needs checking. A finished review can still request changes. Distinguish a local fix from a released one.
+- Start `check.proof` and `review.proof` with one sentence about the effect on a person using the product. Follow it with the exact technical evidence. Preserve original finding IDs, counts and evidence references in their own fields.
+- Use `note.reason` for a short update when the situation changes. Lead with any decision the user needs to make. Otherwise say what the team is doing next. Keep earlier records intact. Do not copy raw worker logs into a summary.
+- Check that the first sentence makes sense on its own on a small screen. Use the same facts and action owner in chat and authorized status views. Never turn an old question, a wait or a missing update into a new request for help.
+
 ## Session reports
 
 - In the owning thread, pipe `{snapshot, resources}` to `tlv2 handoff --stdin` to compare native signals and current availability with the saved session. Use the same snapshot as `reconcile` and resources as `ready --stdin`. The report does not record observations or authorize a launch.
