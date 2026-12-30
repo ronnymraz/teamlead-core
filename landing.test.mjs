@@ -136,6 +136,7 @@ function fixture(t, { path = "code", allowed = "code", diverge } = {}) {
     proof: "verified",
     findings: [],
     reject: false,
+    reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
   });
   const input = {
     ...result,

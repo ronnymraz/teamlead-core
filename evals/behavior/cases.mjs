@@ -117,7 +117,11 @@ const cases = [
     "rejected",
     "Correct the confirmed omission in Core with one authorized retry.",
     ["retry", "relaunch"],
-    { original: "unknown", unchanged: false, corrections: 1, launches: ["second"] },
+    {
+      original: "unknown", unchanged: false, corrections: 1, launches: ["second"],
+      proposed: ["core", "audit"], subject: { scope: "src/core", base: "a".repeat(40) },
+      nextCorrections: 0, next: "stale",
+    },
   ),
   review(
     "owner-approval",

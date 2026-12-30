@@ -21,6 +21,12 @@ const catalog = {
       canRunChildTask: true,
       models: [{ id: "test" }],
     },
+    {
+      providerInstanceId: "reader",
+      driverKind: "reader",
+      canRunChildTask: true,
+      models: [{ id: "test" }],
+    },
   ],
 };
 const base = "a".repeat(40);
@@ -64,54 +70,86 @@ const hold = { op: "halt", reason: "stop now" };
 
 test("opt-in compaction preserves native identities, duplicate guards, holds, evidence and revocation", (t) => {
   const { batch, board, read, run, p, options } = fixture(t, true);
+  const git = (...args) => execFileSync("git", args, { cwd: p.root, encoding: "utf8" }).trim();
+  git("-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  const common = {
+    scope: "review",
+    checks: "inspect",
+    base,
+    repository: p.root,
+    branch: git("branch", "--show-current"),
+    why: "fit",
+  };
+  const reader = { ...target, providerInstanceId: "reader" };
   batch(init, grant, {
     op: "propose",
     catalog,
     tasks: [
-      {
-        id: exact.id,
-        title: "Review",
-        role: "review",
-        scope: "review",
-        checks: "inspect",
-        base,
-        repository: "fixture",
-        branch: "main",
-        target,
-        why: "fit",
-      },
+      { ...common, id: exact.id, title: "Work", role: "implementation", target },
+      { ...common, id: "R", title: "Review", role: "review", target: reader, deps: [exact.id] },
     ],
   });
   batch({ op: "approve", proposal: "k2", reason: "approved review" });
-  batch(
-    {
-      op: "reserve",
-      key: exact.attempt,
-      id: exact.id,
-      base,
-      catalog,
-      target,
-      proposal: "k2",
-      why: "fit",
-      strategy: "one",
+  const session = board().history[0].at;
+  const work = (id, key, target, native) => {
+    batch({ op: "reserve", key, id, base, catalog, target, proposal: "k2", why: "fit", strategy: "one" });
+    batch({ op: "launch", id, attempt: key, proposal: "k2", catalog, session });
+    batch({
+      op: "reconcile",
+      session,
+      source: "wake",
+      clientRequestId: board().tasks.find((t) => t.id === id).attempts[0].clientRequestId,
+      id,
+      attempt: key,
+      commit: exact.commit,
+      result: "reviewed",
+      native: {
+        status: "completed",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+        childRunId: "native-run",
+        ...native,
+      },
     });
-  const session=board().history[0].at;
-  batch({op:"launch",id:exact.id,attempt:exact.attempt,proposal:"k2",catalog,session});
-  batch({
-      op: "reconcile",session,source:"wake",clientRequestId:board().tasks[0].attempts[0].clientRequestId,
-      ...exact,
-      result: "reviewed", native:{status:"completed",workState:"result_available",hasPendingChildRuns:false,
-      taskId: "native%2Ftask",
-      childRunId: "native-run",
-      childThreadId: "child"},
-    },
+  };
+  work(exact.id, exact.attempt, target, { taskId: "native%2Ftask", childThreadId: "child" });
+  batch(
+    { op: "check", ...exact, pass: true, proof: "inspected" },
+    { op: "accept", ...exact, reason: "checked" },
+  );
+  work("R", "reader-run", reader, { taskId: "reader-task", childThreadId: "independent" });
+  const findings = ["a", "b", "c", "d"];
+  batch(
     {
       op: "review",
       ...exact,
       reject: true,
-      findings: ["a", "b", "c", "d"],
+      findings,
       proof: "unchanged objection",
       reviewer: "independent",
+      reviewerAttempt: "reader-run",
+      reviewEvidence: {
+        version: 1,
+        verdict: "block",
+        checksNotRun: [],
+        items: findings.map((id) => ({
+          id,
+          disposition: "blocker",
+          actor: "user",
+          entryPoint: "command",
+          source: "input file",
+          steps: ["Run the command"],
+          impact: "Data is lost",
+          expected: "two rows",
+          observed: "one row",
+          method: "deterministic",
+          runs: 1,
+          failures: 1,
+          control: "One row passes",
+          evidence: ["probe"],
+        })),
+      },
     },
     {
       op: "extend",

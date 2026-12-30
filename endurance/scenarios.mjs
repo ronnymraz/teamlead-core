@@ -935,6 +935,7 @@ export async function runCampaign(options = {}) {
             reviewerAttempt: resR1.key,
             findings: [],
             reject: false,
+            reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
             proof: "provisional",
           }),
         );
@@ -1089,6 +1090,7 @@ export async function runCampaign(options = {}) {
             reviewerAttempt: resR2.key,
             findings: [],
             reject: false,
+            reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
             proof: "verified clean scope",
           }),
         );

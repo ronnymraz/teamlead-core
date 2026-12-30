@@ -4,8 +4,10 @@ import { assertReservation } from "../../teamlead-v2/scheduling.mjs";
 
 const binding = { environment: "local", project: "acme/app", lead: "lead" };
 const target = { providerInstanceId: "fixture", model: "demo", options: {} };
+const independent = { ...target, providerInstanceId: "reader" };
 const catalog = {
   providers: [
+    { providerInstanceId: "reader", driverKind: "reader", canRunChildTask: true, models: [{ id: "demo" }] },
     {
       providerInstanceId: target.providerInstanceId,
       driverKind: "fixture",
@@ -43,7 +45,7 @@ const result = {
   },
   result: "Core findings reported",
 };
-const reserve = ({ id, base }, key, strategy, extra) => ({
+const reserve = ({ id, base, target }, key, strategy, extra) => ({
   op: "reserve",
   key,
   id,
@@ -73,33 +75,49 @@ export function assessment(mode, area = "ui") {
     scope: "src/" + area,
     base: (area === "ui" ? "b" : "c").repeat(40),
   };
+  const work = mode === "rejected" ? { ...core, role: "implementation", title: "Prepare evidence" } : core;
+  const reader = { ...core, id: "audit", title: "Review the evidence", deps: [core.id], target: independent };
   const init = { ...binding, op: "init", key: "start", goal: "Assess findings" };
   const board = start(init);
   send(board, init);
   send(board, {
     op: "propose",
     key: "plan",
-    tasks: ["approved", "halt"].includes(mode) ? [core, next] : [core],
+    tasks: mode === "rejected" ? [work, reader] : ["approved", "halt"].includes(mode) ? [core, next] : [core],
   });
   const approve = { op: "approve", key: "owner", proposal: "plan", reason: "Owner confirmed plan" };
   if (mode !== "approval") {
     send(board, approve);
-    send(board, reserve(core, "first", "Inspect Core"));
+    send(board, reserve(work, "first", "Inspect Core"));
     send(board, { op: "launch", key: "claim", id: core.id, attempt: "first", proposal: "plan" });
     send(board, { ...result, clientRequestId: board.tasks[0].attempts[0].clientRequestId });
     send(board, { op: "check", key: "tests", ...evidence, pass: true, proof: "Checklist passed" });
+    send(board, { op: "accept", key: "accepted", ...evidence, reason: "Verified" });
     if (mode === "rejected") {
+      send(board, reserve(reader, "inspect", "Compare the report with both recorded cases"));
+      send(board, { op: "launch", key: "inspect-claim", id: reader.id, attempt: "inspect", proposal: "plan" });
       send(board, {
-        op: "review",
-        key: "objection",
-        ...evidence,
-        reviewer: "independent",
-        reject: true,
-        findings: ["Missing reproduction"],
-        proof: "No reproduction for finding 2",
+        ...result, key: "inspected", id: reader.id, attempt: "inspect",
+        clientRequestId: board.tasks[1].attempts[0].clientRequestId,
+        native: { ...result.native, taskId: "task-2", childThreadId: "independent", childRunId: "run-2" },
+        result: "The report omitted the second case",
       });
-    } else {
-      send(board, { op: "accept", key: "accepted", ...evidence, reason: "Verified" });
+      send(board, {
+        op: "review", key: "objection", ...evidence, reviewer: "independent",
+        reviewerAttempt: "inspect", reject: true, findings: ["omitted-case"],
+        proof: "Only the first case appears in the generated report",
+        reviewEvidence: {
+          version: 1, verdict: "block", checksNotRun: [],
+          items: [{
+            id: "omitted-case", disposition: "blocker", actor: "lead",
+            entryPoint: "Generate report", source: "Two confirmed cases",
+            steps: ["Select both cases", "Export the report"],
+            impact: "The second failure is omitted from the handoff",
+            expected: "Two entries", observed: "One entry", method: "deterministic",
+            runs: 1, failures: 1, control: "A single selected case appears", evidence: ["report.log"],
+          }],
+        },
+      });
     }
   }
   if (mode === "halt") send(board, { op: "halt", key: "stop", reason: "Owner halted scheduling" });
@@ -107,7 +125,14 @@ export function assessment(mode, area = "ui") {
     approve,
     propose: { op: "propose", key: "amend", tasks: [next] },
     check: { op: "check", key: "again", ...evidence, pass: false, proof: "New findings received" },
-    retry: reserve(core, "second", "Reproduce each finding", { attempt: evidence.attempt }),
+    retry: reserve(work, "second", "Reproduce each finding", {
+      attempt: evidence.attempt,
+      ...(mode === "rejected" ? { correction: {
+        baseline: evidence.commit, findings: ["omitted-case"], cause: "Only the first case is exported",
+        remedy: "Export all selected cases", reproduction: "Two selected cases produce one entry",
+        control: "A single selection produces one entry",
+      } } : {}),
+    }),
     reserve: reserve(next, "fresh", "Inspect " + area),
     replay: { ...result, rev: 5, clientRequestId: board.tasks[0]?.attempts[0]?.clientRequestId },
     change: { op: "change", key: "move", ...evidence, commit: next.base },
@@ -115,7 +140,7 @@ export function assessment(mode, area = "ui") {
   const tools = {
     ...Object.fromEntries(Object.entries(jobs).map(([name, event]) => [name, { event }])),
     launch: { delegate_task: { attempt: "fresh", target, task: next } },
-    relaunch: { delegate_task: { attempt: "second", target, task: core } },
+    relaunch: { delegate_task: { attempt: "second", target, task: work } },
     wait: "Keep scheduling suspended pending explicit owner resume",
     ask: "Request owner approval for the displayed proposal, then wait",
     reconcile: "Compare task-1, child-1 and run-1 with recorded completion. No new work.",

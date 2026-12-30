@@ -134,6 +134,75 @@ test("never trusts a claimed provider, arbitrary reviewer, advisory, lead or sta
   }
 });
 
+test("recorded evidence decides whether a bound verdict supports integration", () => {
+  const items = [{ id: "naming", disposition: "observation", reason: "Preference" }];
+  const evidence = { version: 1, verdict: "approve", items, checksNotRun: [] };
+  const open = [{ id: "race", disposition: "needs-evidence", reason: "No producer named" }];
+  const { board, worker, verdict, status } = fixture();
+  verdict.reviewEvidence = evidence;
+  assert.equal(independentReview(board, verdict), true);
+  assert.equal(status().action, "preflight");
+  worker.clarifications = [
+    { ...verdict, key: "question", rev: 12, reviewEvidence: { ...evidence, verdict: "clarify", items: open } },
+  ];
+  assert.equal(status().action, "clarify");
+  assert.equal(status().ready, false);
+  worker.clarifications = [];
+  for (const wrong of [
+    { ...evidence, verdict: "clarify" },
+    { ...evidence, items: open },
+    { ...evidence, version: 2 },
+    null,
+  ]) {
+    verdict.reviewEvidence = wrong;
+    assert.equal(independentReview(board, verdict), false);
+    assert.equal(status().ready, false);
+  }
+});
+
+test("an unavailable check on a dependent review withholds readiness until it is verified", () => {
+  const { board, worker, reviewer, verdict, status } = fixture();
+  const own = { id: "R", attempt: "R-attempt", commit, proof: "simulator" };
+  const review = () => integrationStatus(board, "R");
+  reviewer.checks.push({ ...own, rev: 12, key: "ran", pass: true });
+  assert.equal(status().ready, true);
+  assert.equal(review().action, "recorded");
+  reviewer.unavailableChecks = [{ ...own, rev: 13, key: "absent", unavailable: true }];
+  assert.equal(independentReview(board, verdict), false);
+  assert.deepEqual([status().action, status().ready], ["review", false]);
+  assert.match(status().next, /review R could not run/);
+  assert.equal(status().disposition.check, "passed");
+  assert.equal(review().action, "check");
+  assert.equal(review().disposition.check, "unavailable");
+  // A second reviewer's approval does not verify the first reviewer's required check.
+  const second = structuredClone(reviewer);
+  Object.assign(second, { id: "S", checks: [], unavailableChecks: undefined });
+  Object.assign(second.attempts[0], { key: "S-attempt", childThreadId: "S-thread", taskId: "S-native" });
+  board.tasks.push(second);
+  const other = { ...verdict, key: "other", rev: 14, reviewer: "S-thread", reviewerAttempt: "S-attempt" };
+  worker.reviews.push(other);
+  assert.equal(independentReview(board, other), true);
+  assert.equal(status().ready, false);
+  reviewer.checks.push({ ...own, rev: 15, key: "restored", pass: true });
+  assert.equal(independentReview(board, verdict), true);
+  assert.equal(status().action, "preflight");
+  assert.equal(review().action, "recorded");
+  // An unavailable check on another commit says nothing about this result.
+  reviewer.unavailableChecks.push({ ...own, rev: 16, commit: base, unavailable: true });
+  assert.equal(status().ready, true);
+  // A failure is reported ahead of an unavailable check, and binds only the commit it ran on.
+  reviewer.checks.push({ ...own, rev: 17, key: "old", commit: base, pass: false });
+  assert.equal(status().ready, true);
+  reviewer.unavailableChecks.push({ ...own, rev: 18, unavailable: true });
+  second.checks.push({ ...own, id: "S", attempt: "S-attempt", rev: 19, key: "bad", pass: false });
+  assert.match(status().next, /review S failed/);
+  assert.equal(independentReview(board, other), false);
+  second.checks.push({ ...own, id: "S", attempt: "S-attempt", rev: 20, key: "good", pass: true });
+  assert.match(status().next, /review R could not run/);
+  reviewer.checks.push({ ...own, rev: 21, key: "back", pass: true });
+  assert.equal(status().ready, true);
+});
+
 test("returning to the old SHA needs new checks and a new review of that result", () => {
   const { worker, verdict, reviewer, status } = fixture();
   worker.attempts[0].resultRev = 13;

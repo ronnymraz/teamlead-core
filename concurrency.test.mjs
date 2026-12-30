@@ -278,6 +278,7 @@ async function cycle(t, reverse) {
     reviewerAttempt: review.key,
     findings: [],
     reject: false,
+    reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
     proof: "clean",
   });
   a.run(["event"], { ...verdict, reviewerAttempt: first.key }, /fresh independent review/);
@@ -494,6 +495,7 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
       reviewerAttempt: resR1.key,
       findings: [],
       reject: false,
+      reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
       proof: "provisional",
     }),
   );
@@ -560,6 +562,7 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
       reviewerAttempt: resR2.key,
       findings: [],
       reject: false,
+      reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
       proof: "clean",
     }),
   );

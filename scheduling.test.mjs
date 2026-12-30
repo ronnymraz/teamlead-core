@@ -23,6 +23,23 @@ const catalog = {
   })),
 };
 
+const blocker = (id) => ({
+  id,
+  disposition: "blocker",
+  actor: "user",
+  entryPoint: "command",
+  source: "input file",
+  steps: ["Run the command"],
+  impact: "Data is lost",
+  expected: "two rows",
+  observed: "one row",
+  method: "deterministic",
+  runs: 1,
+  failures: 1,
+  control: "One row passes",
+  evidence: ["probe"],
+});
+
 function temp(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), "scheduler-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -66,7 +83,7 @@ function reservation(s, i = 0) {
   return event(s, "reserve", {
     id,
     host,
-    target,
+    target: t.assignment.target,
     base,
     proposal: s.proposal.key,
     strategy: "method" + t.attempts.length,
@@ -181,7 +198,16 @@ test("count a live team once, including remote uncertainty, until reconciliation
 });
 
 test("approval, suspension, dependencies, holds and correction ceilings stay team-local", () => {
-  const s = board("owner", [{}, { deps: ["t0"] }, {}], { limit: 0 });
+  const s = board(
+    "owner",
+    [
+      {},
+      { deps: ["t0"] },
+      {},
+      { deps: ["t0"], role: "review", target: { ...target, providerInstanceId: catalog.providers[1].providerInstanceId } },
+    ],
+    { limit: 0 },
+  );
   const peer = board("peer");
   const report = () => readiness(s, [peer, s], { catalog });
   const before = structuredClone(s);
@@ -198,13 +224,18 @@ test("approval, suspension, dependencies, holds and correction ceilings stay tea
   observe(s, 0, "completed", { commit: base, result: "ok", taskId: "native", childThreadId: "w" });
   send(s, "check", { ...evidence, proof: "ok", pass: true });
   send(s, "accept", { ...evidence, reason: "verified" });
-  assert.deepEqual(report().ready, ["t1", "t2"]);
+  assert.deepEqual(report().ready, ["t1", "t2", "t3"]);
+  reserve(s, 3);
+  observe(s, 3, "completed", { commit: base, result: "ok", taskId: "inspect", childThreadId: "r" });
+  const findings = ["a", "b", "c", "d"];
   send(s, "review", {
     ...evidence,
     proof: "defects",
     reviewer: "r",
+    reviewerAttempt: current(s.tasks[3]).key,
     reject: true,
-    findings: ["a", "b", "c", "d"],
+    findings,
+    reviewEvidence: { version: 1, verdict: "block", items: findings.map(blocker), checksNotRun: [] },
   });
   assert.match(report().blocked[0].reason, /Gemini/);
   send(s, "assess", { ...evidence, model: "gemini-test", reviewer: "g", proof: "fix", hold: true });

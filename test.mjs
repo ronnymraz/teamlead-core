@@ -10,16 +10,49 @@ const bind = { lead: "lead", environment: "mac", project: "fixture" };
 const sha = "a".repeat(40),
   newSha = "b".repeat(40);
 const target = { providerInstanceId: "codex", model: "sol", options: { effort: "high" } };
+const reviewTarget = { ...target, providerInstanceId: "claude" };
 const catalog = {
-  providers: [
-    {
-      providerInstanceId: "codex",
-      driverKind: "codex",
-      canRunChildTask: true,
-      models: [{ id: "sol", options: [{ id: "effort", values: ["high"] }] }],
-    },
-  ],
+  providers: ["codex", "claude"].map((driverKind) => ({
+    providerInstanceId: driverKind,
+    driverKind,
+    canRunChildTask: true,
+    models: [{ id: "sol", options: [{ id: "effort", values: ["high"] }] }],
+  })),
 };
+const blocker = (id) => ({
+  id,
+  disposition: "blocker",
+  actor: "user",
+  entryPoint: "export command",
+  source: "saved report",
+  steps: ["Export a report with two rows"],
+  impact: "The second row is lost",
+  expected: "two rows",
+  observed: "one row",
+  method: "deterministic",
+  runs: 1,
+  failures: 1,
+  control: "A single row exports correctly",
+  evidence: ["probe output"],
+});
+const verdict = (...findings) => ({
+  reject: findings.length > 0,
+  findings,
+  reviewEvidence: {
+    version: 1,
+    verdict: findings.length ? "block" : "approve",
+    items: findings.map(blocker),
+    checksNotRun: [],
+  },
+});
+const fix = (findings = [], baseline = sha) => ({
+  baseline,
+  findings,
+  cause: "The loop stops early",
+  remedy: "Read every row",
+  reproduction: "The two row export fails on this commit",
+  control: "The single row export still passes",
+});
 const assignment = {
   role: "implementation",
   scope: "test",
@@ -30,7 +63,8 @@ const assignment = {
   target,
   why: "fit",
 };
-function fixture(n = 1, remoteCount = 0) {
+// Each entry in reviewed adds a review task on another provider for that implementation.
+function fixture(n = 1, remoteCount = 0, reviewed = []) {
   const s = start({ ...bind, goal: "test" });
   const event = (op, fields = {}) => ({
     ...bind,
@@ -42,21 +76,33 @@ function fixture(n = 1, remoteCount = 0) {
   const send = (...args) => apply(s, event(...args), { catalog, verifyBase: () => {} });
   send("init");
   send("propose", {
-    tasks: Array.from({ length: n }, (_, i) => ({
-      ...assignment,
-      id: "t" + i,
-      title: "make " + i,
-      host: i < remoteCount ? "windows" : bind.environment,
-    })),
+    tasks: [
+      ...Array.from({ length: n }, (_, i) => ({
+        ...assignment,
+        id: "t" + i,
+        title: "make " + i,
+        scope: "part " + i,
+        host: i < remoteCount ? "windows" : bind.environment,
+      })),
+      ...reviewed.map((id, i) => ({
+        ...assignment,
+        id: "r" + i,
+        title: "review " + id,
+        role: "review",
+        deps: [id],
+        target: reviewTarget,
+      })),
+    ],
   });
   send("approve", { proposal: s.proposal.key, reason: "owner" });
   const reserve = (id = "t0", extra = {}) => {
-    const attempt = s.tasks.find((t) => t.id === id).attempts.at(-1)?.key;
+    const task = s.tasks.find((t) => t.id === id);
+    const attempt = task.attempts.at(-1)?.key;
     send("reserve", {
       id,
       proposal: s.proposal.key,
       ...(attempt && { attempt }),
-      target,
+      target: task.assignment.target,
       base: sha,
       strategy: "first",
       why: "fit",
@@ -88,7 +134,12 @@ function fixture(n = 1, remoteCount = 0) {
     send("check", { ...evidence, proof: "node --test", pass: true });
     return evidence;
   };
-  return { s, send, event, reserve, launch, finish };
+  const inspect = (id) => {
+    reserve(id);
+    const { attempt } = finish(id);
+    return { reviewer: "child" + id, reviewerAttempt: attempt };
+  };
+  return { s, send, event, reserve, launch, finish, inspect };
 }
 test("one-way link: reservations survive lost replies, late delivery, halt and duplicate wake", () => {
   const { s, send, reserve, event, launch } = fixture(11, 8);
@@ -152,18 +203,20 @@ test("one-way link: reservations survive lost replies, late delivery, halt and d
   assert.throws(() => send("observe", { ...a, state: "running" }), /terminal/);
 });
 test("scope, grants, revocation and rejected retries", () => {
-  const { s, send, reserve, finish, event } = fixture(6);
-  const targets = s.tasks.map(({ id }) => {
+  const ids = ["t0", "t1", "t2", "t3", "t4", "t5"];
+  const { s, send, reserve, finish, event, inspect } = fixture(6, 0, ids);
+  const targets = ids.map((id, i) => {
     reserve(id);
     const ev = finish(id);
-    send("review", { ...ev, reviewer: "other", reject: true, proof: "bad", findings: ["bug"] });
+    send("accept", { ...ev, reason: "checked" });
+    send("review", { ...ev, ...inspect("r" + i), proof: "bad", ...verdict("bug") });
     return { id, attempt: ev.attempt };
   });
   const grant = event("extend", { targets: targets.slice(0, 5), rounds: 2, reason: "all five" });
   apply(s, grant);
   assert.equal(apply(s, grant), false);
   assert.deepEqual(
-    s.tasks.map((t) => t.allowance),
+    s.tasks.slice(0, 6).map((t) => t.allowance),
     [2, 2, 2, 2, 2, undefined],
   );
   assert.throws(() => send("extend", { targets, rounds: 5, reason: "more" }), /team-only/);
@@ -189,21 +242,25 @@ test("commit change invalidates follow-on work, checks and acceptance", () => {
 });
 test("four distinct concerns or rejections, only fresh Gemini, failed checks still block", () => {
   for (const count of [1, 4]) {
-    const { s, send, reserve, finish } = fixture();
+    const { s, send, reserve, finish, inspect } = fixture(1, 0, Array(count).fill("t0"));
     reserve();
     const ev = finish();
-    for (let i = 0; i < count; i++)
+    send("accept", { ...ev, reason: "checked" });
+    const reviewers = Array.from({ length: count }, (_, i) => inspect("r" + i));
+    for (const reviewer of reviewers) {
+      assert.ok(!s.tasks[0].hold);
       send("review", {
         ...ev,
-        reviewer: "rev" + i,
+        ...reviewer,
         proof: "file",
-        reject: true,
-        findings: count === 1 ? ["a", "b", "c", "d"] : ["a"],
+        ...(count === 1 ? verdict("a", "b", "c", "d") : verdict("a")),
       });
+    }
+    assert.equal(s.tasks[0].rejections, count);
     assert.ok(s.tasks[0].hold);
     const assessment = {
       ...ev,
-      reviewer: "rev0",
+      reviewer: "childr0",
       model: "gemini-4-neon",
       proof: "realistic",
       hold: false,
@@ -307,17 +364,21 @@ test("a ceiling is not authority for unlisted tasks, halt forbids correction", (
   send("extend", { targets: [targets[0]], rounds: 2, reason: "first only" });
   assert.throws(() => reserve("t1", { strategy: "second" }), /limit/);
   send("halt", { reason: "stop" });
-  assert.throws(() => send("change", { ...targets[0], commit: newSha }));
+  const change = { ...targets[0], commit: newSha, correction: fix() };
+  assert.throws(() => send("change", change));
   send("resume", { reason: "go" });
-  send("change", { ...targets[0], commit: newSha });
+  send("change", change);
   assert.equal(s.tasks[0].corrections, 1);
 });
 test("independent objections survive a second opinion, no repeat escalation on clean revision", () => {
-  const { s, send, reserve, finish } = fixture();
+  const { s, send, reserve, finish, inspect } = fixture(1, 0, Array(5).fill("t0"));
   reserve();
   const ev = finish();
-  for (let i = 0; i < 4; i++)
-    send("review", { ...ev, reviewer: "r" + i, proof: "bug", reject: true, findings: ["bug"] });
+  send("accept", { ...ev, reason: "checked" });
+  const reviewers = [0, 1, 2, 3, 4].map((i) => inspect("r" + i));
+  const clean = reviewers.pop();
+  for (const reviewer of reviewers)
+    send("review", { ...ev, ...reviewer, proof: "bug", ...verdict("bug") });
   send("assess", {
     ...ev,
     reviewer: "triage",
@@ -325,12 +386,16 @@ test("independent objections survive a second opinion, no repeat escalation on c
     hold: false,
     proof: "low impact",
   });
-  send("review", { ...ev, reviewer: "clean", proof: "ok", reject: false, findings: [] });
+  send("review", { ...ev, ...clean, proof: "ok", ...verdict() });
   assert.throws(() => send("accept", { ...ev, reason: "must not clear" }));
   const newer = { ...ev, commit: newSha };
-  send("change", newer);
-  send("review", { ...newer, reviewer: "new", proof: "ok", reject: false, findings: [] });
+  send("change", { ...newer, correction: fix(["bug"]) });
+  assert.throws(
+    () => send("review", { ...newer, ...clean, proof: "ok again", ...verdict() }),
+    /exact result/,
+  );
   assert.equal(s.tasks[0].hold, false);
+  assert.equal(s.tasks[0].rejections, 4);
 });
 test("stock remote identity, no dispatch cancellation and release external seat", () => {
   const { s, send, reserve, launch } = fixture(2, 1);
@@ -445,7 +510,9 @@ test("unassigned task stays on project limit when a temporary lower ceiling is l
   reserve();
   const ev = finish();
   send("check", { ...ev, pass: false, proof: "broken" });
-  reserve("t0", { strategy: "fix" });
+  assert.throws(() => reserve("t0", { strategy: "fix" }), /Reproduce the problem first/);
+  assert.equal(s.tasks[0].corrections, 0);
+  reserve("t0", { strategy: "fix", correction: fix() });
   assert.equal(s.tasks[0].corrections, 1);
 });
 test("a delayed pause never weakens halt, array options serialize as a portable record", () => {
