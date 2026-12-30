@@ -1135,7 +1135,7 @@ test("delayed question text fills a local or child wait without replacing newer 
   }
 });
 
-function liveRuns(t, count = 2) {
+function liveRuns(t, count = 2, initialState = "running") {
   const { init, approve, send, get, read, run } = fixture(t);
   init(alpha);
   approve(alpha);
@@ -1150,7 +1150,7 @@ function liveRuns(t, count = 2) {
   }
   const { clientRequestId } = record("launch", { proposal: "k1", catalog });
   const ids = (i) => ({ taskId: "task" + i, runId: "run" + i });
-  record("observe", { ...ids(1), childThreadId: "child", clientRequestId, state: "running" });
+  record("observe", { ...ids(1), childThreadId: "child", clientRequestId, state: initialState });
   if (count === 2) record("observe", { state: "running", followup: ids(2) });
   const signal = (i, fields) => ({
     taskId: ids(i).taskId, childRunId: ids(i).runId, childThreadId: "child",
@@ -1183,7 +1183,33 @@ function liveRuns(t, count = 2) {
     assert.equal(read("board.json"), before);
     return handoff;
   }
-  return { record, signal, reply, show, plan, verify };
+  return { record, signal, reply, show, plan, verify, recover: () => run(alpha, ["recover"]) };
+}
+
+for (const state of ["running", "waiting"]) {
+  test("CLI confirms a starting run after a local " + state + " observation", (t) => {
+    const { record, verify, show, recover } = liveRuns(t, 1, "unknown");
+    const resume = () => record("resume", { reason: "owner" });
+    record("pause", { reason: "owner" });
+    assert.throws(resume, /Reconcile/);
+    const before = show();
+    for (const field of ["taskId", "runId", "childThreadId"])
+      assert.throws(() => record("observe", { state, [field]: "other" }), /mismatch/);
+    assert.deepEqual(show(), before);
+    assert.equal(verify("unknown", null, 0).recovery.counts.unknown, 1);
+
+    const waiting = state === "waiting";
+    const question = waiting ? "private question" : null;
+    record("observe", waiting ? { state, question } : { state });
+    const report = verify(state, question, Number(waiting));
+    assert.equal(report.recovery.runs[0].classification, waiting ? "waiting" : "active");
+    assert.match(recover(), waiting ? /1 waiting, 0 unknown/ : /0 waiting, 0 unknown/);
+    assert.equal(resume().phase, "open");
+
+    record("observe", { state: "unknown" });
+    record("observe", { state: "running", taskId: "task1", runId: "run1", childThreadId: "child" });
+    assert.equal(verify("running", null, 0).recovery.counts.active, 1);
+  });
 }
 
 for (const first of [1, 2]) {

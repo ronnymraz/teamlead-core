@@ -149,6 +149,33 @@ test("only a unique outstanding run at observation time can receive activity", (
   assert.deepEqual(rows(), [[followup.runId, "active", 400]]);
 });
 
+test("local confirmation applies only to the matching run and retains another run's question", () => {
+  const board = fixture(ago(9000));
+  const [task] = board.tasks;
+  const [a] = task.attempts;
+  a.followups = [followup];
+  const question = "Which path?";
+  const observe = (fields) => board.history.push(event(ago(100), { op: "observe", ...fields }));
+  observe({ followup, state: "waiting", question });
+  observe({ state: "unknown" });
+  const check = (expected, state) => {
+    const before = structuredClone(board);
+    const { report, attempts } = recoveryView(board, undefined, options);
+    assert.deepEqual(report.recovery.runs.map((r) => r.classification), expected);
+    assert.equal(attempts.get(a.key).state, state);
+    assert.equal(attempts.get(a.key).question, question);
+    assert.deepEqual(board, before);
+  };
+  observe({ state: "running" });
+  observe({ ...ids, runId: followup.runId, state: "running" });
+  check(["unknown", "unknown"], "unknown");
+  observe({ ...ids, state: "running" });
+  check(["active", "unknown"], "unknown");
+  const signal = { ...running, taskId: followup.taskId, childRunId: followup.runId };
+  board.history.push(event(ago(50), { op: "reconcile", native: signal }));
+  check(["active", "waiting"], "waiting");
+});
+
 test("native activity keeps the newest state and clock across snapshots and replay", () => {
   const old = { ...running, updatedAt: ago(7000) };
   const fresh = { ...running, updatedAt: ago(500) };
