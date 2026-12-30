@@ -154,6 +154,7 @@ test("local confirmation applies only to the matching run and retains another ru
   const [task] = board.tasks;
   const [a] = task.attempts;
   a.followups = [followup];
+  a.clientRequestId = "launch";
   const question = "Which path?";
   const observe = (fields) => board.history.push(event(ago(100), { op: "observe", ...fields }));
   observe({ followup, state: "waiting", question });
@@ -168,8 +169,9 @@ test("local confirmation applies only to the matching run and retains another ru
   };
   observe({ state: "running" });
   observe({ ...ids, runId: followup.runId, state: "running" });
+  observe({ ...ids, state: "running", clientRequestId: "different" });
   check(["unknown", "unknown"], "unknown");
-  observe({ ...ids, state: "running" });
+  observe({ ...ids, state: "running", clientRequestId: a.clientRequestId });
   check(["active", "unknown"], "unknown");
   const signal = { ...running, taskId: followup.taskId, childRunId: followup.runId };
   board.history.push(event(ago(50), { op: "reconcile", native: signal }));

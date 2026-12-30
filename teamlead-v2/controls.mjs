@@ -401,6 +401,9 @@ function observe(model, run, state, receipt, question) {
     return;
   }
   const waiting = state === "waiting";
+  // Local progress confirms the uniquely matched run. Question ownership
+  // still depends on which runs were open when the question arrived.
+  if (state === "running" || waiting) model.unverified.delete(run);
   const sole = wait?.candidates.size === 1;
   if (state === "running" || (waiting && sole)) resolveCandidate(model, run);
   model.open.set(run, {
@@ -513,6 +516,11 @@ function activity(s, tasks = s.tasks) {
       continue;
     }
     if (!native && e.op !== "observe") continue;
+    // Older writers checked the launch request only when attaching IDs.
+    // A conflicting request on later progress cannot confirm this attempt.
+    if (!native && (e.state === "running" || e.state === "waiting") &&
+        a.clientRequestId && e.clientRequestId !== undefined && e.clientRequestId !== a.clientRequestId)
+      continue;
     const source = native || e;
     if (
       (source.childThreadId != null && source.childThreadId !== a.childThreadId) ||
