@@ -1,10 +1,10 @@
 import { budgetSummary } from "./budget.mjs";
 import { land, landingRequest } from "./landing.mjs";
-import { refreshSupervision, incidentSession } from "./supervision.mjs";
+import { refreshSupervision, incidentSession, recoveryOptions } from "./supervision.mjs";
 import { memoryCommand } from "./memory.mjs";
 import { retention } from "./retention.mjs";
 import { grokReadiness } from "./grok.mjs";
-import { readBoard, restore } from "./recovery.mjs";
+import { restoreAt } from "./recovery.mjs";
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { independentReview, integrationStatus, preflight } from "./integration.mjs";
@@ -188,7 +188,7 @@ function run() {
   }
   const [cmd = "show", sub, path, expected] = args;
   const thread = process.env.T3CODE_THREAD_ID;
-  if (cmd === "recover") return thread ? restore(readBoard(process.cwd(), thread, id), thread) : "";
+  if (cmd === "recover") return thread ? restoreAt(process.cwd(), thread, id) : "";
   if (cmd === "brief") {
     check(args.length === 2 && (sub === "review" || sub === "worker"), "Use brief review or brief worker");
     return sub === "review" ? reviewBrief() : workerBrief();
@@ -250,9 +250,9 @@ function run() {
     if (cmd === "controls" || cmd === "reconcile" || cmd === "host") {
       check(state, "No matching team");
       if (cmd === "controls")
-        return { ...controlStatus(state), incidentSession: incidentSession(state) };
+        return { ...controlStatus(state, recoveryOptions(p, state)), incidentSession: incidentSession(state) };
       const input = JSON.parse(stdin());
-      if (cmd === "reconcile") return recoveryPlan(state, input);
+      if (cmd === "reconcile") return recoveryPlan(state, input, recoveryOptions(p, state));
       check(input.environment === state.environment, "Host environment mismatch");
       if (sub === "status") return hostStatus(p, input);
       check(sub === "update" && thread === state.lead, "Host update requires owning lead");

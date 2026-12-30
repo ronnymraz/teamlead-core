@@ -1168,3 +1168,23 @@ for (const linked of [true, false]) {
     },
   );
 }
+
+test("progress may omit a bound launch request but cannot replace it", () => {
+  const { s, reserve, launch, send } = fixture();
+  reserve();
+  const clientRequestId = launch();
+  const work = { id: "t0", attempt: s.tasks[0].attempts[0].key };
+  send("observe", {
+    ...work, clientRequestId, state: "unknown", taskId: "task", childThreadId: "child", runId: "run",
+  });
+  const before = structuredClone(s);
+  assert.throws(
+    () => send("observe", { ...work, state: "running", clientRequestId: "other" }),
+    /Verify original launch request/,
+  );
+  assert.deepEqual(s, before);
+  send("observe", { ...work, state: "waiting", question: "Which file?", clientRequestId });
+  assert.equal(s.tasks[0].state, "waiting");
+  send("observe", { ...work, state: "running" });
+  assert.equal(s.tasks[0].state, "running");
+});

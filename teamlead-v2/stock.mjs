@@ -2,7 +2,7 @@
 import { createInterface } from "node:readline";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { command, readBoard, restore, validBoard } from "./recovery.mjs";
+import { command, readBoard, restoreAt, validBoard } from "./recovery.mjs";
 
 const thread = process.env.T3CODE_THREAD_ID;
 const name = "teamlead_recover";
@@ -73,7 +73,7 @@ function respond({ method, params }) {
           ],
         };
       try {
-        const result = restore(readBoard(process.cwd(), thread), thread);
+        const result = restoreAt(process.cwd(), thread);
         return { content: [{ type: "text", text: result || inactive }] };
       } catch {
         return { isError: true, content: [{ type: "text", text: unavailable }] };

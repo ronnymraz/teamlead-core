@@ -8,6 +8,8 @@ import {
   claimLaunch,
   reconcile,
   requestId,
+  preserveRecordedAnswer,
+  syncObservedAttempt,
   resume,
 } from "./controls.mjs";
 import { approvedReview, boundReview, checkStatus, remainingCorrections } from "./integration.mjs";
@@ -284,6 +286,9 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       break;
     case "observe":
       matches();
+      if (a.clientRequestId && e.clientRequestId !== undefined)
+        check(e.clientRequestId === a.clientRequestId, "Verify original launch request");
+      preserveRecordedAnswer(s, t);
       check(
         active(a) &&
           [
@@ -547,6 +552,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
   }
   invalidate(s);
   s.history.push({ key: e.key, at: new Date().toISOString(), payload: JSON.stringify(e) });
+  if (e.op === "observe") syncObservedAttempt(s, t);
   s.revision++;
   return true;
 }
