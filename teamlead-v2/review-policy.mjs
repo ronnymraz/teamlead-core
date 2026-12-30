@@ -1,0 +1,359 @@
+import { isDeepStrictEqual as same } from "node:util";
+
+const text = (v) => typeof v === "string" && v.trim().length > 0;
+const texts = (v) => Array.isArray(v) && v.length > 0 && [...v].every(text);
+const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const count = (v) => Number.isSafeInteger(v) && v >= 0;
+const line = (v) => v.trim().replace(/\s+/g, " ");
+// Compare wording without case, spacing or punctuation. Meaning stays with the lead.
+const plain = (v) =>
+  v
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim() || v.trim();
+const PLACEHOLDER =
+  /^(?:n\/?a|none|unknown|tbd|todo|not (?:run|tested|checked|available)|[^\p{L}\p{N}]+)\.?$/iu;
+const stated = (v) => text(v) && !PLACEHOLDER.test(v.trim());
+
+const OUTER = [
+  "attempt",
+  "commit",
+  "environment",
+  "findings",
+  "key",
+  "lead",
+  "project",
+  "proof",
+  "reject",
+  "rev",
+  "reviewer",
+  "reviewerAttempt",
+  "session",
+];
+
+function check(ok, problem) {
+  if (!ok) throw Error("Review evidence needs clarification: " + problem);
+}
+
+function checkCounts({ id, runs, failures }) {
+  for (const n of [runs, failures])
+    check(n === undefined || count(n), id + " has an invalid run count");
+  check(
+    runs === undefined || failures === undefined || failures <= runs,
+    id + " reports more failures than runs",
+  );
+}
+
+function checkBlocker(item) {
+  const { id, runs, failures, method } = item;
+  for (const key of ["actor", "entryPoint", "source", "impact", "control"])
+    check(stated(item[key]), id + " needs " + key);
+  for (const key of ["expected", "observed"]) check(text(item[key]), id + " needs " + key);
+  check(texts(item.steps) && item.steps.every(stated), id + " needs specific steps");
+  check(texts(item.evidence), id + " needs evidence references");
+  check(
+    !item.evidence.some((ref) => /^(?!file:)[a-z][a-z\d+.-]*:\/\//i.test(ref.trim())),
+    id + " needs local evidence references",
+  );
+  check(
+    line(item.expected) !== line(item.observed),
+    id + " observed what it expected, so it shows no defect",
+  );
+  check(runs > 0 && failures > 0, id + " needs positive runs and failures");
+  check(
+    ["deterministic", "controlled", "repeated"].includes(method),
+    id + " needs method deterministic, controlled or repeated",
+  );
+  check(method !== "repeated" || failures > 1, id + " needs at least two repeated failures");
+  check(
+    method !== "deterministic" || failures === runs,
+    id + " passed on some runs, so it is not deterministic",
+  );
+  check(failures > 1 || runs === 1, id + " failed once and passed on every other run");
+}
+
+// Checks the shape and internal consistency of a reviewer's report. It cannot establish
+// that a workflow is reachable or that a run happened. The lead verifies those.
+export function validateReviewEvidence(reviewEvidence) {
+  check(record(reviewEvidence), "supply a version 1 reviewEvidence object");
+  const { version, verdict, items, checksNotRun } = reviewEvidence;
+  check(version === 1, "unsupported reviewEvidence version");
+  check(["approve", "block", "clarify"].includes(verdict), "use approve, block or clarify");
+  check(Array.isArray(items), "items must be an array");
+  check(
+    Array.isArray(checksNotRun) && [...checksNotRun].every(text),
+    "checksNotRun must be an array of descriptions",
+  );
+  const ids = new Set();
+  for (const item of items) {
+    check(record(item) && text(item.id) && item.id === item.id.trim(), "every item needs an id");
+    check(!ids.has(item.id), "duplicate item " + item.id);
+    ids.add(item.id);
+    checkCounts(item);
+    if (item.disposition === "blocker") checkBlocker(item);
+    else {
+      check(
+        ["observation", "needs-evidence"].includes(item.disposition),
+        item.id + " needs disposition blocker, observation or needs-evidence",
+      );
+      check(text(item.reason), item.id + " needs a reason");
+    }
+  }
+  for (const value of [reviewEvidence, ...items])
+    for (const key of OUTER)
+      check(!Object.hasOwn(value, key), "keep " + key + " on the event, outside the evidence");
+  const found = (disposition) => items.some((item) => item.disposition === disposition);
+  const implied = found("blocker") ? "block" : found("needs-evidence") ? "clarify" : "approve";
+  check(verdict === implied, "verdict " + verdict + " contradicts items that imply " + implied);
+  return reviewEvidence;
+}
+
+const ids = (e, ...dispositions) =>
+  (e.reviewEvidence?.items ?? [])
+    .filter((item) => dispositions.includes(item.disposition))
+    .map((item) => item.id);
+
+// The outer event repeats the decision for older readers. It must agree with the evidence.
+export function validateVerdict(e) {
+  const { verdict } = validateReviewEvidence(e.reviewEvidence);
+  const blockers = ids(e, "blocker");
+  check(e.reject === (verdict === "block"), "reject contradicts verdict " + verdict);
+  check(
+    Array.isArray(e.findings) &&
+      e.findings.length === blockers.length &&
+      blockers.every((id) => e.findings.includes(id)),
+    "findings must list each confirmed blocker once and nothing else",
+  );
+  return verdict;
+}
+
+// Records written before structured evidence keep the meaning they had when Core accepted them.
+export function approves(e) {
+  if (e.reject !== false || !Array.isArray(e.findings) || e.findings.length) return false;
+  if (e.reviewEvidence === undefined) return true;
+  try {
+    return validateVerdict(e) === "approve";
+  } catch {
+    return false;
+  }
+}
+
+const onResult = (t) => (e) => e.commit === t.commit;
+const verdicts = (t) =>
+  [...t.reviews, ...(t.clarifications ?? [])]
+    .filter((e) => e.reviewEvidence && onResult(t)(e))
+    .sort((a, b) => a.rev - b.rev);
+
+// An evidence request stays open until the reviewer who raised it approves, or a later
+// verdict lists the same item as a blocker or an observation. A withdrawn verdict settles nothing.
+export function openQuestions(t) {
+  const all = verdicts(t);
+  const open = new Map();
+  all.forEach((asked, i) => {
+    const later = all.slice(i + 1).filter((e) => !t.resolved?.includes(e.key));
+    for (const id of ids(asked, "needs-evidence")) {
+      const settled = later.some(
+        (e) =>
+          (e.reviewer === asked.reviewer && e.reviewEvidence.verdict === "approve") ||
+          ids(e, "blocker", "observation").includes(id),
+      );
+      if (!settled) open.set(id, { id, reviewer: asked.reviewer, review: asked.key });
+    }
+  });
+  return [...open.values()];
+}
+
+const unresolved = (t) =>
+  t.reviews.filter((r) => r.reject && onResult(t)(r) && !t.resolved?.includes(r.key));
+// Older rejections can lack finding names. Null stands for the rejection as a whole.
+const named = (r) => (r.findings?.length ? [...new Set(r.findings)] : [null]);
+const repeats = (t, reviewer, id, after) =>
+  unresolved(t).findLast((r) => r.reviewer === reviewer && r.rev > after && named(r).includes(id));
+
+function disputed(t, r, id) {
+  return !!t.disputes?.some(
+    (d) =>
+      onResult(t)(d) &&
+      d.reviewer === r.reviewer &&
+      (id === null ? d.review === r.key : d.findings.includes(id)) &&
+      !repeats(t, r.reviewer, id, d.rev),
+  );
+}
+
+// Separates findings that can be corrected from findings that failed to reproduce and
+// are waiting for their original reviewer. Neither group is waived.
+export function correctionNeeds(t, checkFailed) {
+  const findings = new Set();
+  const contested = new Set();
+  let unnamed = false;
+  for (const r of unresolved(t))
+    for (const id of named(r)) {
+      if (disputed(t, r, id)) contested.add(id ?? r.key);
+      else if (id === null) unnamed = true;
+      else findings.add(id);
+    }
+  for (const id of findings) contested.delete(id);
+  const held = t.assessment?.hold === true && t.assessment.commit === t.commit;
+  return {
+    needed: findings.size > 0 || unnamed || checkFailed || held,
+    findings: [...findings],
+    disputed: [...contested],
+  };
+}
+
+// Returns whether the event repeats a disputed finding with new evidence. That answers an
+// evidence question, so it is not another rejection.
+export function checkRepeat(t, e) {
+  const prior = verdicts(t).findLast((r) => r.reviewerAttempt === e.reviewerAttempt);
+  if (
+    t.reviews.some(
+      (r) => r.reviewer === e.reviewer && r.commit === e.commit && r.proof === e.proof,
+    ) ||
+    (prior && same(prior.reviewEvidence, e.reviewEvidence))
+  )
+    throw Error("Duplicate review");
+  if (!e.reject) return false;
+  const own = unresolved(t).filter((r) => r.reviewer === e.reviewer);
+  const contested = e.findings.filter((id) => own.some((r) => disputed(t, r, id)));
+  const item = (r, id) => r.reviewEvidence?.items.find((x) => x.id === id);
+  for (const id of contested)
+    check(
+      !own.some((r) => same(item(r, id), item(e, id))),
+      id + " did not reproduce. Supply new evidence or withdraw it",
+    );
+  if (!e.findings.every((id) => own.some((r) => named(r).includes(id)))) return false;
+  if (!contested.length) throw Error("Duplicate review. These findings are already recorded.");
+  return true;
+}
+
+export function validateDispute(t, e) {
+  const r = unresolved(t).find((r) => r.key === e.review);
+  if (
+    !r ||
+    !text(e.proof) ||
+    !text(e.reason) ||
+    !Array.isArray(e.findings) ||
+    !(r.findings?.length ? e.findings.length : !e.findings.length) ||
+    !e.findings.every((id) => r.findings.includes(id))
+  )
+    throw Error(
+      "Name an outstanding rejection, its findings that did not reproduce, the probe result and reason",
+    );
+  const { key, rev, commit, review, findings } = e;
+  return { key, rev, commit, review, reviewer: r.reviewer, findings };
+}
+
+// A remedy failed when its attempt finished and the task was blocked again.
+function failedRemedies(board, t) {
+  return board.tasks.flatMap((task) =>
+    (task.remedies ?? [])
+      .filter(
+        (r, i, all) =>
+          task.attempts.find((a) => a.key === r.attempt)?.state === "completed" &&
+          (i < all.length - 1 || task.state === "blocked"),
+      )
+      .map((r) => ({ ...r, local: task === t })),
+  );
+}
+
+export function validateCorrection(board, t, correction, checkFailed) {
+  const need = (ok, reason) => {
+    if (!ok) throw Error(reason);
+  };
+  const { needed, findings, disputed: contested } = correctionNeeds(t, checkFailed);
+  need(
+    needed,
+    contested.length
+      ? "The findings did not reproduce. Obtain the original reviewer's clarification before any correction."
+      : "No outstanding finding or failed check supports a correction. Recheck the result.",
+  );
+  need(
+    record(correction) &&
+      ["cause", "remedy", "reproduction", "control"].every((k) => stated(correction[k])),
+    "Reproduce the problem first. Supply correction with baseline, findings, cause, remedy, reproduction and control.",
+  );
+  need(
+    correction.baseline === t.commit,
+    "Reproduce on the blocked result. Set correction.baseline to its exact commit.",
+  );
+  need(
+    Array.isArray(correction.findings) &&
+      correction.findings.length === findings.length &&
+      findings.every((id) => correction.findings.includes(id)),
+    "correction.findings must list every outstanding reproduced finding: " +
+      (findings.join(", ") || "none"),
+  );
+  const failed = failedRemedies(board, t);
+  const repeat = failed.find(
+    (r) =>
+      plain(r.remedy) === plain(correction.remedy) &&
+      (r.local || plain(r.cause) === plain(correction.cause)),
+  );
+  const { newEvidence } = correction;
+  need(
+    !repeat ||
+      (stated(newEvidence) &&
+        !failed.some((r) =>
+          [r.reproduction, r.newEvidence].some((v) => text(v) && plain(v) === plain(newEvidence)),
+        )),
+    "This remedy already failed in " +
+      repeat?.attempt +
+      ". Change it, or supply newEvidence that was not available then.",
+  );
+  const { baseline, cause, remedy, reproduction, control } = correction;
+  return {
+    baseline,
+    findings: [...findings],
+    cause,
+    remedy,
+    reproduction,
+    control,
+    ...(newEvidence !== undefined && { newEvidence }),
+  };
+}
+
+// A new task ID does not make a rejected approach new.
+export function repeatsFailedStrategy(board, t, { base, strategy }) {
+  const scope = (task) => plain([task.assignment?.scope ?? []].flat().join(" "));
+  return board.tasks.some(
+    (other) =>
+      (other === t ||
+        (other.state === "blocked" &&
+          other.assignment?.role === "implementation" &&
+          t.assignment?.role === "implementation" &&
+          scope(other) === scope(t))) &&
+      other.attempts.some(
+        (a) =>
+          (other === t || a.state === "completed") &&
+          a.base === base &&
+          text(a.strategy) &&
+          plain(a.strategy) === plain(strategy),
+      ),
+  );
+}
+
+// Older findings can be prose. Only short identifiers leave the board through status.
+const label = (id) => (/^\w[\w.:-]{0,79}$/.test(id) ? id : "unnamed");
+
+export function reviewDisposition(t, { approved, checkStatus }) {
+  const { findings, disputed: contested } = correctionNeeds(t, checkStatus === "failed");
+  const all = verdicts(t);
+  const questions = openQuestions(t).map(({ id }) => id);
+  const observations = new Set(all.flatMap((e) => ids(e, "observation")));
+  return {
+    status: unresolved(t).length
+      ? "rejected"
+      : questions.length
+        ? "needs-evidence"
+        : approved
+          ? "approved"
+          : "none",
+    blockers: findings.map(label),
+    disputed: contested.map(label),
+    needsEvidence: questions.map(label),
+    observations: [...observations].map(label),
+    check: checkStatus,
+    checksNotRun: new Set(all.flatMap((e) => e.reviewEvidence.checksNotRun)).size,
+  };
+}

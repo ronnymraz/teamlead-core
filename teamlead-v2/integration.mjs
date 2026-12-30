@@ -1,4 +1,5 @@
 import { reviewIdentity } from "./grok.mjs";
+import { approves, correctionNeeds, openQuestions, reviewDisposition } from "./review-policy.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
@@ -25,22 +26,22 @@ function completed(t) {
   );
 }
 
+function freshDependency(board, t, id, visited = new Set()) {
+  const upstream = find(board, id);
+  return (
+    upstream?.state === "accepted" &&
+    completed(upstream) &&
+    !upstream.hold &&
+    t.pins[id] === upstream.commit &&
+    fresh(board, upstream, visited)
+  );
+}
+
 function fresh(board, t, visited = new Set()) {
   if (visited.has(t)) return true;
   visited.add(t);
   return (
-    !t.stale &&
-    t.state !== "stale" &&
-    t.deps.every((id) => {
-      const upstream = find(board, id);
-      return (
-        upstream?.state === "accepted" &&
-        completed(upstream) &&
-        !upstream.hold &&
-        t.pins[id] === upstream.commit &&
-        fresh(board, upstream, visited)
-      );
-    })
+    !t.stale && t.state !== "stale" && t.deps.every((id) => freshDependency(board, t, id, visited))
   );
 }
 
@@ -57,6 +58,16 @@ function current(t, event) {
 
 export function lastCheck(t) {
   return t.checks.findLast((e) => current(t, e));
+}
+
+// Missing, failed and unavailable are different facts. An unavailable check never hides a
+// failure, and never lets an earlier pass stand in for the check that could not run.
+export function checkStatus(t) {
+  const ran = lastCheck(t);
+  const absent = t.unavailableChecks?.findLast((e) => current(t, e));
+  if (ran?.pass === false) return "failed";
+  if (absent && !(ran?.rev > absent.rev)) return "unavailable";
+  return ran?.pass === true && text(ran.proof) ? "passed" : "missing";
 }
 
 export function remainingCorrections(board, t) {
@@ -81,17 +92,13 @@ function provider(t) {
 }
 
 // Bind the verdict to the reserved route and observed child, never to provider claims on review.
-export function independentReview(board, e) {
-  if (
-    !text(e.reviewerAttempt) ||
-    e.reject !== false ||
-    !text(e.proof) ||
-    !Array.isArray(e.findings) ||
-    e.findings.length !== 0
-  )
-    return false;
+// The implementation can be blocked by another reviewer while this one finishes, so the order
+// in which two verdicts arrive does not decide whether they can be recorded.
+export function boundReview(board, e) {
   const worker = find(board, e.id);
-  const review = board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
+  const review =
+    text(e.reviewerAttempt) && board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
+  if (!worker || !review || !text(e.proof)) return false;
   const a = last(worker);
   const b = last(review);
   const author = provider(worker);
@@ -103,16 +110,19 @@ export function independentReview(board, e) {
     review.assignment.role === "review" &&
     review !== worker &&
     review.deps.includes(worker.id) &&
+    review.pins[worker.id] === e.commit &&
     completed(worker) &&
-    completed(review) &&
+    b.state === "completed" &&
+    b.commit === e.commit &&
+    review.commit === e.commit &&
     review.state !== "blocked" &&
     !review.hold &&
     lastCheck(review)?.pass !== false &&
     fresh(board, worker) &&
-    fresh(board, review) &&
+    review.deps.every((id) => id === worker.id || freshDependency(board, review, id)) &&
     current(worker, e) &&
-    b.commit === e.commit &&
-    b.resultRev > a.resultRev &&
+    // An objection to a commit still applies when a later attempt returns that same commit.
+    (e.reject === true || b.resultRev > a.resultRev) &&
     e.rev > b.resultRev &&
     e.reviewer === thread(b) &&
     e.reviewer !== board.lead &&
@@ -121,6 +131,13 @@ export function independentReview(board, e) {
     reviewer.id !== author.id &&
     reviewer.driver !== author.driver
   );
+}
+
+// Only a consistent approval of a current, locally accepted result can support integration.
+export function independentReview(board, e) {
+  if (!approves(e) || !boundReview(board, e)) return false;
+  const review = board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
+  return completed(review) && fresh(board, review);
 }
 
 export function integrationStatus(board, id) {
@@ -132,6 +149,9 @@ export function integrationStatus(board, id) {
   const objections = unresolved.filter((r) => r.commit === t.commit).map((r) => r.key);
   const priorObjections = unresolved.filter((r) => r.commit !== t.commit).map((r) => r.key);
   const checkEvent = lastCheck(t);
+  const checked = checkStatus(t);
+  const questions = openQuestions(t);
+  const correction = correctionNeeds(t, checked === "failed");
   const latest = t.reviews.findLast((r) => current(t, r) && text(r.reviewerAttempt));
   const review = latest && independentReview(board, latest) ? latest : null;
   const localAccepted = t.state === "accepted" && completed(t) && fresh(board, t);
@@ -144,6 +164,7 @@ export function integrationStatus(board, id) {
     review: review?.key ?? null,
     objections,
     priorObjections,
+    disposition: reviewDisposition(t, { approved: !!review, checkStatus: checked }),
     remaining,
     ready: action === "preflight",
     action,
@@ -173,11 +194,7 @@ export function integrationStatus(board, id) {
       "retry",
       "Reconcile the terminal attempt and change strategy before reserving again.",
     );
-  if (
-    objections.length ||
-    checkEvent?.pass === false ||
-    (t.assessment?.commit === t.commit && t.assessment.hold)
-  ) {
+  if (correction.needed) {
     if (remaining !== "unlimited" && !(remaining > 0))
       return result(
         "limit",
@@ -185,20 +202,44 @@ export function integrationStatus(board, id) {
       );
     return result(
       "correct",
-      "Address failed checks and objections in one changed result, then recheck and review it.",
+      "Reproduce each finding or failed check on this commit first. If one does not reproduce, make no edit and record a dispute. Otherwise reserve one scoped correction, then recheck and review the changed result.",
     );
   }
+  if (correction.disputed.length)
+    return result(
+      "clarify",
+      "The findings did not reproduce. Ask the original reviewer to withdraw them or supply new evidence. Make no correction meanwhile.",
+    );
+  if (questions.length)
+    return result(
+      "clarify",
+      "Obtain the missing evidence from the reviewer and record a fresh verdict. This is not an approval or a rejection. Make no correction or launch for it.",
+    );
   if (t.assignment?.role === "review") {
     const recorded = t.deps.some((id) =>
       find(board, id)?.reviews.some(
         (event) => event.reviewerAttempt === a.key && independentReview(board, event),
       ),
     );
+    const asked = t.deps.some((id) => {
+      const target = find(board, id);
+      return target && openQuestions(target).some((q) => q.reviewer === thread(a));
+    });
+    if (asked)
+      return result(
+        "clarify",
+        "The evidence request is recorded on the implementation. Send the missing evidence to this reviewer and record a fresh verdict.",
+      );
     return recorded
       ? result("recorded", "The verified verdict is recorded on the implementation.")
       : result("record", "Record the verdict against the exact implementation attempt.");
   }
-  if (checkEvent?.pass !== true || !text(checkEvent.proof))
+  if (checked === "unavailable")
+    return result(
+      "check",
+      "A required check could not run. Restore it and record the result. Do not record it as passed or failed.",
+    );
+  if (checked !== "passed")
     return result("check", "Run the required checks on this exact result and record proof.");
   if (!localAccepted) return result("accept", "Record local acceptance to unlock dependencies.");
   if (!t.assignment || !text(a.driverKind) || !Number.isSafeInteger(a.resultRev))
@@ -209,7 +250,8 @@ export function integrationStatus(board, id) {
   if (!review)
     return result(
       "review",
-      "Obtain a clean review of this SHA from an approved review task that depends on this implementation and uses another provider.",
+      "Obtain a clean review of this SHA from an approved review task that depends on this implementation and uses another provider." +
+        (priorObjections.length ? " Ask it to revisit every prior objection." : ""),
     );
   return result(
     "preflight",

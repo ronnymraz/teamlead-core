@@ -9,7 +9,16 @@ import {
   requestId,
   resume,
 } from "./controls.mjs";
-import { independentReview, lastCheck, remainingCorrections } from "./integration.mjs";
+import { boundReview, checkStatus, remainingCorrections } from "./integration.mjs";
+import {
+  checkRepeat,
+  correctionNeeds,
+  openQuestions,
+  repeatsFailedStrategy,
+  validateCorrection,
+  validateDispute,
+  validateVerdict,
+} from "./review-policy.mjs";
 import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
 import { validateLandingApproval } from "./landing.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -90,9 +99,24 @@ export function start(e) {
     history: [],
   };
 }
-function charge(s, t) {
-  if (t.state !== "blocked") return;
+// Every start or change on a blocked result uses one correction, including one whose worker
+// later reports that nothing reproduced. A retry after a failed launch keeps its correction.
+function charge(s, t, e, attempt) {
+  const review = t.assignment?.role === "review";
+  const prior = t.remedies?.at(-1);
+  const retry = ["failed", "cancelled"].includes(t.state) && prior?.attempt === current(t).key;
+  // A worker that reproduced nothing returns the same commit, so its rejection still applies.
+  const open = t.state === "completed" && correctionNeeds(t, false);
+  if (t.state !== "blocked" && !open?.needed && !open?.disputed?.length) {
+    check(e.correction === undefined, "Supply correction only when a blocked task is corrected");
+    if (retry) t.remedies.push({ ...prior, attempt });
+    return;
+  }
   check(remainingCorrections(s, t) !== 0, "Correction limit reached");
+  if (!review) {
+    const correction = validateCorrection(s, t, e.correction, checkStatus(t) === "failed");
+    (t.remedies ??= []).push({ attempt, ...correction });
+  }
   t.corrections++;
 }
 export function reservationRoute(catalog, request) {
@@ -206,12 +230,11 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         "Missing base, strategy or routing",
       );
       check(!t.hold, "Fresh Gemini assessment required");
-      if (a)
-        check(
-          !t.attempts.some((old) => old.strategy === e.strategy && old.base === e.base),
-          "Change the failed strategy or document a changed condition",
-        );
-      charge(s, t);
+      check(
+        !repeatsFailedStrategy(s, t, e),
+        "Change the failed strategy or document a changed condition",
+      );
+      charge(s, t, e, e.key);
       t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
       t.attempts.push({
         key: e.key,
@@ -343,7 +366,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
           e.commit !== t.commit,
         "Need changed result",
       );
-      charge(s, t);
+      charge(s, t, e, a.key);
       delete t.delivery;
       a.commit = t.commit = e.commit;
       a.resultRev = e.rev;
@@ -376,46 +399,54 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
     }
     case "check":
       evidence();
-      check(typeof e.pass === "boolean" && str(e.proof), "Missing check evidence");
+      check(
+        str(e.proof) &&
+          (e.unavailable === undefined
+            ? typeof e.pass === "boolean"
+            : e.unavailable === true && e.pass === undefined),
+        "Missing check evidence. Record pass for a check that ran, or unavailable true with the reason it could not run",
+      );
+      if (e.unavailable) {
+        (t.unavailableChecks ??= []).push(e);
+        break;
+      }
       t.checks.push(e);
       if (!e.pass) t.state = "blocked";
       break;
     case "review": {
       evidence();
+      const verdict = validateVerdict(e);
       check(
-        str(e.reviewer) &&
-          e.reviewer !== a.childThreadId &&
-          e.reviewer !== a.remoteChild?.threadId &&
-          e.reviewer !== s.lead &&
-          str(e.proof) &&
-          Array.isArray(e.findings) &&
-          typeof e.reject === "boolean",
-        "Need independent review evidence",
+        boundReview(s, e),
+        "Need a fresh independent review of the exact result from another provider",
       );
-      check(
-        !t.reviews.some(
-          (r) => r.reviewer === e.reviewer && r.commit === e.commit && r.proof === e.proof,
-        ),
-        "Duplicate review",
-      );
-      if (!e.reject && e.reviewerAttempt !== undefined)
-        check(
-          independentReview(s, e),
-          "Need a fresh independent review of the exact result from another provider",
-        );
-      t.reviews.push(e);
-      if (e.reject) {
-        t.rejections++;
-        t.state = "blocked";
+      const repeated = checkRepeat(t, e);
+      // Stored apart from reviews so that no reader can mistake it for a clean verdict.
+      if (verdict === "clarify") {
+        (t.clarifications ??= []).push(e);
+        break;
       }
-      const distinct = new Set(
-        t.reviews.filter((r) => r.commit === e.commit).flatMap((r) => r.findings),
+      t.reviews.push(e);
+      if (!e.reject) break;
+      if (!repeated) t.rejections++;
+      t.state = "blocked";
+      const confirmed = new Set(
+        t.reviews
+          .filter((r) => r.commit === e.commit && r.reject && !t.resolved?.includes(r.key))
+          .flatMap((r) => r.findings),
       );
       if (
-        (distinct.size > 3 || (e.reject && t.rejections === 4)) &&
+        (confirmed.size > 3 || (!repeated && t.rejections === 4)) &&
         !t.assessed?.includes(e.commit)
       )
         t.hold = true;
+      break;
+    }
+    // Contradictory evidence about a rejection. It stays outstanding until its reviewer answers.
+    case "dispute": {
+      evidence();
+      const dispute = validateDispute(t, e);
+      (t.disputes ??= []).push(dispute);
       break;
     }
     case "assess":
@@ -426,7 +457,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
           str(e.reviewer) &&
           e.reviewer !== a.childThreadId &&
           e.reviewer !== a.remoteChild?.threadId &&
-          !t.reviews.some((r) => r.reviewer === e.reviewer) &&
+          ![...t.reviews, ...(t.clarifications ?? [])].some((r) => r.reviewer === e.reviewer) &&
           e.reviewer !== s.lead &&
           str(e.proof) &&
           typeof e.hold === "boolean",
@@ -453,7 +484,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       check(
         !t.hold &&
           !(t.assessment?.commit === e.commit && t.assessment.hold) &&
-          lastCheck(t)?.pass &&
+          checkStatus(t) === "passed" &&
           str(e.reason),
         "Missing checks, assessment or reason",
       );
@@ -461,6 +492,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         !t.reviews.some((r) => r.commit === e.commit && r.reject && !t.resolved?.includes(r.key)),
         "Outstanding rejection",
       );
+      check(!openQuestions(t).length, "Outstanding evidence request. Record a fresh verdict first");
       delete t.allowance;
       t.decisions.push(e);
       t.state = "accepted";

@@ -43,7 +43,46 @@ Forward worker questions to owner when needed, mark waiting, relay answer via t3
 
 Give each implementation a dependent reviewer on a different provider. Record the inspected commit and reviewerAttempt as in EVENTS.md. Use tlv2 integration ID to choose the next step, rechecking after each change. Local acceptance unlocks review only. Run tlv2 preflight with trusted checkout paths and pinned destination before integrating. Hold conflicts for correction and independent review. Verify the final destination SHA separately if the transfer changes the result.
 
-Use a distinct approved assignment for each new assessment. Never record a false failure or reuse a verdict for unrelated work. A lead inspection is a note or a check, never an independent review. Inspect exact results, run checks yourself, record review and decisions separately. For changed results invalidate prior evidence, recheck downstream. Independent Gemini advice via Antigravity is not formal approval. Four distinct findings or fourth rejection requires a fresh Gemini assessment with exact diff, previous objections, fixes, controls, realistic reproduction, user impact and hold recommendation. Never substitute or repeat unchanged escalation. Verify and fix serious issues. No vote overrides failed checks. Integrate authorized changes yourself. Capture delivery from explicit checkout paths. Use tlv2 delivery to report worker and integration repositories, branches, exact commits, checks, review status, publication and installation evidence. A copied change or cherry-pick may lack ancestry. Record its distinct SHA and the verification you actually performed. Report unknown status explicitly. Record next actions, durable lessons with date, scope, evidence, version and status. Send material discoveries to affected workers. When writing a topic add a one-line pointer to MEMORY.md with the same evidence and scope, creating the index if missing. Start a distinct dated digest for this session with tlv2 handoff digest. Keep its Binding and Session lines. Memory is shared. Add verified decisions, evidence, unresolved questions and next actions. Preserve relevant prior details and observations when refreshing it through memory digest. Never auto-commit memories. Only close on explicit owner request.
+Follow the review standard and correction rules below for every verdict and every retry.
+
+Use a distinct approved assignment for each new assessment. Never record a false failure or reuse a verdict for unrelated work. A lead inspection is a note or a check, never an independent review. Inspect exact results, run checks yourself, record review and decisions separately. For changed results invalidate prior evidence, recheck downstream. Independent Gemini advice via Antigravity is not formal approval. Four distinct confirmed blockers on one result or the fourth rejection requires a fresh Gemini assessment with exact diff, previous objections, fixes, controls, realistic reproduction, user impact and hold recommendation. Never substitute or repeat unchanged escalation. Verify and fix serious issues. No vote overrides failed checks. Integrate authorized changes yourself. Capture delivery from explicit checkout paths. Use tlv2 delivery to report worker and integration repositories, branches, exact commits, checks, review status, publication and installation evidence. A copied change or cherry-pick may lack ancestry. Record its distinct SHA and the verification you actually performed. Report unknown status explicitly. Record next actions, durable lessons with date, scope, evidence, version and status. Send material discoveries to affected workers. When writing a topic add a one-line pointer to MEMORY.md with the same evidence and scope, creating the index if missing. Start a distinct dated digest for this session with tlv2 handoff digest. Keep its Binding and Session lines. Memory is shared. Add verified decisions, evidence, unresolved questions and next actions. Preserve relevant prior details and observations when refreshing it through memory digest. Never auto-commit memories. Only close on explicit owner request.
+
+## Review standard
+
+Send every reviewer the text of reviewBrief() from review-brief.mjs beside tl.mjs, with the exact commit, prior objections and required checks. If that file is absent, send this section. Ask for the version 1 reviewEvidence object described in EVENTS.md.
+
+A finding blocks only when it has all of these:
+
+- A supported user, lead, dashboard or agent workflow that reaches it. Name the actor, entry point and actual source of the input.
+- A concrete impact. Style, preference and speculation are observations.
+- Repeatable evidence on the exact commit: steps, expected and observed results, run and failure counts, a control, and local references. A controlled order of valid events is enough to prove a race, however rare it is in practice.
+
+An impossible fixture, an input with no known producer, or one failure followed by clean reruns is not a blocker. Record it as an observation when its harm is ruled out or minor. Record it as needs-evidence when it could be serious and is still unproven. Never drop a serious concern because its evidence is incomplete, and never fill a gap with a result nobody observed.
+
+Before recording a verdict, verify it yourself. Check that the workflow is supported, the source produces that input, the steps fail on that commit and the control passes. Core checks structure, consistency, identity and state. It cannot check that a report is true. Compare findings across IDs and reviewers. Give one cause one ID, and ask the reviewer to merge paraphrases before you record them.
+
+- block rejects the result. Only confirmed blockers count toward escalation.
+- clarify holds the result until the evidence question is answered. It is not an approval or a rejection. It charges no correction and permits no launch. Send the question to the same reviewer thread and record its fresh verdict.
+- approve can carry observations. It never removes another reviewer's objection.
+
+If Core refuses a verdict, nothing was recorded. Do not edit the reviewer's claims to make it pass. Ask the reviewer for the missing part. If it cannot supply it now, record its concern as clarify so that the result stays held.
+
+Record a required check as passed, failed or unavailable. Leave it unrecorded if nobody ran it, and report it as missing. An unavailable check is not a failure and does not count as a pass. No verdict replaces a required check.
+
+## Corrections
+
+Before issuing a correction, reproduce each finding or failed check on the blocked commit. Compare its cause and proposed remedy with earlier corrections on the board, including those under other finding or task IDs. Do not issue the same failed remedy again unless new evidence explains why it would work now. Core compares wording only, so judge reworded remedies yourself. Reserve one scoped strategy with its control. A used correction stays used, and an exhausted limit is never permission to continue.
+
+Send the worker the text of workerBrief() from review-brief.mjs beside tl.mjs, with the correction fields. If that file is absent, send these rules:
+
+- Start from the correction's baseline commit and run its probe before editing.
+- If the probe does not fail, make no edit. Report the commit, steps, counts and result.
+- If it fails, fix that cause. After the last edit, run the same probe and the control again on the committed result.
+- Report unrelated passing tests separately. They do not show that the finding is fixed.
+
+When a finding does not reproduce, record a dispute with the probe result and ask the original reviewer. Do not record a failed check or a changed commit for it. Only that reviewer can withdraw the finding or support it with new evidence.
+
+Report review state from the disposition and next fields of tlv2 integration. They hold short identifiers, counts and one action. Keep raw evidence, private paths and transcripts out of status messages.
 
 ## Before assigning work and delivering it
 

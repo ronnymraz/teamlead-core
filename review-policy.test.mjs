@@ -1,0 +1,769 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validateReviewEvidence } from "./teamlead-v2/review-policy.mjs";
+import { apply, occupancy, start } from "./teamlead-v2/policy.mjs";
+import { integrationStatus } from "./teamlead-v2/integration.mjs";
+
+const sha = "a".repeat(40);
+const newSha = "b".repeat(40);
+const blocker = (id = "lost-question", extra) => ({
+  id,
+  disposition: "blocker",
+  actor: "lead",
+  entryPoint: "tl reconcile",
+  source: "native task_status",
+  steps: ["Read two pending questions in order"],
+  impact: "Second request is lost",
+  expected: "Q2 visible",
+  observed: "Q2 absent",
+  method: "controlled",
+  runs: 1,
+  failures: 1,
+  control: "Q2 delivered after receipt stays visible",
+  evidence: ["local probe A"],
+  ...extra,
+});
+const observation = (id, reason = "Preference") => ({ id, disposition: "observation", reason });
+const question = (id, reason = "No producer named") => ({
+  id,
+  disposition: "needs-evidence",
+  reason,
+});
+function evidence(items = [], checksNotRun = []) {
+  const has = (disposition) => items.some((item) => item.disposition === disposition);
+  const verdict = has("blocker") ? "block" : has("needs-evidence") ? "clarify" : "approve";
+  return { version: 1, verdict, items, checksNotRun };
+}
+function verdict(...items) {
+  const findings = items.filter((i) => i.disposition === "blocker").map((i) => i.id);
+  return { reject: findings.length > 0, findings, reviewEvidence: evidence(items) };
+}
+
+test("accepts a reachable defect, a controlled race, a repeated failure and visible uncertainty", () => {
+  for (const items of [
+    [],
+    [blocker()],
+    [blocker("fixed", { method: "deterministic", runs: 3, failures: 3 })],
+    [blocker("rare", { method: "repeated", runs: 40, failures: 2 })],
+    [blocker("non-latin", { impact: "二番目の質問が失われる", control: "対照は成功" })],
+    [blocker("empty", { expected: "one row", observed: "none" })],
+    [observation("style"), question("skew")],
+    [{ ...observation("one-off"), runs: 5, failures: 1 }],
+    [{ ...observation("unseen"), runs: 5, failures: 0 }],
+  ]) {
+    const value = evidence(items, ["browser check"]);
+    assert.equal(validateReviewEvidence(value), value);
+  }
+});
+
+test("refuses missing, malformed and contradictory evidence", () => {
+  const refuse = (value, pattern = /needs clarification/) =>
+    assert.throws(() => validateReviewEvidence(value), pattern, JSON.stringify(value));
+  for (const value of [undefined, null, [], "block", {}]) refuse(value);
+  const valid = evidence([blocker()]);
+  for (const key of Object.keys(valid)) refuse({ ...valid, [key]: undefined });
+  for (const key of Object.keys(blocker()))
+    refuse(evidence([blocker("x", { [key]: undefined })].map((i) => ({ ...i }))));
+  for (const [extra, pattern] of [
+    [{ impact: "  " }, /impact/],
+    [{ control: "none" }, /control/],
+    [{ source: "Unknown." }, /source/],
+    [{ steps: [] }, /steps/],
+    [{ steps: ["ok", ""] }, /steps/],
+    [{ evidence: [] }, /evidence/],
+    [{ evidence: ["https://example.invalid/log"] }, /local/],
+    [{ observed: " Q2   visible" }, /no defect/],
+    [{ method: "guess" }, /method/],
+    [{ method: "repeated" }, /two repeated/],
+    [{ method: "deterministic", runs: 3, failures: 2 }, /not deterministic/],
+    [{ runs: 10 }, /failed once/],
+    [{ failures: 2 }, /more failures/],
+    [{ runs: 0, failures: 0 }, /positive/],
+    [{ runs: 1.5 }, /count/],
+    [{ runs: "1" }, /count/],
+    [{ commit: sha }, /outside/],
+    [{ disposition: "critical" }, /disposition/],
+  ])
+    refuse(evidence([blocker("x", extra)]), extra.disposition ? undefined : pattern);
+  refuse(evidence([blocker(), blocker()]), /duplicate/);
+  refuse(evidence([observation("x", "")]), /reason/);
+  refuse(evidence([{ ...question("x"), runs: 1, failures: 2 }]), /more failures/);
+  refuse({ ...valid, verdict: "approve" }, /contradicts/);
+  refuse({ ...evidence([question("x")]), verdict: "approve" }, /contradicts/);
+  refuse({ ...evidence([observation("x")]), verdict: "block" }, /contradicts/);
+  refuse({ ...evidence(), reviewer: "me" }, /outside/);
+  refuse({ ...evidence(), checksNotRun: [""] }, /checksNotRun/);
+});
+
+const bind = { lead: "lead", environment: "mac", project: "fixture" };
+const drivers = ["codex", "claude", "gemini"];
+const targetOf = (i) => ({ providerInstanceId: drivers[i], model: "m", options: {} });
+const catalog = {
+  providers: drivers.map((driverKind) => ({
+    providerInstanceId: driverKind,
+    driverKind,
+    canRunChildTask: true,
+    models: [{ id: "m" }],
+  })),
+};
+const correction = (findings, extra) => ({
+  baseline: sha,
+  findings,
+  cause: "Receipt overwrites the queue",
+  remedy: "Append to the queue",
+  reproduction: "Probe A loses Q2 on this commit",
+  control: "One question still arrives",
+  ...extra,
+});
+
+// W is implemented and accepted. Reviewers R0.. have each inspected its exact commit.
+function board(reviewers = 1, { limit = 3 } = {}) {
+  const s = start({ ...bind, goal: "test", limit });
+  const event = (op, fields) => ({ ...bind, rev: s.revision, key: "e" + s.revision, op, ...fields });
+  const send = (op, fields) => {
+    const e = event(op, fields);
+    apply(s, e, { catalog, verifyBase: () => {} });
+    return e;
+  };
+  const task = (id) => s.tasks.find((t) => t.id === id);
+  const assign = (id, i, extra) => ({
+    id,
+    title: id,
+    role: i ? "review" : "implementation",
+    deps: i ? ["W"] : [],
+    scope: "Fix the queue",
+    checks: "node --test",
+    base: sha,
+    repository: "fixture",
+    branch: "main",
+    why: "fit",
+    target: targetOf(i),
+    ...extra,
+  });
+  send("init");
+  const tasks = [
+    assign("W", 0),
+    ...Array.from({ length: reviewers }, (_, i) => assign("R" + i, 1 + (i % 2))),
+  ];
+  send("propose", { tasks });
+  send("approve", { proposal: s.proposal.key, reason: "owner" });
+  const reserve = (id, extra) => {
+    const t = task(id);
+    return send("reserve", {
+      id,
+      proposal: s.proposal.key,
+      base: sha,
+      target: t.assignment.target,
+      why: "fit",
+      strategy: "method " + t.attempts.length,
+      ...(t.attempts.length && { attempt: t.attempts.at(-1).key }),
+      ...extra,
+    });
+  };
+  const settle = (id, commit = sha, status = "completed") => {
+    const a = task(id).attempts.at(-1);
+    const session = s.history[0].at;
+    send("launch", { id, attempt: a.key, proposal: s.proposal.key, session });
+    send("reconcile", {
+      id,
+      attempt: a.key,
+      session,
+      source: "wake",
+      clientRequestId: a.clientRequestId,
+      native: {
+        taskId: a.key + "-task",
+        childThreadId: a.key + "-thread",
+        status,
+        workState: "result_available",
+        hasPendingChildRuns: false,
+      },
+      ...(status === "completed" && { commit, result: "done" }),
+    });
+  };
+  const work = () => ({ id: "W", attempt: task("W").attempts.at(-1).key, commit: task("W").commit });
+  const verify = () => {
+    send("check", { ...work(), pass: true, proof: "node --test" });
+    send("accept", { ...work(), reason: "checked" });
+  };
+  const who = (i) => {
+    const { key } = task("R" + i).attempts.at(-1);
+    return { reviewer: key + "-thread", reviewerAttempt: key };
+  };
+  const review = (i, ...items) =>
+    send("review", { ...work(), ...who(i), proof: "proof " + s.revision, ...verdict(...items) });
+  // A failed event must leave the caller's board as it was.
+  const refuse = (pattern, call) => {
+    const before = structuredClone(s);
+    assert.throws(call, pattern);
+    assert.deepEqual(s, before);
+  };
+  const status = (id = "W") => integrationStatus(s, id);
+  reserve("W");
+  settle("W");
+  verify();
+  for (let i = 0; i < reviewers; i++) {
+    reserve("R" + i);
+    settle("R" + i);
+  }
+  return {
+    s, W: task("W"), assign, event, send, task, reserve, settle, work, verify, who, review, refuse, status,
+  };
+}
+
+test("an evidenced approval passes, and observations never reject or escalate", () => {
+  const { W, review, status } = board();
+  assert.equal(status().action, "review");
+  review(0, ...["a", "b", "c", "d", "e"].map((id) => observation(id)));
+  assert.equal(status().action, "preflight");
+  assert.deepEqual(status().disposition, {
+    status: "approved",
+    blockers: [],
+    disputed: [],
+    needsEvidence: [],
+    observations: ["a", "b", "c", "d", "e"],
+    check: "passed",
+    checksNotRun: 0,
+  });
+  assert.deepEqual([W.rejections, W.corrections, W.hold], [0, 0, undefined]);
+});
+
+test("status covers planned, reserved and running work without a result", () => {
+  const { s, send, assign, reserve, status } = board(0);
+  send("propose", { tasks: [assign("W", 0), assign("next", 0, { scope: "Docs" })] });
+  send("approve", { proposal: s.proposal.key, reason: "owner" });
+  assert.equal(status("next").action, "dispatch");
+  assert.equal(status("next").disposition.status, "none");
+  assert.equal(status("next").disposition.check, "missing");
+  reserve("next");
+  assert.equal(status("next").action, "reconcile");
+});
+
+test("a new verdict cannot use the older shape or disagree with its evidence", () => {
+  const { send, work, who, refuse, review, status } = board();
+  const base = { ...work(), ...who(0), proof: "inspected" };
+  for (const [fields, pattern] of [
+    [{ reject: false, findings: [] }, /supply a version 1/],
+    [{ reject: true, findings: ["might race"] }, /supply a version 1/],
+    [{ ...verdict(blocker()), reject: false }, /reject contradicts/],
+    [{ ...verdict(question("q")), reject: true }, /reject contradicts/],
+    [{ ...verdict(blocker()), findings: [] }, /each confirmed/],
+    [{ ...verdict(blocker("a"), blocker("b")), findings: ["a", "a"] }, /each confirmed/],
+    [{ ...verdict(observation("a")), findings: ["a"] }, /each confirmed/],
+    [verdict(blocker("a", { control: "" })), /control/],
+  ])
+    refuse(pattern, () => send("review", { ...base, ...fields }));
+  assert.equal(status().action, "review");
+  review(0);
+  assert.equal(status().ready, true);
+});
+
+test("a verdict binds to the exact worker attempt, commit, reviewer attempt and provider", () => {
+  const { s, W, send, work, who, refuse, task, reserve, settle } = board(2);
+  const good = { ...work(), ...who(0), proof: "inspected" };
+  for (const outcome of [verdict(), verdict(blocker()), verdict(question("q"))]) {
+    for (const wrong of [
+      { reviewer: "advisory" },
+      { reviewer: "lead" },
+      { reviewer: W.attempts[0].childThreadId },
+      { reviewer: who(1).reviewer },
+      { reviewerAttempt: undefined },
+      { reviewerAttempt: "missing" },
+      { reviewerAttempt: W.attempts[0].key },
+      { proof: " " },
+    ])
+      refuse(/independent review/, () => send("review", { ...good, ...outcome, ...wrong }));
+    refuse(/Stale attempt/, () => send("review", { ...good, ...outcome, attempt: "old" }));
+    refuse(/Stale result/, () => send("review", { ...good, ...outcome, commit: newSha }));
+    const { driverKind } = task("R0").attempts[0];
+    task("R0").attempts[0].driverKind = "codex";
+    refuse(/another provider/, () => send("review", { ...good, ...outcome }));
+    task("R0").attempts[0].driverKind = driverKind;
+  }
+  // A verdict on the previous commit cannot carry over to a changed result.
+  send("change", { ...work(), commit: newSha });
+  refuse(/exact result/, () => send("review", { ...good, commit: newSha, ...verdict() }));
+  refuse(/exact result/, () => send("review", { ...good, commit: newSha, ...verdict(blocker()) }));
+  send("check", { ...work(), pass: true, proof: "again" });
+  send("accept", { ...work(), reason: "checked" });
+  reserve("R0");
+  settle("R0", newSha);
+  refuse(/independent review/, () => send("review", { ...good, commit: newSha, ...verdict() }));
+  send("review", { ...work(), ...who(0), proof: "inspected new commit", ...verdict() });
+  assert.equal(integrationStatus(s, "W").ready, true);
+});
+
+test("a request for evidence holds the result without approving, charging or dispatching", () => {
+  const { s, W, send, review, reserve, refuse, status, work, verify } = board(2);
+  review(1);
+  assert.equal(status().ready, true);
+  const seats = occupancy(s);
+  review(0, question("skew"), observation("naming"));
+  assert.deepEqual([W.state, W.rejections, W.corrections, W.hold], ["accepted", 0, 0, undefined]);
+  assert.equal(W.reviews.length, 1);
+  assert.equal(occupancy(s), seats);
+  assert.equal(status().action, "clarify");
+  assert.equal(status().ready, false);
+  assert.equal(status("R0").action, "clarify");
+  assert.deepEqual(status().disposition.needsEvidence, ["skew"]);
+  refuse(/Cannot dispatch|attempt/, () => reserve("W", { correction: correction([]) }));
+  refuse(/evidence request/, () => send("accept", { ...work(), reason: "bypass" }));
+  // Another reviewer must address the item by name. A general approval is not an answer.
+  review(1, observation("unrelated"));
+  assert.equal(status().action, "clarify");
+  review(0);
+  assert.equal(status().action, "preflight");
+  review(0, question("later"));
+  review(1, observation("later", "The producer never sends that field"));
+  assert.equal(status().action, "preflight");
+  verify();
+  assert.equal(status().ready, true);
+});
+
+test("a gap recorded with a blocker survives that blocker's withdrawal", () => {
+  const { send, review, status, work, verify, refuse, who } = board();
+  const rejected = review(0, blocker("a"), question("gap"));
+  send("resolve", { ...work(), review: rejected.key, ...who(0), proof: "traced", reason: "wrong" });
+  assert.equal(status().action, "clarify");
+  refuse(/evidence request/, () => send("accept", { ...work(), reason: "withdrawn" }));
+  // The reviewer can answer from its original inspection. Approval still needs a current review.
+  review(0);
+  verify();
+  assert.equal(status().action, "review");
+});
+
+test("two reviewers can finish in either order, and a later approval erases nothing", () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const { W, review, status, refuse, send, work } = board(2);
+    for (const i of order) i ? review(1) : review(0, blocker("a"));
+    assert.equal(W.reviews.length, 2);
+    assert.equal(W.rejections, 1);
+    assert.equal(W.state, "blocked");
+    assert.equal(status().action, "correct");
+    refuse(/Outstanding rejection/, () => send("accept", { ...work(), reason: "outvoted" }));
+  }
+});
+
+test("only four distinct confirmed blockers on one result require assessment", () => {
+  const { W, review, status, refuse, reserve } = board(3);
+  review(0, blocker("a"), blocker("b"), blocker("c"), observation("d"), question("e"));
+  assert.equal(W.hold, undefined);
+  review(1, blocker("a"), blocker("b"), observation("f"));
+  assert.equal(W.hold, undefined);
+  assert.equal(W.rejections, 2);
+  review(2, blocker("e"));
+  assert.equal(W.hold, true);
+  assert.equal(status().action, "assess");
+  refuse(/Gemini/, () => reserve("W", { correction: correction(["a", "b", "c", "e"]) }));
+});
+
+test("a withdrawn finding no longer counts as confirmed", () => {
+  const { W, review, send, work, who } = board(2);
+  const first = review(0, blocker("a"), blocker("b"));
+  send("resolve", { ...work(), review: first.key, ...who(0), proof: "traced", reason: "wrong" });
+  review(1, blocker("c"), blocker("d"));
+  assert.equal(W.hold, undefined);
+  assert.equal(W.rejections, 2);
+});
+
+test("the fourth actual rejection requires fresh assessment, clarifications do not", () => {
+  const { W, review, send, work, who, refuse } = board(5);
+  review(4, question("q"));
+  for (let i = 0; i < 4; i++) {
+    assert.equal(W.hold, undefined);
+    review(i, blocker("a"));
+  }
+  assert.equal(W.rejections, 4);
+  assert.equal(W.hold, true);
+  const assess = { ...work(), model: "gemini-4-neon", proof: "exact diff", hold: false };
+  for (const i of [0, 4])
+    refuse(/Gemini evidence/, () => send("assess", { ...assess, reviewer: who(i).reviewer }));
+  send("assess", { ...assess, reviewer: "fresh" });
+  assert.equal(W.hold, false);
+});
+
+test("repeated delivery of one verdict is recorded once", () => {
+  const { s, W, review, send, work, who, refuse } = board();
+  const first = review(0, blocker("a"));
+  assert.equal(apply(s, first), false);
+  const again = { ...work(), ...who(0), ...verdict(blocker("a")) };
+  refuse(/Duplicate/, () => send("review", { ...again, proof: "same report, new wake" }));
+  const reworded = verdict(blocker("a", { impact: "Q2 disappears" }));
+  refuse(/Duplicate/, () => send("review", { ...again, ...reworded, proof: "paraphrase" }));
+  assert.equal(W.rejections, 1);
+  const clean = board();
+  clean.review(0, question("q"));
+  clean.refuse(/Duplicate/, () => clean.review(0, question("q")));
+});
+
+test("a correction needs a reproduction on the blocked commit and every open finding", () => {
+  const { W, review, reserve, refuse } = board();
+  review(0, blocker("a"), blocker("b"));
+  for (const [fields, pattern] of [
+    [undefined, /Reproduce the problem first/],
+    [correction(["a", "b"], { control: "" }), /Reproduce the problem first/],
+    [correction(["a", "b"], { reproduction: "not run" }), /Reproduce the problem first/],
+    [correction(["a", "b"], { baseline: newSha }), /exact commit/],
+    [correction(["a"]), /every outstanding/],
+    [correction(["a", "c"]), /every outstanding/],
+  ])
+    refuse(pattern, () => reserve("W", { correction: fields }));
+  assert.equal(W.corrections, 0);
+  reserve("W", { correction: correction(["b", "a"]) });
+  assert.equal(W.corrections, 1);
+  assert.equal(W.attempts.length, 2);
+});
+
+test("a failed remedy cannot be reused under another finding ID without new evidence", () => {
+  const { W, review, send, work, verify, reserve, settle, refuse, status } = board(2);
+  review(0, blocker("a"));
+  send("change", { ...work(), commit: newSha, correction: correction(["a"]) });
+  assert.equal(W.corrections, 1);
+  assert.deepEqual(status().priorObjections.length, 1);
+  verify();
+  reserve("R1");
+  settle("R1", newSha);
+  review(1, blocker("renamed"));
+  const next = (extra) => correction(["renamed"], { baseline: newSha, ...extra });
+  const recycled = { remedy: "append to  the QUEUE.", cause: "Another explanation" };
+  refuse(/already failed/, () => reserve("W", { correction: next(recycled) }));
+  refuse(/already failed/, () =>
+    reserve("W", { correction: next({ newEvidence: "Probe A loses Q2 on this commit" }) }),
+  );
+  assert.equal(W.corrections, 1);
+  reserve("W", { correction: next({ newEvidence: "The queue was replaced after a restart" }) });
+  assert.equal(W.corrections, 2);
+});
+
+test("a rejected strategy is not new because its task has a new ID", () => {
+  const { s, review, send, assign, reserve, refuse } = board();
+  review(0, blocker("a"));
+  send("propose", {
+    tasks: [...s.tasks.map((t) => t.assignment), assign("W2", 0), assign("other", 0, { scope: "Docs" })],
+  });
+  send("approve", { proposal: s.proposal.key, reason: "owner" });
+  refuse(/Change the failed strategy/, () => reserve("W2", { strategy: "Method 0." }));
+  reserve("other", { strategy: "method 0" });
+  reserve("W2", { strategy: "Rebuild the queue from receipts" });
+});
+
+test("a launch failure keeps the approved correction without another charge", () => {
+  const { W, review, reserve, settle, verify, refuse } = board();
+  review(0, blocker("a"));
+  reserve("W", { correction: correction(["a"]) });
+  settle("W", undefined, "failed");
+  refuse(/only when a blocked task/, () => reserve("W", { correction: correction(["a"]) }));
+  reserve("W");
+  assert.equal(W.corrections, 1);
+  assert.equal(W.remedies.at(-1).attempt, W.attempts.at(-1).key);
+  settle("W", newSha);
+  verify();
+  assert.equal(W.state, "accepted");
+});
+
+test("a finding that does not reproduce goes back to its reviewer, not to another correction", () => {
+  const { W, review, send, work, who, reserve, refuse, status, verify } = board(2);
+  const rejected = review(0, blocker("a"));
+  const dispute = { review: rejected.key, findings: ["a"], proof: "Probe A kept Q2", reason: "ask" };
+  for (const wrong of [{ review: "none" }, { findings: [] }, { findings: ["z"] }, { proof: "" }])
+    refuse(/outstanding rejection/, () => send("dispute", { ...work(), ...dispute, ...wrong }));
+  send("dispute", { ...work(), ...dispute });
+  assert.equal(status().action, "clarify");
+  assert.deepEqual(status().disposition.disputed, ["a"]);
+  assert.deepEqual([W.state, W.rejections, W.corrections], ["blocked", 1, 0]);
+  refuse(/original reviewer's clarification/, () => reserve("W", { correction: correction([]) }));
+  refuse(/original reviewer's clarification/, () =>
+    send("change", { ...work(), commit: newSha, correction: correction(["a"]) }),
+  );
+  refuse(/Outstanding rejection/, () => send("accept", { ...work(), reason: "disputed" }));
+  // The same claim is not an answer. New evidence is, and it is not another rejection.
+  refuse(/Duplicate/, () => review(0, blocker("a")));
+  refuse(/did not reproduce/, () => review(0, blocker("a"), blocker("b")));
+  review(0, blocker("a", { steps: ["Restart first", "Read two questions"], evidence: ["probe B"] }));
+  assert.equal(W.rejections, 1);
+  assert.equal(status().action, "correct");
+  assert.equal(W.reviews.length, 2);
+  const withdrawal = { ...work(), proof: "traced", reason: "wrong" };
+  for (const { key } of [...W.reviews]) {
+    refuse(/original reviewer/, () => send("resolve", { ...withdrawal, review: key, ...who(1) }));
+    send("resolve", { ...withdrawal, review: key, ...who(0) });
+  }
+  assert.equal(status().action, "accept");
+  verify();
+  assert.equal(status().action, "review");
+});
+
+test("a no-edit correction keeps its start and cannot become an uncharged change", () => {
+  const { s, W, review, send, work, reserve, settle, refuse, status } = board(1, { limit: 1 });
+  const { key } = review(0, blocker("a"));
+  reserve("W", { correction: correction(["a"]) });
+  settle("W", sha);
+  assert.deepEqual([W.state, W.corrections, W.attempts.length], ["completed", 1, 2]);
+  send("check", { ...work(), pass: true, proof: "unrelated tests" });
+  refuse(/Outstanding rejection/, () => send("accept", { ...work(), reason: "tests pass" }));
+  refuse(/Correction limit/, () => send("change", { ...work(), commit: newSha }));
+  send("dispute", { ...work(), review: key, findings: ["a"], proof: "No loss", reason: "ask" });
+  assert.equal(status().action, "clarify");
+  // The original reviewer inspected this same commit and can still answer.
+  review(0, blocker("a", { evidence: ["probe B"] }));
+  assert.deepEqual([W.state, W.rejections, W.corrections], ["blocked", 1, 1]);
+  assert.equal(status().action, "limit");
+  send("extend", { targets: [work()], rounds: 0, reason: "none" });
+  assert.equal(integrationStatus(s, "W").action, "limit");
+});
+
+test("missing, failed and unavailable checks stay separate and stay required", () => {
+  const { W, send, work, review, status, refuse, verify } = board();
+  review(0);
+  const absent = { ...work(), unavailable: true, proof: "No simulator on this host" };
+  for (const wrong of [{ pass: true }, { pass: false }, { proof: "" }, { unavailable: "yes" }])
+    refuse(/check evidence/, () => send("check", { ...absent, ...wrong }));
+  send("check", absent);
+  assert.deepEqual([W.state, W.corrections, W.checks.length], ["accepted", 0, 1]);
+  assert.equal(status().disposition.check, "unavailable");
+  assert.equal(status().action, "check");
+  assert.equal(status().ready, false);
+  refuse(/Missing checks/, () => send("accept", { ...work(), reason: "skip it" }));
+  verify();
+  assert.equal(status().ready, true);
+  send("check", { ...work(), pass: false, proof: "Simulator test failed" });
+  send("check", absent);
+  assert.equal(status().disposition.check, "failed");
+  assert.equal(status().action, "correct");
+  send("change", { ...work(), commit: newSha, correction: correction([]) });
+  assert.equal(status().disposition.check, "missing");
+  assert.equal(W.rejections, 0);
+});
+
+test("older boards keep their records, holds and replay, but not their submission shape", () => {
+  const { s, W, send, event, work, who, refuse, status, reserve } = board();
+  // Written the way earlier versions of Core stored them.
+  const legacy = (fields) => {
+    const e = event("review", { ...work(), proof: "old proof " + s.revision, ...fields });
+    W.reviews.push(e);
+    s.history.push({ key: e.key, at: "2026-01-01T00:00:00.000Z", payload: JSON.stringify(e) });
+    s.revision++;
+    return e;
+  };
+  const approved = legacy({ ...who(0), reject: false, findings: [] });
+  assert.equal(status().action, "preflight");
+  assert.equal(apply(s, structuredClone(approved)), false);
+  refuse(/supply a version 1/, () =>
+    send("review", { ...work(), ...who(0), proof: "new", reject: false, findings: [] }),
+  );
+  const rejected = legacy({ reviewer: "advisor", reject: true, findings: ["Long prose: /private/x"] });
+  Object.assign(W, { state: "blocked", rejections: 1, hold: true });
+  assert.equal(status().action, "assess");
+  assert.equal(apply(s, structuredClone(rejected)), false);
+  assert.equal(W.hold, true);
+  W.hold = false;
+  assert.equal(status().action, "correct");
+  assert.deepEqual(status().disposition.blockers, ["unnamed"]);
+  assert.ok(!JSON.stringify(status()).includes("private"));
+  refuse(/Reproduce the problem first/, () => reserve("W"));
+  reserve("W", { correction: correction(rejected.findings) });
+  assert.equal(W.corrections, 1);
+});
+
+test("an older rejection without finding names can be corrected or disputed as a whole", () => {
+  const { W, event, work, send, status, refuse, reserve } = board();
+  const e = event("review", { ...work(), reviewer: "advisor", proof: "bad", reject: true, findings: [] });
+  W.reviews.push({ ...e, key: "old" });
+  W.state = "blocked";
+  assert.equal(status().action, "correct");
+  send("dispute", { ...work(), review: "old", findings: [], proof: "Passes", reason: "ask" });
+  assert.equal(status().action, "clarify");
+  refuse(/clarification/, () => reserve("W", { correction: correction([]) }));
+  send("resolve", { ...work(), review: "old", reviewer: "advisor", proof: "ok", reason: "wrong" });
+  assert.equal(status().action, "accept");
+});
+
+test("pause and halt stay in force through verdicts and disputes", () => {
+  for (const phase of ["pause", "halt"]) {
+    const { s, W, review, send, work, reserve, refuse, status } = board();
+    send(phase, { reason: "owner" });
+    const { key } = review(0, blocker("a"));
+    send("dispute", { ...work(), review: key, findings: ["a"], proof: "Passes", reason: "ask" });
+    assert.equal(s.phase, phase);
+    assert.equal(status().action, "stop");
+    refuse(/suspended/, () => reserve("W", { correction: correction(["a"]) }));
+    refuse(/changed result/, () =>
+      send("change", { ...work(), commit: newSha, correction: correction(["a"]) }),
+    );
+    assert.equal(W.corrections, 0);
+  }
+});
+
+test("the documented examples are accepted by Core and match its status", () => {
+  const guide = readFileSync(new URL("./teamlead-v2/EVENTS.md", import.meta.url), "utf8");
+  const example = (start) =>
+    JSON.parse(guide.split("\n").find((line) => line.startsWith("    " + start)));
+  const documented = example('{"version":1');
+  assert.deepEqual(documented, evidence([blocker()]));
+  const { W, send, work, who, status, reserve } = board();
+  send("review", { ...work(), ...who(0), proof: "probe", ...verdict(...documented.items) });
+  reserve("W", { correction: { ...example('{"baseline"'), baseline: sha } });
+  assert.equal(W.corrections, 1);
+  const waiting = board();
+  waiting.send("review", {
+    ...waiting.work(),
+    ...waiting.who(0),
+    proof: "probe",
+    ...verdict(question("clock-skew"), observation("naming")),
+    reviewEvidence: evidence([question("clock-skew"), observation("naming")], ["browser"]),
+  });
+  const { action, next, disposition } = waiting.status();
+  assert.deepEqual({ action, next, disposition }, example('{"action":"clarify"'));
+  assert.equal(status().action, "reconcile");
+});
+
+test("status exposes identifiers and counts, never evidence text", () => {
+  const { status, send, who, work } = board();
+  const secret = "token=private-value";
+  const item = blocker("race", { observed: secret, evidence: [secret], steps: [secret] });
+  send("review", {
+    ...work(),
+    ...who(0),
+    proof: secret,
+    ...verdict(item, question("Prose with " + secret, secret)),
+    reviewEvidence: evidence([item, question("Prose with " + secret, secret)], [secret]),
+  });
+  const report = status();
+  assert.ok(!JSON.stringify(report).includes(secret));
+  assert.deepEqual(report.disposition.blockers, ["race"]);
+  assert.deepEqual(report.disposition.needsEvidence, ["unnamed"]);
+  assert.equal(report.disposition.checksNotRun, 1);
+});
+
+test("the packaged skill takes one result from evidence request to preflight through its CLI", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "review-policy-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const worker = join(root, "worker");
+  const git = (cwd, ...args) =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  const commit = (cwd, value) => {
+    writeFileSync(join(cwd, "code"), value);
+    git(cwd, "add", "--", "code");
+    git(cwd, "commit", "-qm", value);
+    return git(cwd, "rev-parse", "HEAD");
+  };
+  git(root, "init", "-q", "-b", "main", project);
+  writeFileSync(join(project, ".gitignore"), ".agents/\n.teamlead/\n");
+  git(project, "add", "--", ".gitignore");
+  const base = commit(project, "base");
+  execFileSync(process.execPath, ["install.mjs", project], { stdio: "pipe" });
+  git(root, "clone", "-q", project, worker);
+  const first = commit(worker, "first");
+  const second = commit(worker, "second");
+  const cli = (args, input, refused) => {
+    const run = spawnSync(process.execPath, [".agents/skills/teamlead-v2/tl.mjs", ...args], {
+      cwd: project,
+      input: JSON.stringify(input),
+      encoding: "utf8",
+      env: { ...process.env, T3CODE_THREAD_ID: "lead" },
+    });
+    assert.equal(run.status, refused ? 1 : 0, run.stderr);
+    return refused ? assert.match(run.stderr, refused) : JSON.parse(run.stdout);
+  };
+  let rev = 0;
+  let session;
+  const send = (op, fields, refused) => {
+    const e = { ...bind, op, rev, key: "k" + rev, ...(session && { session }), ...fields };
+    const result = cli(["event"], e, refused);
+    if (!refused) rev = result.revision;
+    return { ...result, key: e.key };
+  };
+  const target = (i) => targetOf(i);
+  send("init", { goal: "trial" });
+  session = cli(["show"]).history[0].at;
+  const tasks = ["W", "R"].map((id, i) => ({
+    id,
+    title: id,
+    role: i ? "review" : "implementation",
+    deps: i ? ["W"] : [],
+    scope: "code",
+    checks: "node --test",
+    base,
+    repository: project,
+    branch: "main",
+    why: "fit",
+    target: target(i),
+  }));
+  const proposal = send("propose", { catalog, tasks }).key;
+  send("approve", { proposal, reason: "owner" });
+  const run = (id, i, sha, extra) => {
+    const { key } = send("reserve", {
+      id, proposal, base, catalog, target: target(i), strategy: "try " + rev, why: "fit", ...extra,
+    });
+    const { clientRequestId } = send("launch", { id, attempt: key, proposal, catalog });
+    const native = {
+      taskId: key + "-task",
+      childThreadId: key + "-thread",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+    };
+    send("reconcile", {
+      id, attempt: key, source: "wake", clientRequestId, native, commit: sha, result: "done",
+    });
+    return key;
+  };
+  const accept = (result) => {
+    send("check", { ...result, pass: true, proof: "node --test" });
+    send("accept", { ...result, reason: "checked" });
+  };
+  const next = () => cli(["integration", "W"]);
+
+  const result = { id: "W", attempt: run("W", 0, first), commit: first };
+  accept(result);
+  const attempt = run("R", 1, first);
+  const from = (key) => ({ reviewer: key + "-thread", reviewerAttempt: key });
+  const bare = { ...result, ...from(attempt), proof: "looks unsafe" };
+  send("review", { ...bare, reject: true, findings: ["might race"] }, /needs clarification/);
+  send("review", { ...bare, reject: false, findings: [] }, /needs clarification/);
+  assert.equal(next().action, "review");
+  send("review", { ...bare, ...verdict(question("race")) });
+  assert.equal(next().action, "clarify");
+  const input = {
+    ...result, workerRepo: worker, integrationRepo: project, expectedHead: base, expectedBranch: "main",
+  };
+  cli(["preflight"], input, /fresh verdict/);
+  cli(["landing-request"], input, /fresh verdict/);
+  send("review", { ...bare, proof: "forced order", ...verdict(blocker("race")) });
+  let state = cli(["show"]).tasks[0];
+  assert.deepEqual([state.state, state.rejections, state.corrections], ["blocked", 1, 0]);
+  const retry = { attempt: result.attempt };
+  send("reserve", {
+    ...retry, id: "W", proposal, base, catalog, target: target(0), strategy: "again", why: "fit",
+  }, /Reproduce the problem first/);
+  const fixed = {
+    id: "W",
+    commit: second,
+    attempt: run("W", 0, second, {
+      ...retry,
+      correction: correction(["race"], { baseline: first }),
+    }),
+  };
+  state = cli(["show"]).tasks[0];
+  assert.deepEqual([state.rejections, state.corrections, state.attempts.length], [1, 1, 2]);
+  accept(fixed);
+  assert.equal(next().action, "review");
+  assert.equal(next().priorObjections.length, 1);
+  const stale = { ...fixed, ...from(attempt), proof: "old inspection", ...verdict() };
+  send("review", stale, /exact result/);
+  const recheck = run("R", 1, second, { attempt });
+  send("review", { ...stale, ...from(recheck), proof: "probe passes" });
+  assert.equal(next().action, "preflight");
+  // The worker checkout holds both commits. Destination history is unchanged by preflight.
+  cli(["preflight"], input, /Stale worker result/);
+  assert.equal(cli(["preflight"], { ...input, ...fixed }).mode, "merge");
+  assert.equal(git(project, "rev-parse", "HEAD"), base);
+});

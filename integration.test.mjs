@@ -134,6 +134,32 @@ test("never trusts a claimed provider, arbitrary reviewer, advisory, lead or sta
   }
 });
 
+test("recorded evidence decides whether a bound verdict supports integration", () => {
+  const items = [{ id: "naming", disposition: "observation", reason: "Preference" }];
+  const evidence = { version: 1, verdict: "approve", items, checksNotRun: [] };
+  const open = [{ id: "race", disposition: "needs-evidence", reason: "No producer named" }];
+  const { board, worker, verdict, status } = fixture();
+  verdict.reviewEvidence = evidence;
+  assert.equal(independentReview(board, verdict), true);
+  assert.equal(status().action, "preflight");
+  worker.clarifications = [
+    { ...verdict, key: "question", rev: 12, reviewEvidence: { ...evidence, verdict: "clarify", items: open } },
+  ];
+  assert.equal(status().action, "clarify");
+  assert.equal(status().ready, false);
+  worker.clarifications = [];
+  for (const wrong of [
+    { ...evidence, verdict: "clarify" },
+    { ...evidence, items: open },
+    { ...evidence, version: 2 },
+    null,
+  ]) {
+    verdict.reviewEvidence = wrong;
+    assert.equal(independentReview(board, verdict), false);
+    assert.equal(status().ready, false);
+  }
+});
+
 test("returning to the old SHA needs new checks and a new review of that result", () => {
   const { worker, verdict, reviewer, status } = fixture();
   worker.attempts[0].resultRev = 13;

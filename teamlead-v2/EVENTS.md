@@ -15,16 +15,63 @@
 - tlv2 controls lists unresolved runs. Pipe {environment,project,lead,session,signals} to tlv2 reconcile for a read-only plan. Signals are native task snapshots. Inspect conflicts separately from missed results. Never infer a stop from silence.
 - After halt, record a standalone cancel event with id, attempt, taskId and status requested before calling task_cancel. Include runId to distinguish repeated legacy IDs. Record a receipt with another cancel event using request equal to the first event key and status acknowledged or cancel_requested. Record a confirmed failure with status failed and reason. Retry only after verifying failure, with the prior request key and reason. Keep ambiguous cancellations occupied.
 - To persist a result send a reconcile event with id, attempt, source (wake, reply or recovery) and native. Include clientRequestId when binding the task for the first time. For a legacy missing identity, supply recovery proof linking the original request. Preserve native taskId, childThreadId or remoteChild, childRunId (null is normal for linked tasks), status, workState, hasPendingChildRuns and hasPendingQuestion. Copy actual options and executed model to actualOptions and executedModel when reported. A terminal result requires result_available and no pending work. For completion include commit and result on the event. Read-only work uses the inspected SHA. For repeated local task IDs on old boards, preserve the complete settled snapshot including childRunId, latestTerminalRunId and latestTerminalStatus. Read the original child thread and provide legacyRun {threadId,runId,status} from its recorded terminal runs for each still-pending ID. Send one reconcile event per run using the same native snapshot and distinct event keys. For the read-only plan attach legacyRun to each matching signal. Use result evidence from that exact run. Never synthesize run IDs or substitute one run's status for another. For a remote terminal result during halt or cancellation, or any remote failure, interruption or cancellation, verify the remote thread independently and include remoteStop {environmentId,threadId,taskId,runId,active:false,queued:false,evidence}. Supply the known runId if available. A local cancellation receipt cannot prove a remote stop.
-- change takes id, attempt and new commit after revision. All evidence below needs id, attempt, exact commit. Use check with pass boolean and proof. Use review with reviewer (independent thread ID), proof, findings (array of stable descriptions), reject boolean. For hold use assess with fresh reviewer, model, proof and hold boolean. Use accept with reason after checks for a local integration decision only. No formal approval or publication.
+- change takes id, attempt and new commit after revision. All evidence below needs id, attempt, exact commit. Use check with pass boolean and proof for a check that ran. For a required check that could not run, omit pass and send unavailable true with the reason in proof. Use review as described under Review verdicts. On a blocked result, change also needs correction as described under Corrections. For hold use assess with fresh reviewer, model, proof and hold boolean. Use accept with reason after checks for a local integration decision only. No formal approval or publication.
 - permission takes limit (integer, "unlimited", null to revoke) and reason. extend takes targets array of {id,attempt} for blocked tasks only, rounds (integer or "unlimited") and reason. Use only with actual authority. Record revocation immediately.
 - pause, halt, resume, note and close take reason with decision or next action. Use note for handoffs and reviewer IDs. Show readable board with tlv2 board.
 - tlv2 memory read topics/name.md returns revision. Pipe complete replacement text to tlv2 memory preview PATH REV then write instead of preview after inspection. Use new as revision for absent files. Pipe only generated digest body to tlv2 memory digest sessions/YYYY-MM-DD-unique.md REV. Never change old sessions. Use a single designated writer. Merge conflicts from a new read. Keep V1 layout, avoid automatic migration. No secrets.
-- A permission increase is a ceiling. For already blocked work apply extend separately to the exact authorized targets. A scoped extension ends on acceptance. No later positive review erases an objection. Use resolve with id, attempt, commit, review (event key), original reviewer, proof and reason only for a verified withdrawal. A fix needs a changed commit and new checks.
+- A permission increase is a ceiling. For already blocked work apply extend separately to the exact authorized targets. A scoped extension ends on acceptance. No later positive review erases an objection. Use resolve with id, attempt, commit, review (event key), original reviewer, proof and reason only for a verified withdrawal. It withdraws that whole review event. A fix needs a changed commit and new checks.
 - On remote dispatch set host to the destination environment ID and observe with taskId and remoteChild {environmentId,threadId}. If a reservation never dispatched, cancel it with state cancelled and a reason documenting confirmation. A lost reply is unknown until proven otherwise.
 
 ## Independent review and integration
 
-Plan a review task that depends on the implementation. Reserve each with a live catalog including driverKind. An implementation needs a passing check and local acceptance to unlock its reviewer. Reconcile the reviewer's inspected SHA as its completed commit. For a clean verdict, record a review on the implementation with its id, attempt and commit, the review thread in reviewer, the review reservation key in reviewerAttempt, reject false, findings [] and proof. Core checks the exact result, dependency pins, separate child identities and different provider instances and drivers. Unbound advisory comments and older reviews cannot authorize preflight.
+Plan a review task that depends on the implementation. Reserve each with a live catalog including driverKind. An implementation needs a passing check and local acceptance to unlock its reviewer. Reconcile the reviewer's inspected SHA as its completed commit. Record each verdict on the implementation as described below. Core checks the exact result, dependency pins, separate child identities and different provider instances and drivers for every verdict, including rejections. Record advisory comments and lead inspections with note or check. They cannot approve, reject or escalate.
+
+### Review verdicts
+
+Send review with the implementation's id, attempt and commit, the review thread in reviewer, the review reservation key in reviewerAttempt, proof, reject, findings and reviewEvidence. The reviewer supplies only reviewEvidence. The lead supplies the other fields from the board. Do not repeat them inside the evidence.
+
+    {"version":1,"verdict":"block","items":[{"id":"lost-question","disposition":"blocker","actor":"lead","entryPoint":"tl reconcile","source":"native task_status","steps":["Read two pending questions in order"],"impact":"Second request is lost","expected":"Q2 visible","observed":"Q2 absent","method":"controlled","runs":1,"failures":1,"control":"Q2 delivered after receipt stays visible","evidence":["local probe A"]}],"checksNotRun":[]}
+
+| Verdict | Items | reject | findings |
+| --- | --- | --- | --- |
+| block | At least one blocker | true | Every blocker ID, once |
+| clarify | No blocker, at least one needs-evidence | false | [] |
+| approve | Observations or none | false | [] |
+
+- Give every item a unique stable id. Reuse the id when the same cause appears again.
+- A blocker needs every field in the example. Use local evidence references. Use method deterministic when every run fails, controlled for a forced valid order of events, and repeated for at least two observed failures. A single failure among passing runs is not a blocker.
+- An observation or needs-evidence item needs id, disposition and reason. It can include runs and failures.
+- List required checks the reviewer could not run in checksNotRun. This does not replace the lead's own check events.
+
+Core refuses missing or contradictory evidence and leaves the board unchanged. That includes the older form without reviewEvidence. Existing records without it keep their earlier meaning, and existing holds remain.
+
+A clarify verdict is stored under clarifications. It holds acceptance, preflight and landing for that commit. It adds no rejection, correction or escalation count. It closes when the same reviewer approves in a fresh verdict, or when a later bound verdict lists the same id as a blocker or an observation. Another reviewer's general approval does not close it. A needs-evidence item recorded beside a blocker holds the result in the same way after the blocker is withdrawn.
+
+The fourth rejection, or four distinct confirmed blockers on one commit, sets the assessment hold. Observations, evidence requests, withdrawn findings, repeated IDs and duplicate deliveries do not count toward the four blockers. A withdrawn rejection still counts as a rejection.
+
+An older review assignment without an approved driverKind cannot submit a formal verdict. Propose a new review assignment for it.
+
+### Corrections
+
+To reserve a blocked implementation again, or to send change for it, include correction:
+
+    {"baseline":"FULL_BLOCKED_SHA","findings":["lost-question"],"cause":"Receipt overwrites the queue","remedy":"Append to the queue","reproduction":"Probe A loses Q2 on this commit, 1 of 1","control":"One question still arrives"}
+
+- baseline is the exact blocked commit on which the problem was reproduced.
+- findings lists every outstanding finding that reproduces. Use [] when only a failed check or an assessment blocks the task.
+- A remedy that already failed on this task is refused, also under a different finding ID. For another task on the board, the cause must match too. Supply newEvidence only for facts that were not available then. Core ignores case, spacing and punctuation in this comparison. It cannot recognize a paraphrase.
+- A new task ID with the scope, base and strategy of a blocked implementation is refused.
+- Each accepted correction uses one round when it is reserved or changed, even if the worker makes no edit. After a failed or cancelled launch, reserve without correction. The previous one carries over without another charge.
+
+When a finding does not reproduce, send dispute with id, attempt, commit, review (the rejection's event key), findings (the IDs that did not reproduce), proof (steps, counts and result) and reason. It changes no count and withdraws nothing. While every outstanding finding is disputed, Core refuses a correction. The original reviewer either withdraws through resolve, or sends a fresh block verdict for the same id with new evidence. That verdict is not counted as another rejection. Withdraw each of its review events separately if it later withdraws the finding.
+
+### Status
+
+`tlv2 integration ID` returns action, next and disposition. disposition has status (approved, rejected, needs-evidence or none), blockers, disputed, needsEvidence, observations, check (passed, failed, unavailable or missing) and the number of checksNotRun. An ID longer than 80 characters or containing spaces is shown as unnamed. Evidence text, proof and paths stay on the board. For example:
+
+    {"action":"clarify","next":"Obtain the missing evidence from the reviewer and record a fresh verdict. This is not an approval or a rejection. Make no correction or launch for it.","disposition":{"status":"needs-evidence","blockers":[],"disputed":[],"needsEvidence":["clock-skew"],"observations":["naming"],"check":"passed","checksNotRun":1}}
+
+### Integration checks
 
 Run `tlv2 integration ID` to see the next action, outstanding objections and remaining corrections. Omit ID to inspect all tasks. After a change, repeat the checks and obtain fresh review. For a retry, reconcile first and check `tlv2 ready`. A blocked task's allowance still applies.
 
