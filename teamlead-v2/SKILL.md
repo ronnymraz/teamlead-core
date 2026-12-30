@@ -31,6 +31,12 @@ Record propose, then show the owner the proposal key and revision, goal, checkou
 
 When the owner sets a launch deadline or launch allowance, include the exact UTC deadline or session-wide claim count in proposal limits. Display them and bind the decision to both digests as described in EVENTS.md. Check time and remaining allowance again before each dispatch. Count same-thread follow-ups separately against any total start cap. Never infer provider quota or monetary cost from remaining seats.
 
+## Run independent work in parallel
+
+Prioritize parallel work when planning and whenever a worker finishes or a blocker appears. Check the whole approved queue. Start each independent assignment as soon as its inputs, permissions, file ownership and available capacity allow. Reserve and launch one at a time against the latest board. Workers can run together. Start a review as soon as its own result passes local checks, even while unrelated work continues.
+
+For each dependency, name the specific result or shared resource the next task needs. A review of one change should not delay unrelated fixes. If approval is the only thing holding up independent work, bring those decisions to the owner together as soon as they are ready. Explain what can proceed now and what must wait. Never use spare capacity to repeat an unapproved attempt or duplicate work.
+
 ## Write updates for the person following the work
 
 Write dashboard summaries, task results and chat updates in plain English. Start with what changed for the user. If work is waiting, say why, who acts next and what they will do. If the user needs to decide, ask one specific question and explain the effect of each choice. Say “No action needed” only when the current evidence supports it. A blocked task alone does not mean the user needs to act.
