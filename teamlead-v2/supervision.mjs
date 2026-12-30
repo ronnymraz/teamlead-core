@@ -1,4 +1,5 @@
 import { lstatSync } from "node:fs";
+import { budgetFields } from "./budget.mjs";
 import { atomic, privateText, safe } from "./files.mjs";
 import { hostEpoch } from "./claims.mjs";
 import { controlStatus } from "./controls.mjs";
@@ -70,6 +71,12 @@ export function refreshSupervision(p, boards = sessions(p.root, undefined, () =>
         } catch {
           // An incomplete historical attempt must not suppress the base summary.
         }
+        Object.assign(summary, budgetFields(state, now));
+        if (summary.budget && Buffer.byteLength(encode(capturedAt)) > 4096) {
+          delete summary.budget;
+          summary.budgetUnavailable = true;
+        }
+        if (Buffer.byteLength(encode(capturedAt)) > 4096) delete summary.budgetUnavailable;
         if (before && before === encode(JSON.parse(before).capturedAt)) continue;
         const next = encode(capturedAt);
         if (Buffer.byteLength(next) <= 4096) atomic(file, before, next);

@@ -96,6 +96,8 @@ After integration send a `delivery` event with id, attempt, commit (the worker S
 
 ## Session reports
 
+- In the owning thread, pipe `{snapshot, resources}` to `tlv2 handoff --stdin` to compare native signals and current availability with the saved session. Use the same snapshot as `reconcile` and resources as `ready --stdin`. The report does not record observations or authorize a launch.
+
 - `tlv2 handoff` reads the local board, checkout and project memory. Resolve live IDs through T3. A different HEAD needs a fresh check. A matching HEAD cannot prove the worktree or an external worker is unchanged.
 - `tlv2 memory health` shows all findings with paths. Handoff includes the first eight. These are prompts to verify, never approval to change memory.
 - `tlv2 handoff digest` prints a Markdown starting point for the owning thread. It does not save. Keep the generated Git HEAD, Binding and Session lines inside the digest. Use a distinct path per binding and session, even on the same day. Include the actual integration repository and commit separately if work landed elsewhere. Add a concise handoff and write the complete body through `tlv2 memory digest sessions/YYYY-MM-DD-HHMMSS-unique.md REV` for the current local day. Use the same path for updates that day. Inspect the old body first. On a new day use a new file. Both YYYYMMDD and YYYY-MM-DD historical names are read-only.

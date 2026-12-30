@@ -138,6 +138,17 @@ export function budgetSummary(s, now) {
   }
 }
 
+// Distinguish a team without limits from one whose approval cannot be verified.
+export function budgetFields(state, now) {
+  const budget = budgetSummary(state, now);
+  if (budget) return { budget };
+  const proposal = state.proposal;
+  return state.budget !== undefined ||
+    (proposal?.status === "approved" && (proposal.limits || proposal.limitsDigest))
+    ? { budgetUnavailable: true }
+    : {};
+}
+
 export function assertLaunchBudget(s, attempt) {
   const budget = snapshot(s, Date.now());
   if (!budget) return;

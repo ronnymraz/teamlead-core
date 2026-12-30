@@ -5,7 +5,7 @@ import { devNull, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
-test("a single approved claim respects the project seat limit and survives recovery", (t) => {
+test("a single allowed launch agrees across readiness, recovery and the dashboard snapshot", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "tl-supervision-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const env = {
@@ -79,7 +79,21 @@ test("a single approved claim respects the project seat limit and survives recov
   assert.deepEqual(status.ready, []);
   assert.equal(status.budget.launchesRemaining, 0);
   assert.equal(status.budget.launchesUsed, 1);
+  const summary = JSON.parse(readFileSync(join(cwd, ".teamlead/v2/supervision.json"), "utf8"));
+  assert.equal(summary.revision, rev);
+  assert.equal(summary.session, binding.session);
+  assert.equal(summary.budget.launchesRemaining, 0);
+  assert.equal(summary.budget.launchesUsed, 1);
+  assert.equal(summary.budget.cost, null);
+  assert.ok(Buffer.byteLength(JSON.stringify(summary) + "\n") <= 4096);
   const handoff = call(["handoff"]);
+  assert.deepEqual(handoff.budget, summary.budget);
+  const live = call(["handoff", "--stdin"], {
+    resources: { catalog }, snapshot: { ...binding, signals: [] },
+  });
+  assert.deepEqual(live.recovery.eligible, []);
+  assert.deepEqual(live.budget, summary.budget);
+  assert.equal(summary.recovery.unknown, 1);
   assert.equal(handoff.reconcile.length, 1);
   assert.equal(handoff.reconcile[0].id, "a");
   const file = join(cwd, ".teamlead/v2/board.json");
@@ -88,4 +102,8 @@ test("a single approved claim respects the project seat limit and survives recov
   writeFileSync(file, JSON.stringify(damaged));
   event("pause", "stop", { reason: "fixture" });
   assert.match(board(), /Approved limits unavailable/);
+  const paused = JSON.parse(readFileSync(join(cwd, ".teamlead/v2/supervision.json"), "utf8"));
+  assert.equal(paused.budget, undefined);
+  assert.equal(paused.budgetUnavailable, true);
+  assert.equal(call(["handoff"]).budgetUnavailable, true);
 });

@@ -1,4 +1,4 @@
-import { budgetSummary } from "./budget.mjs";
+import { budgetFields } from "./budget.mjs";
 import { land, landingRequest } from "./landing.mjs";
 import { refreshSupervision, incidentSession, recoveryOptions } from "./supervision.mjs";
 import { memoryCommand } from "./memory.mjs";
@@ -40,7 +40,7 @@ function board(s) {
     "",
     "Lead " + s.lead + " in " + s.project + " on " + s.environment,
   ];
-  const budget = budgetSummary(s, Date.now());
+  const { budget, budgetUnavailable } = budgetFields(s, Date.now());
   if (budget) {
     const { deadline, expired, launchesUsed, launchesReserved, launchesRemaining } = budget;
     out.push(
@@ -50,10 +50,7 @@ function board(s) {
     );
     if (deadline) out.push("Launch deadline: " + deadline + (expired ? " (expired)" : ""));
     out.push("Provider quota and cost unknown");
-  } else if (
-    s.budget !== undefined ||
-    (s.proposal?.status === "approved" && (s.proposal.limits || s.proposal.limitsDigest))
-  ) {
+  } else if (budgetUnavailable) {
     out.push("", "Approved limits unavailable. Verify the decision before dispatch.");
   }
   if (s.proposal) {
@@ -286,7 +283,12 @@ function run() {
       );
     }
     if (cmd === "delivery") return state ? deliveryReport(state) : { tasks: [] };
-    if (cmd === "handoff") return sessionReport(p, state ?? null, thread, sub);
+    if (cmd === "handoff") {
+      if (sub !== "--stdin") return sessionReport(p, state ?? null, thread, sub);
+      check(state && state.lead === thread, "Use the owning thread for a live handoff");
+      const { snapshot, resources } = JSON.parse(stdin());
+      return sessionReport(p, state, thread, undefined, { snapshot, resources });
+    }
     if (cmd === "show") return state ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
