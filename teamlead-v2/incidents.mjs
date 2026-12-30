@@ -566,39 +566,54 @@ function provenRules(group) {
   return rules;
 }
 
-// Keep the paths where this rule passed after every failure that reaches them. When one
-// provider still fails, the others keep separate scopes instead of a shared one.
-function provenScopes(group, proof, order) {
+// The provider a lesson from this proof would name. Checks from several providers, or from
+// none that was recorded, publish a lesson for every provider.
+function provenProvider(proof) {
   const providers = [...new Set(proof.map(({ row }) => row.provider).filter(Boolean))];
-  const scoped = { provider: providers.length === 1 ? providers[0] : undefined };
+  return { providers, provider: providers.length === 1 ? providers[0] : undefined };
+}
+
+// Keep the paths where this rule passed after every failure that reaches them. When one
+// provider still fails, the others keep separate scopes instead of a shared one. Dropping a
+// path can remove the only proof from a provider and widen the scope, so the remaining
+// paths are checked again until the scope that would be published holds everywhere.
+function provenScopes(group, proof, order) {
   const at = (row) => order.get(row.id);
-  const retested = (failed, area) =>
+  const retested = (failed, area, scoped) =>
     proof.some(
       ({ row, path }) =>
         within(area, path) &&
         compatible(row, failed) &&
+        compatible(row, scoped) &&
         (at(row) > at(failed) ||
           (at(row) === at(failed) && failed.verification?.result !== "failed")),
     );
-  const holds = (path) =>
+  const holds = (path, scoped) =>
     !group.some(
       (row) =>
         !row.covered &&
         compatible(row, scoped) &&
         row.paths.some((other) => {
           const area = within(other, path) ? other : within(path, other) ? path : null;
-          return area !== null && !retested(row, area);
+          return area !== null && !retested(row, area, scoped);
         }),
     );
-  const kept = proof.filter(({ path }) => holds(path));
-  if (kept.length === proof.length || providers.length < 2) return kept.length ? [kept] : [];
-  return providers.flatMap((provider) =>
-    provenScopes(
-      group,
-      proof.filter(({ row }) => compatible(row, { provider })),
-      order,
-    ),
-  );
+  // Several providers can be reduced to the same shared scope. Offer it once.
+  const scopes = new Map();
+  function settle(entries) {
+    const { providers, provider } = provenProvider(entries);
+    const kept = entries.filter(({ path }) => holds(path, { provider }));
+    if (kept.length === entries.length)
+      scopes.set(provider, new Set([...(scopes.get(provider) ?? []), ...kept]));
+    else if (providers.length < 2) settle(kept);
+    else
+      for (const provider of providers)
+        settle(entries.filter(({ row }) => compatible(row, { provider })));
+  }
+  settle(proof);
+  return [...scopes.values()]
+    .map((kept) => proof.filter((entry) => kept.has(entry)))
+    .filter((kept) => kept.length);
 }
 
 // Turn reviewed failures into lesson text for a person to judge. Nothing here is
@@ -653,7 +668,7 @@ export function lessonCandidates(rows, attemptOf = () => undefined) {
         });
       for (const kept of scopes) {
         const backing = [...new Set(kept.map(({ row }) => row))];
-        const providers = new Set(backing.map((row) => row.provider).filter(Boolean));
+        const { provider } = provenProvider(kept);
         const evidence = backing.reduce((a, b) => (order.get(b.id) > order.get(a.id) ? b : a));
         const shared = {
           key,
@@ -661,7 +676,7 @@ export function lessonCandidates(rows, attemptOf = () => undefined) {
             taskType,
             version,
             paths: [...new Set(kept.map(({ path }) => path))].sort(),
-            ...(providers.size === 1 && { provider: [...providers][0] }),
+            ...(provider && { provider }),
           },
           evidence: evidenceFor(evidence.id),
           caseIds: [...new Set(backing.flatMap((row) => row.caseIds))].sort(),

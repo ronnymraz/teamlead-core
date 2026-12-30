@@ -994,6 +994,7 @@ test("the CLI derives reviewable lessons and model history from a completed assi
     reject: false,
     findings: [],
     proof: "private proof",
+    reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
   });
   assert.equal(reason(), undefined);
   const row = run(["memory", "incident", "record"], incident);
@@ -1693,6 +1694,91 @@ test("a failed rule or path stays out until its own later check passes", (t) => 
     ],
   ])
     assert.deepEqual(learnFrom(fixture(t), steps).offers, expected);
+});
+
+test("a path stays out when a later failure removes the provider that narrowed its lesson", (t) => {
+  const any = { provider: undefined };
+  const claude = { provider: "claudeAgent" };
+  const codex = { provider: "codex" };
+  const gemini = { provider: "gemini" };
+  const on = (format, by) => ({ paths: ["src/" + format], ...by });
+  const start = [
+    [on("csv", any), "passed"],
+    [on("csv", claude), "failed"],
+    [on("json", codex), "passed"],
+  ];
+  const drop = [on("json", codex), "failed"];
+  const keep = (paths, provider) => [correction.lesson, paths, provider, "needs-review"];
+  const all = ["claudeAgent", "codex", "gemini"];
+  for (const [steps, expected, readers] of [
+    // While the provider still has proof, its own scope can keep every path.
+    [
+      [...start, [on("xml", any), "passed"]],
+      [keep("src/csv,src/json,src/xml", "codex")],
+      { csv: ["codex"], json: ["codex"], xml: ["codex"] },
+    ],
+    [[...start, drop], [], {}],
+    // The remaining proof names no provider, so the failure on one of them applies again.
+    [[...start, drop, [on("xml", any), "passed"]], [keep("src/xml", "any")], { xml: all }],
+    // Another provider keeps its narrower scope. The removed one must not leave a shared scope.
+    [
+      [...start, drop, [on("xml", gemini), "passed"]],
+      [keep("src/csv,src/xml", "gemini")],
+      { csv: ["gemini"], xml: ["gemini"] },
+    ],
+    [
+      [...start, drop, [on("xml", any), "passed"], [on("yaml", gemini), "passed"]],
+      [keep("src/xml", "any"), keep("src/csv,src/xml,src/yaml", "gemini")],
+      { csv: ["gemini"], xml: all, yaml: ["gemini"] },
+    ],
+    // Two removed providers offer the same shared scope once.
+    [
+      [
+        ...start,
+        [on("yaml", gemini), "passed"],
+        drop,
+        [on("yaml", gemini), "failed"],
+        [on("xml", any), "passed"],
+      ],
+      [keep("src/xml", "any")],
+      { xml: all },
+    ],
+    // A later pass for the failed provider restores the path, also in the shared scope.
+    [
+      [...start, drop, [on("xml", any), "passed"], [on("csv", claude), "passed"]],
+      [keep("src/csv,src/xml", "claudeAgent"), keep("src/csv,src/xml", "any")],
+      { csv: all, xml: all },
+    ],
+    [
+      [...start, drop, [on("xml", any), "passed"], [on("csv", any), "passed"]],
+      [keep("src/csv,src/xml", "any")],
+      { csv: all, xml: all },
+    ],
+    // A pass for a different provider does not answer the failure.
+    [
+      [...start, drop, [on("xml", any), "passed"], [on("csv", gemini), "passed"]],
+      [keep("src/xml", "any"), keep("src/csv,src/xml", "gemini")],
+      { csv: ["gemini"], xml: all },
+    ],
+  ]) {
+    const tools = fixture(t);
+    const { offers } = learnFrom(tools, steps);
+    const sorted = (rows) => rows.toSorted((a, b) => (a.join() < b.join() ? -1 : 1));
+    assert.deepEqual(sorted(offers), sorted(expected));
+    // A published shared lesson also answers a narrower candidate, so list them again.
+    const next = () => tools.command("candidates").candidates[0];
+    for (let item = next(), index = 0; item; item = next(), index++)
+      tools.command("promote", { ...topic, path: "topics/" + index + ".md", id: item.id });
+    for (const format of ["csv", "json", "xml", "yaml"])
+      for (const provider of all) {
+        const { lessons } = tools.command("brief", { ...query, ...on(format, { provider }) });
+        assert.equal(
+          lessons.length > 0,
+          !!readers[format]?.includes(provider),
+          [format, provider, ...expected.flat()].join(" "),
+        );
+      }
+  }
 });
 
 test("a reviewer settles a lesson held by an unproven statement", (t) => {
