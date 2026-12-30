@@ -48,6 +48,10 @@ const verdict = (...findings) => ({
 const fix = (findings = [], baseline = sha) => ({
   baseline,
   findings,
+  priorities: findings.map((id) => ({
+    id, exposure: "routine", severity: "material", recovery: "none",
+    benefit: "substantial", approach: "distinct", reason: "The export omits a selected row.",
+  })),
   cause: "The loop stops early",
   remedy: "Read every row",
   reproduction: "The two row export fails on this commit",

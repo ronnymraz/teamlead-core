@@ -11,6 +11,7 @@ import { independentReview, integrationStatus, preflight } from "./integration.m
 import { controlStatus, recoveryPlan } from "./controls.mjs";
 import { hostStatus, updateHost } from "./claims.mjs";
 import { reviewBrief, workerBrief } from "./review-brief.mjs";
+import { triageReview } from "./review-policy.mjs";
 import { selectCases } from "./cases.mjs";
 import { assertAvailable } from "./selection.mjs";
 import { assertBudget, assertDispatch, reserve, readiness } from "./scheduling.mjs";
@@ -185,7 +186,12 @@ function run() {
   }
   const [cmd = "show", sub, path, expected] = args;
   const thread = process.env.T3CODE_THREAD_ID;
+  const stdin = () => fs.readFileSync(0, "utf8");
   if (cmd === "recover") return thread ? restoreAt(process.cwd(), thread, id) : "";
+  if (cmd === "triage") {
+    check(args.length === 1, "Use triage with reviewEvidence and priorities on stdin");
+    return triageReview(JSON.parse(stdin()));
+  }
   if (cmd === "brief") {
     check(args.length === 2 && (sub === "review" || sub === "worker"), "Use brief review or brief worker");
     return sub === "review" ? reviewBrief() : workerBrief();
@@ -205,7 +211,6 @@ function run() {
       );
     };
   };
-  const stdin = () => fs.readFileSync(0, "utf8");
   if (cmd === "cases") {
     const { matches, projectCaseIds } = JSON.parse(stdin());
     return selectCases(matches, projectCaseIds);
@@ -292,7 +297,7 @@ function run() {
     if (cmd === "show") return state ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
-      "Use sessions, show, board, controls, reconcile, host, cases, brief, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
+      "Use sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
     );
   }
   const data = JSON.parse(sub ?? stdin());

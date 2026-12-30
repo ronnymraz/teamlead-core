@@ -95,6 +95,19 @@ If Core refuses a verdict, nothing was recorded. Do not edit the reviewer's clai
 
 Record a required check as passed, failed or unavailable. Leave it unrecorded if nobody ran it, and report it as missing. An unavailable check is not a failure and does not count as a pass. This also applies to a review's own checks: record the result on the review task before relying on its approval. A failed or unavailable check of one review holds the result even when another reviewer approves, until that review records a pass on the same commit. No verdict replaces a required check.
 
+## Decide whether another correction is worthwhile
+
+Run `tlv2 triage` before proposing, extending or starting a correction for review findings. Use the original report and your own verified priorities as described in EVENTS.md. For older boards retrieve the report for that exact commit and reviewer. If it is missing, investigate before spending a round. Keep the reviewer's verdict unchanged.
+
+For each confirmed problem, explain who could hit it in normal use, how serious the consequences are, whether recovery works for that actor, what a fix would improve and what makes another attempt worthwhile. Check the actual dashboard, chat or MCP path and the closest control. A lab result of three failures in three runs says nothing about how often people enter that path. Describe the prerequisites and any uncertainty. A rare risk of serious harm still matters.
+
+- **Fix now** when a distinct approach offers material benefit or prevents serious harm. Verify the remaining checks, approvals and assessment requirements first.
+- **Defer** when the benefit is limited. Save the workaround, remaining risk and a concrete reason to revisit it. Stop requesting extra rounds for this item.
+- **Investigate** when evidence is missing or the approach would repeat a failure. Name the smallest check that would change the decision. Do it locally when possible.
+- **Dismiss** an observation that warrants no correction. Keep the evidence and explain why.
+
+Record the decision and reason per finding in the handoff. Explain the next action in plain language. Continue independent eligible work. A priority decision never approves work, removes an objection, substitutes for a required check or grants another attempt. Keep a rejected result held until the original objection is resolved through the review process. If priorities differ on a blocked result, report the conflict before any combined correction.
+
 ## Corrections
 
 Before issuing a correction, reproduce each finding or failed check on the blocked commit. Compare its cause and proposed remedy with earlier corrections on the board, including those under other finding or task IDs. Do not issue the same failed remedy again unless new evidence explains why it would work now. Core compares wording only, so judge reworded remedies yourself. Reserve one scoped strategy with its control. A used correction stays used, and an exhausted limit is never permission to continue.

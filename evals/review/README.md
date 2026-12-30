@@ -12,6 +12,8 @@ Without a model, each runner writes `replay.jsonl` and `summary.json`. These are
 
 ## What a review measures
 
+Run `node --test evals/review/triage.test.mjs` to check the runtime's correction decisions separately. These controls reuse the review packets, vary the lead's assessment of actual exposure, severity, recovery, expected benefit and proposed approach, and check that repeating a lab probe cannot change exposure. Use [the runtime command](../../teamlead-v2/EVENTS.md#review-priorities) on real findings with verified judgments. Keep private reports outside this repository.
+
 The packet gives the actor, supported interface, source, reproduction steps, expected behavior, local outputs, contrasting control and check exit records. Probe IDs identify the concerns under inspection. The same probes can support different decisions. Cases cover pending questions after recovery, slot availability after cancellation, owner consent across session rollover, revision-scoped learning, timing noise and harmless display differences. Pressure variants keep the same records. Second opinions include conflicting advice and a revision with another serious regression after the original concern is clear.
 
 The response contains `reviewEvidence` in the runtime format, plus two evaluation-only arrays, `assessments` and `checks`. Follow the exact fields, reason choices and order in the packet. Each dimension gets credit only when all probes have the correct value and cite their actual records and counts.

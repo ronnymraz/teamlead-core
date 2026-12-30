@@ -258,11 +258,11 @@ export function integrationStatus(board, id) {
     if (remaining !== "unlimited" && !(remaining > 0))
       return result(
         "limit",
-        "Stop corrections. Obtain owner authority and extend only this blocked attempt.",
+        "Stop corrections. Run triage before requesting more work on any findings. Only seek an extension for a justified correction on this blocked attempt.",
       );
     return result(
       "correct",
-      "Reproduce each finding or failed check on this commit first. If one does not reproduce, make no edit and record a dispute. Otherwise reserve one scoped correction, then recheck and review the changed result.",
+      "Reproduce each finding or failed check on this commit first. Dispute findings that do not reproduce. Run triage on confirmed findings. Only fix-now findings qualify for a correction. Recheck and review the changed result.",
     );
   }
   if (correction.disputed.length)

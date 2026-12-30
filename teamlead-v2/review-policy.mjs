@@ -124,6 +124,66 @@ const ids = (e, ...dispositions) =>
     .filter((item) => dispositions.includes(item.disposition))
     .map((item) => item.id);
 
+// These are lead judgments about the supported workflow. Probe counts establish
+// reproducibility but cannot estimate how frequently users encounter the inputs.
+const dimensions = {
+  exposure: ["routine", "conditional", "exceptional", "unknown"],
+  severity: ["severe", "material", "minor", "unknown"],
+  recovery: ["automatic", "practical", "difficult", "none", "unknown"],
+  benefit: ["substantial", "modest", "unknown"],
+  approach: ["distinct", "repeat", "uncertain"],
+};
+
+function priorityDecision({ exposure, severity, recovery, benefit, approach }) {
+  if (approach !== "distinct")
+    return ["investigate", "Identify a different remedy or new evidence before another attempt."];
+  if (severity === "severe")
+    return ["fix-now", "Prevent serious harm even if the triggering conditions are rare."];
+  if (severity === "unknown" || benefit === "unknown")
+    return ["investigate", "Establish the impact and what another correction would improve."];
+  if (severity === "minor" || recovery === "automatic")
+    return ["defer", "Revisit if the remaining impact becomes material."];
+  if (exposure === "unknown" || recovery === "unknown")
+    return ["investigate", "Check the real entry path and whether users can recover."];
+  if (benefit === "modest" || (exposure === "exceptional" && recovery === "practical"))
+    return ["defer", "Record the workaround and the conditions for reconsidering the fix."];
+  return ["fix-now", "The change materially improves a supported workflow."];
+}
+
+function evaluatePriorities(findings, priorities) {
+  check(
+    Array.isArray(priorities) && priorities.length === findings.length,
+    "supply one priority for each confirmed finding",
+  );
+  const pending = new Set(findings);
+  return [...priorities].map((p) => {
+    check(record(p) && pending.delete(p.id), "unknown or duplicate priority ID");
+    for (const [field, values] of Object.entries(dimensions))
+      check(values.includes(p[field]), p.id + " needs " + field + " from " + values.join(", "));
+    check(stated(p.reason), p.id + " needs an evidence-based priority reason");
+    const [decision, next] = priorityDecision(p);
+    return { id: p.id, decision, next };
+  });
+}
+
+// Read-only advice. A decision cannot resolve a review or authorize a start.
+export function triageReview({ reviewEvidence, priorities = [] }) {
+  const { items } = validateReviewEvidence(reviewEvidence);
+  const blockers = items.filter((i) => i.disposition === "blocker").map((i) => i.id);
+  const decisions = evaluatePriorities(blockers, priorities);
+  for (const { id, disposition } of items) {
+    if (disposition === "needs-evidence")
+      decisions.push({ id, decision: "investigate", next: "Obtain the missing evidence." });
+    if (disposition === "observation")
+      decisions.push({
+        id,
+        decision: "dismiss",
+        next: "Keep the observation without starting work.",
+      });
+  }
+  return { decisions };
+}
+
 // The outer event repeats the decision for older readers. It must agree with the evidence.
 export function validateVerdict(e) {
   const { verdict } = validateReviewEvidence(e.reviewEvidence);
@@ -337,6 +397,9 @@ export function validateCorrection(board, t, correction, checkFailed) {
     "correction.findings must list every outstanding reproduced finding: " +
       (findings.join(", ") || "none"),
   );
+  const { priorities = [] } = correction;
+  for (const { id, decision, next } of evaluatePriorities(findings, priorities))
+    need(decision === "fix-now", id + ": " + decision + ". " + next);
   const failed = failedRemedies(board, t);
   const repeat = failed.find(
     (r) =>
@@ -358,6 +421,7 @@ export function validateCorrection(board, t, correction, checkFailed) {
   return {
     baseline,
     findings: [...findings],
+    ...(priorities.length && { priorities: structuredClone(priorities) }),
     cause,
     remedy,
     reproduction,

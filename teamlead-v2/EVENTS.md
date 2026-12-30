@@ -64,14 +64,29 @@ The fourth rejection, or four distinct confirmed blockers on one commit, sets th
 
 An older review assignment without an approved driverKind cannot submit a formal verdict, even if its reservation has a driverKind. Propose a new review assignment for it. Verdicts it recorded before the upgrade keep their meaning, and its reviewer can still withdraw a rejection.
 
+### Review priorities
+
+Run `tlv2 triage` with JSON on stdin containing the original `reviewEvidence` and a `priorities` array. It reads no board and writes no events. Supply one entry per blocker ID. Use the fields in the correction example below. Explain the evidence for your choices in `reason`. The lead makes these judgments from the actual workflow. Run counts alone never set exposure.
+
+| Field | Values and meaning |
+| --- | --- |
+| exposure | routine for everyday use, conditional for a supported subset, exceptional for unusual prerequisites, or unknown |
+| severity | severe for serious harm such as lost data or unauthorized actions, material for missed or misleading work, minor for limited inconvenience, or unknown |
+| recovery | automatic when the problem resolves without intervention, practical for a verified usable workaround, difficult, none or unknown |
+| benefit | substantial when a correction materially improves the outcome, modest or unknown |
+| approach | distinct for a credible new remedy or fresh evidence, repeat for an unchanged failed approach, uncertain when the next step needs proof |
+
+The command returns a decision and next step for each item. Observations yield `dismiss` and missing evidence yields `investigate`. A repeated or uncertain approach needs investigation. For a credible approach, severe harm warrants `fix-now` even with exceptional exposure. Unknown impact or benefit needs investigation. Minor harm or automatic recovery yields `defer`. Check unknown exposure and recovery before proceeding. Modest benefit or exceptional exposure with practical recovery yields `defer`. Other material improvements yield `fix-now`.
+
 ### Corrections
 
 To reserve a blocked implementation again, or to send change for it, include correction:
 
-    {"baseline":"FULL_BLOCKED_SHA","findings":["lost-question"],"cause":"Receipt overwrites the queue","remedy":"Append to the queue","reproduction":"Probe A loses Q2 on this commit, 1 of 1","control":"One question still arrives"}
+    {"baseline":"FULL_BLOCKED_SHA","findings":["lost-question"],"priorities":[{"id":"lost-question","exposure":"conditional","severity":"material","recovery":"difficult","benefit":"substantial","approach":"distinct","reason":"Two simultaneous questions hide the second reply request. Appending preserves both."}],"cause":"Receipt overwrites the queue","remedy":"Append to the queue","reproduction":"Probe A loses Q2 on this commit, 1 of 1","control":"One question still arrives"}
 
 - baseline is the exact blocked commit on which the problem was reproduced.
 - findings lists every outstanding finding that reproduces. Use [] when only a failed check or an assessment blocks the task.
+- For new reservations and changes, include priorities for those exact IDs, including on upgraded boards. With no named findings omit priorities or use []. Core recomputes each decision and requires fix-now for all named findings before charging a round. The assessment, dispute, check, approval and correction limits still apply. Already recorded events retain their meaning.
 - A remedy that already failed on this task is refused, also under a different finding ID. For another task on the board, the cause must match too. Supply newEvidence only for facts that were not available then. Core ignores case, spacing and punctuation in this comparison, but keeps the punctuation inside file names and paths. It cannot recognize a paraphrase.
 - A new task ID with the scope, base and failed strategy of a blocked implementation is refused. This continues while the last result is still rejected or failing, including during a correction, after one that made no edit and after a dispute. It ends when the task is no longer blocked and the rejection is withdrawn, the check passes or the commit changes. Scopes that name different files are different scopes.
 - Each accepted correction uses one round when it is reserved or changed, even if the worker makes no edit. After a failed or cancelled launch, reserve without correction. The previous one carries over without another charge.

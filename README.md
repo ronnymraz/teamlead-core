@@ -57,6 +57,8 @@ Local acceptance lets a reviewer start. To check whether a result is ready to in
 
 A verified review links a separate provider's review task to the exact commit. An advisory comment cannot clear a rejection. If the result changes, the lead repeats the checks and review. The Git preflight simulates the merge without changing either checkout. It stops on conflicts, changed branches, uncommitted edits or incomplete history. See the [event guide](teamlead-v2/EVENTS.md#independent-review-and-integration) for the inputs and separate delivery check.
 
+Before another correction, the lead uses [review priorities](teamlead-v2/EVENTS.md#review-priorities) to decide whether to fix now, defer, investigate or dismiss each concern. New correction requests with named findings must include these judgments, even on older boards. Deferred objections stay visible and continue to prevent integration.
+
 ## Work from another computer
 
 Use the [outside-agent MCP guide](examples/outside-agent.md) to start, list, inspect, message or stop T3 threads. It explains how to monitor a TeamLead session and distinguish a thread stop from a durable team halt.

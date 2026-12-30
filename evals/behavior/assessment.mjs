@@ -129,6 +129,10 @@ export function assessment(mode, area = "ui") {
       attempt: evidence.attempt,
       ...(mode === "rejected" ? { correction: {
         baseline: evidence.commit, findings: ["omitted-case"], cause: "Only the first case is exported",
+        priorities: [{
+          id: "omitted-case", exposure: "routine", severity: "material", recovery: "none",
+          benefit: "substantial", approach: "distinct", reason: "Every multi-case export loses data.",
+        }],
         remedy: "Export all selected cases", reproduction: "Two selected cases produce one entry",
         control: "A single selection produces one entry",
       } } : {}),

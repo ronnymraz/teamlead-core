@@ -982,6 +982,10 @@ test("a changed result, earlier objection or stale dependency needs its own revi
     correction: {
       baseline: sha(2),
       findings: [blocker.id],
+      priorities: [{
+        id: blocker.id, exposure: "routine", severity: "material", recovery: "none",
+        benefit: "substantial", approach: "distinct", reason: "A normal export silently loses data.",
+      }],
       cause: "The last row is skipped",
       remedy: "Write every row",
       reproduction: "Export two rows",

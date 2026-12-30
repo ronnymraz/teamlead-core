@@ -113,6 +113,10 @@ const catalog = {
 const correction = (findings, extra) => ({
   baseline: sha,
   findings,
+  priorities: findings.map((id) => ({
+    id, exposure: "conditional", severity: "material", recovery: "difficult",
+    benefit: "substantial", approach: "distinct", reason: "The second question otherwise disappears.",
+  })),
   cause: "Receipt overwrites the queue",
   remedy: "Append to the queue",
   reproduction: "Probe A loses Q2 on this commit",
@@ -560,6 +564,28 @@ test("a correction needs a reproduction on the blocked commit and every open fin
   reserve("W", { correction: correction(["b", "a"]) });
   assert.equal(W.corrections, 1);
   assert.equal(W.attempts.length, 2);
+});
+
+test("a correction requires fresh priorities for every finding before consuming a round", () => {
+  const { W, review, reserve, refuse, send, work } = board();
+  review(0, blocker("a"), blocker("b"));
+  const [a, b] = correction(["a", "b"]).priorities;
+  for (const [priorities, pattern] of [
+    [undefined, /one priority/],
+    [[a], /one priority/],
+    [[a, a], /duplicate/],
+    [[a, { ...b, id: "old" }], /unknown/],
+    [[a, { ...b, severity: "minor", decision: "fix-now" }], /defer/],
+    [[a, { ...b, approach: "repeat" }], /investigate/],
+  ]) {
+    const fields = correction(["a", "b"], { priorities });
+    refuse(pattern, () => reserve("W", { correction: fields }));
+    refuse(pattern, () => send("change", { ...work(), commit: newSha, correction: fields }));
+  }
+  assert.equal(W.corrections, 0);
+  assert.equal(W.state, "blocked");
+  reserve("W", { correction: correction(["a", "b"]) });
+  assert.deepEqual(W.remedies.at(-1).priorities, [a, b]);
 });
 
 test("a failed remedy cannot be reused under another finding ID without new evidence", () => {
@@ -1180,6 +1206,18 @@ test("the packaged skill takes one result from evidence request to preflight thr
   let state = cli(["show"]).tasks[0];
   assert.deepEqual([state.state, state.rejections, state.corrections], ["blocked", 1, 0]);
   const retry = { attempt: result.attempt };
+  const deferred = correction(["race"], { baseline: first });
+  deferred.priorities[0].benefit = "modest";
+  const report = cli(["triage"], {
+    reviewEvidence: state.reviews.at(-1).reviewEvidence,
+    priorities: deferred.priorities,
+  });
+  assert.equal(report.decisions[0].decision, "defer");
+  send("reserve", {
+    ...retry, id: "W", proposal, base, catalog, target: target(0), strategy: "again", why: "fit",
+    correction: deferred,
+  }, /defer/);
+  assert.deepEqual(cli(["show"]).tasks[0], state);
   send("reserve", {
     ...retry, id: "W", proposal, base, catalog, target: target(0), strategy: "again", why: "fit",
   }, /Reproduce the problem first/);
