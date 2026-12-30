@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { readiness } from "./teamlead-v2/scheduling.mjs";
 import { bindingId } from "./teamlead-v2/sessions.mjs";
 import { formatReport, statusSnapshot } from "./teamlead-v2/status.mjs";
 
@@ -19,6 +20,12 @@ const { fixtures } = JSON.parse(
   }),
 );
 const refused = "TeamLead status is unavailable. The observer binding or access cannot be verified.";
+const provider = {
+  providerInstanceId: "codex",
+  driverKind: "codex",
+  canRunChildTask: true,
+  models: [{ id: "sol", options: [{ id: "effort", values: ["high"] }] }],
+};
 const posix = { skip: process.platform === "win32" && "POSIX file modes" };
 
 function setup(t) {
@@ -272,6 +279,20 @@ test("outcomes, holds and proposal blocks agree with the board over stdio", asyn
     ],
   );
   assert.match(excluded.text, /^- dropped .*blocked by attempt-failed, outside-proposal$/m);
+
+  // The advice matches the scheduler before and at the limit on repeated failures.
+  const resources = { catalog: { providers: [provider] } };
+  for (const [name, next, blockers] of [
+    ["retryable", "retry", ["attempt-failed"]],
+    ["exhausted", "propose", ["attempt-failed", "retry-limit"]],
+  ]) {
+    const { board: failed } = fixtures[name];
+    const { snapshot: saved, text: shown } = await both(failed);
+    const [build] = saved.tasks.items;
+    assert.deepEqual([build.next, build.blockers], [next, blockers]);
+    assert.deepEqual(readiness(failed, [], resources).ready, next === "retry" ? ["build"] : []);
+    assert.match(shown, new RegExp("; blocked by " + blockers.join(", ") + "$", "m"));
+  }
 
   const halted = structuredClone(fixtures.halted.board);
   for (const item of halted.tasks) {

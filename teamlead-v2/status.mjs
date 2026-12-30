@@ -33,11 +33,16 @@
 //   proposal-mismatch  it does, but the task, assignment or last attempt differs from it
 // Its next step is then "approval", because reserve would refuse it.
 //
+// The scheduler also refuses another attempt after repeated failures. Such a task is blocked
+// by "retry-limit" and its next step is "propose": it needs a new assignment under a new task
+// ID, which the owner has to approve. Approving the same assignment again does not help.
+//
 // Integration seams. Status runs the core's own rules on scratch copies, so changes to
 // them carry over without an edit here:
 //   controls.reconcile              attempt state and run outcome (replay)
 //   policy.apply, review            the mandatory assessment rule (replay)
 //   proposal.authorizeReservation   the proposal check (proposalBlocker)
+//   scheduling.readiness            the limit on repeated failures (retriesExhausted)
 // The replay relies on three details: reconcile stores outcome.key as the event key, sets
 // t.question from the event when it makes an attempt wait, and only reserve, launch,
 // observe and reconcile change an attempt's state.
@@ -56,6 +61,7 @@ import { summary } from "./incidents.mjs";
 import { integrationStatus, remainingCorrections } from "./integration.mjs";
 import { apply } from "./policy.mjs";
 import { authorizeReservation } from "./proposal.mjs";
+import { readiness } from "./scheduling.mjs";
 import { bindingId } from "./sessions.mjs";
 
 export const STATUS_SCHEMA = "teamlead.status";
@@ -473,6 +479,32 @@ function proposalBlocker(board, raw, action) {
   }
 }
 
+// Asks the scheduler whether earlier failures alone rule out another attempt. It judges the
+// task twice, with its real history and as if only the last attempt had failed. Everything a
+// snapshot cannot check, such as seats, capacity, hosts and write paths, is the same in both.
+// A different answer can therefore only come from the failures.
+function retriesExhausted(board, raw, action) {
+  const { attempts, assignment } = raw;
+  const state = action === "revalidate" ? "stale" : raw.state;
+  const refusal = (earlier) => {
+    const t = { ...raw, state, attempts: [...earlier, attempts.at(-1)] };
+    const accepted = list(raw.deps).map((id) => ({ id, state: "accepted", attempts: [] }));
+    const scratch = {
+      ...board,
+      phase: "open",
+      external: 0,
+      cap: 10,
+      budget: undefined,
+      proposal: { key: "same", status: "approved", tasks: [assignment] },
+      tasks: [t, ...accepted],
+    };
+    return readiness(scratch, []).blocked.find(({ id }) => id === raw.id)?.reason;
+  };
+  const earlier = attempts?.slice(0, -1) ?? [];
+  if (!earlier.length) return false;
+  return refusal(earlier) !== refusal(earlier.map((a) => ({ ...a, state: "completed" })));
+}
+
 const proven = (v) => (v === true ? "verified" : v === false ? "mismatch" : UNKNOWN);
 
 function delivery(board, t) {
@@ -492,6 +524,13 @@ function delivery(board, t) {
     installed: proven(report?.installed),
     running: proven(report?.running),
   };
+}
+
+// What has to happen first when reserve would refuse the attempt that this step needs.
+function reservationStep(action, approved, uncovered, exhausted) {
+  if (approved !== "approved") return "approval";
+  if (exhausted) return "propose";
+  return uncovered ? "approval" : action;
 }
 
 function describe(board, raw, t, approved) {
@@ -550,6 +589,7 @@ function describe(board, raw, t, approved) {
   const reserving = !uncertain && reservations.has(step);
   const uncovered =
     reserving && approved === "approved" ? proposalBlocker(board, raw, step) : null;
+  const exhausted = reserving && retriesExhausted(board, raw, step);
   const accepted = t.state === "accepted" && !t.stale;
   const dependencies = t.deps.map((id) => {
     const upstream = board.tasks.find((item) => item.id === id);
@@ -574,6 +614,7 @@ function describe(board, raw, t, approved) {
   block(verdict === "rejected", "review-rejected");
   block(limited, "correction-limit");
   block(uncovered, uncovered);
+  block(exhausted, "retry-limit");
   return {
     id: ref(t.id),
     role: known(["implementation", "review"].includes(t.assignment?.role), t.assignment?.role),
@@ -613,9 +654,8 @@ function describe(board, raw, t, approved) {
     next:
       uncertain && board.phase === "open"
         ? "reconcile"
-        : // The proposal does not permit the reservation that this step needs.
-          reservations.has(gate?.action) && (approved !== "approved" || uncovered)
-          ? "approval"
+        : reservations.has(gate?.action)
+          ? reservationStep(gate.action, approved, uncovered, exhausted)
           : (gate?.action ?? UNKNOWN),
   };
 }

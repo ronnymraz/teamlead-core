@@ -7,6 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { apply, start } from "./teamlead-v2/policy.mjs";
 import { compactBoard } from "./teamlead-v2/retention.mjs";
+import { readiness } from "./teamlead-v2/scheduling.mjs";
 import {
   STATUS_SCHEMA,
   STATUS_VERSION,
@@ -105,7 +106,7 @@ function team({ minute = 0, ...options } = {}) {
       childThreadId: "native-thread-" + id,
       ...extra,
     });
-  const finish = (id, commit = result, status = "completed") =>
+  const finish = (id, commit = result, status = "completed", suffix = "") =>
     send("reconcile", {
       id,
       attempt: last(id).key,
@@ -114,8 +115,8 @@ function team({ minute = 0, ...options } = {}) {
       executedModel: last(id).target.model,
       actualOptions: [{ id: "effort", value: "high" }],
       native: {
-        taskId: "native-task-" + id,
-        childThreadId: "native-thread-" + id,
+        taskId: "native-task-" + id + suffix,
+        childThreadId: "native-thread-" + id + suffix,
         status,
         workState: "result_available",
         hasPendingChildRuns: false,
@@ -274,6 +275,17 @@ function scenarios() {
   }
   excluded.plan(work("kept"));
   add("excluded", excluded.s);
+
+  // Two failures still allow another attempt. A third in a row does not.
+  const exhausted = team();
+  exhausted.plan(work("build"));
+  for (const n of [1, 2, 3]) {
+    exhausted.reserve("build", "strategy " + n);
+    exhausted.launch("build");
+    exhausted.finish("build", result, "failed", n);
+    if (n === 2) add("retryable", structuredClone(exhausted.s));
+  }
+  add("exhausted", exhausted.s);
 
   // The fourth distinct advisory finding makes an assessment mandatory.
   const advised = team();
@@ -1346,6 +1358,130 @@ function tests() {
     const live = amend(all.amended.board, [work("next")]);
     assert.deepEqual(task(statusSnapshot(live), "live").blockers, []);
     assert.equal(task(statusSnapshot(live), "live").next, "reconcile");
+  });
+
+  test("another attempt is suggested only while the scheduler would allow it", () => {
+    const limited = "Failure retry limit reached. Propose a new assignment.";
+    const read = (s, id = "build") => {
+      const snapshot = statusSnapshot(s);
+      const { next, blockers } = task(snapshot, id);
+      const refused = readiness(s, [], { catalog }).blocked.find((t) => t.id === id)?.reason;
+      // Checked against the scheduler itself in every case below.
+      assert.equal(["dispatch", "retry", "revalidate"].includes(next), !refused, refused ?? next);
+      const line = formatStatus(snapshot).split("\n").find((row) => row.startsWith("- " + id));
+      assert.equal(line.includes("retry-limit"), blockers.includes("retry-limit"));
+      return [next, blockers, refused];
+    };
+    let n = 0;
+    const attempt = (s, status, id = "build") => {
+      const t = s.tasks.find((item) => item.id === id);
+      const reserved = act(s, "reserve", {
+        id,
+        proposal: s.proposal.key,
+        ...(t.attempts.length && { attempt: t.attempts.at(-1).key }),
+        target: t.assignment.target,
+        base,
+        strategy: "attempt " + ++n,
+        why: "fit",
+      });
+      const at = { id, attempt: "x" + s.revision };
+      if (status === "unused") return act(reserved, "observe", { ...at, state: "cancelled" });
+      const launched = act(reserved, "launch", { ...at, proposal: s.proposal.key });
+      const native = { taskId: "native-" + n, childThreadId: "thread-" + n };
+      const running = act(launched, "observe", {
+        ...at,
+        ...native,
+        state: "running",
+        clientRequestId: launched.tasks.find((item) => item.id === id).attempts.at(-1)
+          .clientRequestId,
+      });
+      return settle(running, id, status);
+    };
+    const start = act(act(team().s, "propose", { tasks: [work("build")] }), "approve", {
+      proposal: "x1",
+    });
+    assert.deepEqual(read(start), ["dispatch", [], undefined]);
+    // A cancelled, interrupted or never launched attempt counts like a failed one.
+    for (const [statuses, last] of [
+      [["failed", "failed", "failed"], "attempt-failed"],
+      [["cancelled", "failed", "interrupted"], "attempt-cancelled"],
+      [["unused", "unused", "unused"], "attempt-cancelled"],
+      [["failed", "cancelled", "failed"], "attempt-failed"],
+    ]) {
+      let s = start;
+      for (const status of statuses.slice(0, 2)) {
+        s = attempt(s, status);
+        const [next, blockers] = read(s);
+        assert.deepEqual([next, blockers.length], ["retry", 1]);
+      }
+      s = attempt(s, statuses[2]);
+      assert.deepEqual(read(s), ["propose", [last, "retry-limit"], limited]);
+    }
+    assert.deepEqual(read(all.retryable.board), ["retry", ["attempt-failed"], undefined]);
+    const { board } = all.exhausted;
+    assert.deepEqual(read(board), ["propose", ["attempt-failed", "retry-limit"], limited]);
+
+    // A pause hides the step but not the reason.
+    const paused = task(statusSnapshot(act(board, "pause")), "build");
+    assert.deepEqual([paused.next, paused.blockers], ["stop", ["attempt-failed", "retry-limit"]]);
+    // Approving the same assignment again changes nothing. A new task ID can start.
+    assert.equal(read(amend(board, [work("build")]))[0], "propose");
+    const pending = act(board, "propose", { tasks: [work("again")] });
+    assert.equal(read(pending)[0], "approval");
+    const replaced = act(pending, "approve", { proposal: pending.proposal.key });
+    assert.deepEqual(read(replaced, "again"), ["dispatch", [], undefined]);
+    assert.deepEqual(read(replaced).slice(0, 2), [
+      "propose",
+      ["attempt-failed", "outside-proposal", "retry-limit"],
+    ]);
+    // Facts that a snapshot cannot check never look like a retry limit, nor hide one.
+    for (const [source, next] of [
+      [all.retryable.board, "retry"],
+      [board, "propose"],
+    ])
+      for (const edit of [
+        (s) => (s.cap = 1),
+        (s) => (s.external = 9),
+        (s) => {
+          for (const item of [s.tasks[0].assignment, s.tasks[0].attempts.at(-1)])
+            item.host = "windows";
+          s.proposal.tasks[0].host = "windows";
+          delete s.proposal.digest;
+        },
+      ]) {
+        const s = structuredClone(source);
+        edit(s);
+        assert.equal(task(statusSnapshot(s), "build").next, next, String(edit));
+      }
+
+    // A completed attempt in between starts the count again.
+    let s = attempt(attempt(start, "failed"), "completed");
+    const on = (op, fields) => {
+      const { key, commit } = s.tasks[0].attempts.at(-1);
+      s = act(s, op, { id: "build", attempt: key, commit, proof: secret, ...fields });
+    };
+    on("check", { pass: false });
+    s = attempt(attempt(s, "failed"), "failed");
+    assert.equal(s.tasks[0].attempts.length, 4);
+    assert.deepEqual(read(s), ["retry", ["attempt-failed"], undefined]);
+    assert.equal(read(attempt(s, "failed"))[0], "propose");
+
+    // The limit holds as well when a changed dependency is what asks for the attempt.
+    s = act(start, "propose", { tasks: [work("build"), work("down", { deps: ["build"] })] });
+    s = attempt(act(s, "approve", { proposal: s.proposal.key }), "completed");
+    on("check", { pass: true });
+    on("accept");
+    for (const next of ["retry", "retry", "propose"]) {
+      s = attempt(s, "failed", "down");
+      assert.equal(read(s, "down")[0], next);
+      // The upstream result changes and is accepted again.
+      const changed = s;
+      on("change", { commit: s.tasks[0].commit === fixed ? result : fixed });
+      on("check", { pass: true });
+      on("accept");
+      assert.equal(read(s, "down")[0], next === "retry" ? "revalidate" : next);
+      s = changed;
+    }
   });
 
   test("an assignment that differs from the approved proposal is blocked", () => {
