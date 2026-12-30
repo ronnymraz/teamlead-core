@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import * as controls from "./teamlead-v2/controls.mjs";
 import { integrationStatus } from "./teamlead-v2/integration.mjs";
 import { apply, start } from "./teamlead-v2/policy.mjs";
 import { compactBoard } from "./teamlead-v2/retention.mjs";
@@ -27,6 +28,8 @@ const fixed = "c".repeat(40);
 const now = "2030-01-01T01:00:00.000Z";
 // Newer cores record structured review evidence. The same tests run on both.
 const structured = existsSync(new URL("./teamlead-v2/review-policy.mjs", import.meta.url));
+// Newer cores keep the questions of a live attempt apart from its state.
+const recovering = typeof controls.recoveryView === "function";
 // Planted in every free-form field. None of it may reach a snapshot or its text.
 const secret = "PRIVATE sk-abcdefghijklmnop /Users/someone/repo owner@example.com";
 const targets = {
@@ -136,6 +139,34 @@ function team({ minute = 0, ...options } = {}) {
     send(op, { id, attempt: last(id).key, commit: last(id).commit, proof: secret, ...extra });
   send("init", { goal: secret });
   return { s, send, last, plan, reserve, launch, observe, finish, run, on };
+}
+
+// A verdict of the independent reviewer in the form that this core takes.
+function judgement(attempt, ...findings) {
+  const items = findings.map((id) => ({
+    id,
+    disposition: "blocker",
+    ...{ actor: "lead", entryPoint: "cli", source: "board", impact: secret, control: "other" },
+    ...{ expected: "one", observed: "two", steps: ["run it"], evidence: ["probe"] },
+    ...{ runs: 1, failures: 1, method: "controlled" },
+  }));
+  const verdict = findings.length ? "block" : "approve";
+  return {
+    reviewer: attempt.childThreadId,
+    reviewerAttempt: attempt.key,
+    reject: findings.length > 0,
+    findings,
+    ...(structured && { reviewEvidence: { version: 1, verdict, items, checksNotRun: [] } }),
+  };
+}
+
+// Turns the last review into the record that a core without structured evidence wrote.
+function unstructured(s, fields = {}) {
+  const last = s.history.at(-1);
+  const { reviewEvidence, ...event } = { ...JSON.parse(last.payload), ...fields };
+  last.payload = JSON.stringify(event);
+  s.tasks[0].reviews.splice(-1, 1, event);
+  return s;
 }
 
 function scenarios() {
@@ -335,6 +366,61 @@ function scenarios() {
   add("reordered", reordered.s, {
     since: { session: reordered.s.history[0].at, revision: reordered.s.revision - 2 },
   });
+
+  // The follow-up asks after contact with the original run was lost.
+  const pair = () => {
+    const t = team();
+    t.plan(work("build"));
+    t.reserve("build");
+    t.launch("build");
+    t.observe("build", "running");
+    t.observe("build", "running", { followup: { taskId: "native-next", runId: "native-run" } });
+    const at = { id: "build", attempt: t.last("build").key };
+    const local = (state, extra) => t.send("observe", { ...at, state, ...extra });
+    const ask = (updatedAt) =>
+      t.send("reconcile", {
+        ...at,
+        source: "reply",
+        question: secret,
+        native: {
+          taskId: "native-next",
+          childRunId: "native-run",
+          childThreadId: "native-thread-build",
+          status: "running",
+          hasPendingQuestion: true,
+          hasPendingChildRuns: false,
+          updatedAt,
+        },
+      });
+    return { ...t, local, ask };
+  };
+  const recent = (s, n) => ({ since: { session: s.history[0].at, revision: s.revision - n } });
+  const uncertain = pair();
+  uncertain.local("unknown");
+  uncertain.ask();
+  add("uncertain", uncertain.s, recent(uncertain.s, 1));
+
+  // The same question arrives again after it was answered, dated before it was recorded.
+  const answered = pair();
+  const { at: early } = answered.s.history.at(-1);
+  answered.local("waiting", { question: secret });
+  answered.local("running");
+  answered.ask(early);
+  add("answered", answered.s, recent(answered.s, 1));
+
+  // The approval predates structured evidence. The fourth confirmed blocker follows it.
+  const upgraded = team();
+  upgraded.plan(work("build"), review("review", "build"));
+  upgraded.run("build");
+  upgraded.on("build", "check", { pass: true });
+  upgraded.on("build", "accept", { reason: secret });
+  upgraded.run("review");
+  for (const findings of [[], ["one", "two", "three"], ["four"]]) {
+    const verdict = judgement(upgraded.last("review"), ...findings);
+    upgraded.on("build", "review", { ...verdict, proof: secret + findings.length });
+    if (!findings.length) unstructured(upgraded.s);
+  }
+  add("upgraded", upgraded.s, recent(upgraded.s, 2));
 
   // Only the fields an early V2 board had. Evidence lists are absent, not empty.
   const session = "2029-12-31T00:00:00.000Z";
@@ -1339,6 +1425,241 @@ function tests() {
     }
   });
 
+  const native = { hasPendingQuestion: true, hasPendingChildRuns: false };
+  const reply = (s, signal, extra) => {
+    const [{ id, attempts }] = s.tasks;
+    const { key: attempt, childThreadId, taskId } = attempts.at(-1);
+    return act(s, "reconcile", {
+      id,
+      attempt,
+      source: "reply",
+      native: { taskId, childThreadId, status: "running", ...native, ...signal },
+      ...extra,
+    });
+  };
+  const other = { taskId: "native-next", childRunId: "native-run" };
+  const local = (s, state, extra) => {
+    const [{ id, attempts }] = s.tasks;
+    return act(s, "observe", { id, attempt: attempts.at(-1).key, state, ...extra });
+  };
+  // One change, read at its own revision, from a later board and from a compacted one.
+  const reread = (s, later = s) => {
+    const request = { since: cursor(s, s.revision - 1), changeLimit: 1 };
+    const { changes } = statusSnapshot(s, request);
+    assert.equal(changes.status, "changes");
+    for (const board of [later, JSON.parse(compactBoard(later))])
+      assert.deepEqual(statusSnapshot(board, request).changes.items, changes.items);
+    return changes.items[0];
+  };
+  const large = (s) => {
+    const packed = JSON.parse(compactBoard(act(s, "note", { reason: "x".repeat(1100000) })));
+    assert.ok(packed.pageHash);
+    return packed;
+  };
+
+  test("a pending question stays visible while another run is uncertain", () => {
+    const { board, snapshot, summary, transitions } = all.uncertain;
+    const { state } = board.tasks[0];
+    assert.equal(state, recovering ? "unknown" : "waiting");
+    const see = (s, { asks = true, notable = true } = {}) => {
+      const after = statusSnapshot(s, { since: cursor(s, s.revision - 1) });
+      const [item] = after.changes.items;
+      const build = task(after, "build");
+      assert.equal(item.outcome, s.tasks[0].state);
+      assert.deepEqual([item.question, item.notable], [asks, notable]);
+      assert.equal(build.blockers.includes("question"), asks);
+      assert.equal(build.blockers.includes("attempt-uncertain"), item.outcome === "unknown");
+      assert.equal(after.decisions.items.some((d) => d.kind === "question"), asks);
+      const text = formatTransitions(after);
+      assert.equal(text !== "", notable);
+      assert.equal(/pending decisions: question build/.test(text), asks && notable);
+      assert.equal(/Pending decisions: question build/.test(formatStatus(after)), asks);
+      assert.doesNotMatch(JSON.stringify(after) + text + formatStatus(after), /PRIVATE|native-/);
+      assert.deepEqual(reread(s), item);
+      return item;
+    };
+    see(board);
+    assert.deepEqual(snapshot.decisions.items.map((d) => d.kind), ["question"]);
+    assert.match(summary, /blocked by question/);
+    const line = recovering ? "unknown; question pending" : "waiting";
+    assert.equal(transitions.split("\n")[0], "r9 build reconcile " + line);
+    // The next step is still to establish what the uncertain run does.
+    assert.equal(task(snapshot, "build").next, "reconcile");
+    const packed = large(board);
+    assert.ok(statusSnapshot(packed).decisions.items.some((d) => d.kind === "question"));
+    assert.deepEqual(reread(board, packed), snapshot.changes.items[0]);
+
+    // Without the lost contact the same question makes the attempt wait.
+    const before = structuredClone(board);
+    before.history.splice(-2);
+    before.revision -= 2;
+    Object.assign(before.tasks[0], { state: "running", question: null });
+    before.tasks[0].attempts[0].state = "running";
+    const known = reply(before, other, { question: secret });
+    assert.equal(known.tasks[0].state, "waiting");
+    see(known);
+    // Losing contact without a question asks for nothing.
+    const lost = local(before, "unknown");
+    see(lost, { asks: false });
+    // A question without words, and one that the lead records, are pending as well.
+    see(reply(lost, other));
+    see(local(lost, "waiting", { question: secret }));
+    see(local(lost, "waiting"));
+    // Contact can be lost while a question is open. The core decides whether it still counts.
+    const kept = local(known, "unknown");
+    see(kept, { asks: recovering });
+    // A local update can leave it open. The change that asked still reads the same.
+    const updated = local(board, "running");
+    const { state: next, question: saved } = updated.tasks[0];
+    const moved = next !== "running" && next !== state;
+    see(updated, { asks: next === "waiting" || Boolean(saved), notable: moved });
+    assert.deepEqual(reread(board, updated), snapshot.changes.items[0]);
+    const ended = { hasPendingQuestion: false, workState: "result_available" };
+    const settled = reply(reply(board, { ...ended, status: "failed" }), {
+      ...ended,
+      ...other,
+      status: "failed",
+    });
+    see(settled, { asks: false });
+  });
+
+  test("a late copy of an answered question is not announced", (t) => {
+    const { timers } = t.mock;
+    timers.enable({ apis: ["Date"], now: Date.parse(now) });
+    const stamp = (offset = 0) => new Date(Date.now() + offset).toISOString();
+    const step = (f) => {
+      timers.tick(1000);
+      return f();
+    };
+    const live = step(() => follow(all.working.board));
+    const see = (s, repeats) => {
+      const item = reread(s);
+      const { state } = s.tasks[0];
+      const text = formatTransitions(statusSnapshot(s, { since: cursor(s, s.revision - 1) }));
+      // A core that does not compare questions records another wait, which is reported.
+      const asks = !repeats || !recovering;
+      assert.equal(state, asks ? "waiting" : "running");
+      assert.deepEqual([item.outcome, item.question, item.notable], [state, asks, asks]);
+      assert.equal(text !== "", asks);
+      assert.equal(/question running/.test(text), asks);
+      return item;
+    };
+    // The reads must not depend on what is recorded later or on when they happen.
+    const settle = (s, item) => {
+      const quiet = { ...other, hasPendingQuestion: false };
+      const later = step(() => reply(s, { ...quiet, updatedAt: stamp() }));
+      assert.equal(later.tasks[0].state, "running");
+      assert.deepEqual(reread(s, later), item);
+      assert.deepEqual(reread(s, large(later)), item);
+      timers.tick(3600000);
+      assert.deepEqual(reread(s, later), item);
+    };
+    for (const repeats of [true, false]) {
+      const updatedAt = step(stamp);
+      let s = step(() => local(live, "waiting", { question: secret }));
+      s = step(() => local(s, "running"));
+      const question = repeats ? secret : secret + " again";
+      const late = step(() => reply(s, { ...other, updatedAt }, { question }));
+      settle(late, see(late, repeats));
+    }
+    // The worker's clock can run ahead of this one. The copy still has the date of the original.
+    for (const repeats of [true, false]) {
+      const updatedAt = step(() => stamp(60000));
+      // One run, so that an answer without IDs belongs to it.
+      const ask = (s, date) =>
+        step(() => reply(s, { updatedAt: date }, { question: secret }));
+      const s = step(() => local(ask(all.working.board, updatedAt), "running"));
+      assert.equal(s.tasks[0].state, "running");
+      see(ask(s, repeats ? updatedAt : step(() => stamp(120000))), repeats);
+    }
+    // A copy next to a different open question does not announce that one again.
+    const updatedAt = step(stamp);
+    let s = step(() => local(live, "waiting", { question: secret }));
+    s = step(() => local(s, "running"));
+    s = step(() => reply(s, { ...other, updatedAt: stamp() }, { question: secret + " new" }));
+    assert.deepEqual([reread(s).question, reread(s).notable], [true, true]);
+    s = step(() => reply(s, { ...other, updatedAt }, { question: secret }));
+    assert.deepEqual([s.tasks[0].state, reread(s).question], ["waiting", true]);
+    assert.equal(reread(s).notable, !recovering);
+    assert.ok(statusSnapshot(s).decisions.items.some((d) => d.task === "running"));
+  });
+
+  test("question changes follow the board through every later event", (t) => {
+    const { timers } = t.mock;
+    timers.enable({ apis: ["Date"], now: Date.parse(now) });
+    const seen = {};
+    const tally = (name) => (seen[name] = (seen[name] ?? 0) + 1);
+    for (let seed = 1; seed <= 40; seed++) {
+      let n = seed;
+      const random = (size) => {
+        n = (Math.imul(n, 1103515245) + 12345) & 0x7fffffff;
+        return (n >>> 12) % size;
+      };
+      const pick = (items) => items[random(items.length)];
+      // Half of the walks also leave out the words of some questions.
+      const texts = [secret + 1, secret + 2, ...(seed % 2 ? [] : [undefined])];
+      const boards = [follow(all.working.board)];
+      const dates = [];
+      for (let i = 0; i < 24; i++) {
+        const s = boards.at(-1);
+        const run = pick([{}, other]);
+        const hasPendingQuestion = !random(2);
+        timers.tick(1000);
+        dates.push(new Date(Date.now() + pick([0, 0, -1500, 2500])).toISOString());
+        const updatedAt = pick([undefined, dates.at(-1), pick(dates), pick(dates)]);
+        const question = pick(texts);
+        const steps = [
+          () => reply(s, { ...run, hasPendingQuestion, updatedAt }, hasPendingQuestion && { question }),
+          () => reply(s, { ...run, updatedAt }, { question }),
+          () => local(s, "waiting", { question }),
+          () => local(s, pick(["running", "running", "unknown"])),
+          // Either run reports that nothing is open, or an earlier question arrives again.
+          () => reply(s, { ...run, hasPendingQuestion: false, updatedAt: dates.at(-1) }),
+          () => reply(s, { ...run, hasPendingQuestion: false, updatedAt: dates.at(-1) }),
+          () => act(s, "reconcile", pick(asked)),
+          () => act(s, "reconcile", pick(asked)),
+        ];
+        const asked = boards
+          .map((b) => JSON.parse(b.history.at(-1).payload))
+          .filter((e) => e.native?.hasPendingQuestion)
+          .map(({ key, rev, session, ...e }) => e);
+        try {
+          boards.push(pick(steps)());
+        } catch {
+          // Not a valid step here.
+        }
+      }
+      const final = boards.at(-1);
+      const request = { since: cursor(final, boards[0].revision), changeLimit: 50 };
+      const { items } = statusSnapshot(final, request).changes;
+      timers.tick(3600000);
+      const packed = JSON.parse(compactBoard(final));
+      assert.deepEqual(statusSnapshot(packed, request).changes.items, items);
+      for (const [i, s] of boards.entries()) {
+        if (!i) continue;
+        const name = "seed " + seed + " revision " + s.revision;
+        const [{ state, question }] = s.tasks;
+        const item = items[i - 1];
+        const snapshot = statusSnapshot(s, { since: cursor(s, s.revision - 1) });
+        assert.deepEqual(snapshot.changes.items, [item], name);
+        assert.equal(item.outcome, state, name);
+        const saved = state === "waiting" || Boolean(question);
+        // The board alone does not show a question without words.
+        if (seed % 2 || saved) assert.equal(item.question, saved, name);
+        const asks = snapshot.decisions.items.some((d) => d.task === "running");
+        assert.equal(asks, item.question, name);
+        if (item.question && !items[i - 2]?.question) assert.ok(item.notable, name);
+        const event = JSON.parse(s.history.at(-1).payload);
+        const copy = event.native?.hasPendingQuestion && !item.question;
+        if (copy) assert.equal(item.notable, false, name);
+        tally(copy ? "copy" : item.question ? state : "quiet");
+        assert.doesNotMatch(JSON.stringify([item, snapshot]), /PRIVATE/, name);
+      }
+    }
+    const reached = recovering ? ["copy", "unknown", "waiting", "quiet"] : ["waiting", "quiet"];
+    for (const name of reached) assert.ok(seen[name] >= 10, name + " " + seen[name]);
+  });
+
   // Tries the reservation that the next step would need.
   const reserves = (board, id) => {
     const t = board.tasks.find((item) => item.id === id);
@@ -1843,6 +2164,74 @@ function tests() {
     t.launch("build");
     t.finish("build", result, "failed");
     assert.deepEqual(read(t).at(-1), ["attempt-failed"]);
+  });
+
+  test("a review from before structured evidence does not hide a new assessment", () => {
+    const { board, snapshot, transitions } = all.upgraded;
+    const lines = (s, from) => {
+      const { changes } = statusSnapshot(s, { since: cursor(s, from) });
+      assert.deepEqual(
+        statusSnapshot(JSON.parse(compactBoard(s)), { since: cursor(s, from) }).changes,
+        changes,
+      );
+      return changes.items.map((c) => [c.outcome, c.requires]);
+    };
+    const start = board.revision - 3;
+    const verdicts = [["rejected", null], ["rejected", "assessment"]];
+    assert.deepEqual(lines(board, start + 1), verdicts);
+    // The approval itself reads the same, whether or not the cursor includes it.
+    assert.deepEqual(lines(board, start), [["verified", null], ...verdicts]);
+    assert.equal(
+      transitions,
+      [1, 0]
+        .map((n) => "r" + (board.revision - n) + " build review rejected")
+        .join("\n") + "; assessment required",
+    );
+    assert.equal(integrationStatus(board, "build").action, "assess");
+    assert.deepEqual(task(snapshot, "build").next, "assess");
+    // The control has no earlier review at all.
+    const { key: attempt, commit } = board.tasks[0].attempts[0];
+    const judge = (s, ...findings) =>
+      act(s, "review", {
+        ...{ id: "build", attempt, commit, proof: secret + s.revision },
+        ...judgement(s.tasks[1].attempts[0], ...findings),
+      });
+    const bare = structuredClone(board);
+    bare.history.splice(-3);
+    bare.revision -= 3;
+    Object.assign(bare.tasks[0], { state: "accepted", reviews: [], rejections: 0, hold: false });
+    Object.assign(bare.tasks[1], { state: "completed", stale: false });
+    const control = judge(judge(bare, "one", "two", "three"), "four");
+    assert.deepEqual(lines(control, start), verdicts);
+
+    // An old rejection still counts, and so does its place among four rejections.
+    const old = unstructured(judge(bare, "one", "two", "three"));
+    assert.deepEqual(lines(judge(old, "four"), start), verdicts);
+    assert.deepEqual(lines(judge(old, "four", "five"), start), verdicts);
+    // Four findings of old advice already required an assessment, and it was given.
+    const four = { reject: false, reviewerAttempt: undefined, findings: ["1", "2", "3", "4"] };
+    const advised = unstructured(judge(bare), four);
+    advised.tasks[0].hold = true;
+    assert.deepEqual(lines(advised, start), [["advisory", "assessment"]]);
+    assert.deepEqual(lines(judge(advised, "new"), start), [
+      ["advisory", "assessment"],
+      ["rejected", null],
+    ]);
+    const model = { model: "gemini-4", reviewer: "fresh", hold: false, proof: secret };
+    const assessed = act(advised, "assess", { id: "build", attempt, commit, ...model });
+    assert.deepEqual(lines(judge(assessed, "new"), start), [
+      ["advisory", "assessment"],
+      ["cleared", null],
+      ["rejected", null],
+    ]);
+    // A verdict that the board does not have, or that claims evidence it lacks, proves nothing.
+    const absent = structuredClone(board);
+    absent.tasks[0].reviews.shift();
+    const invalid = structuredClone(board);
+    const record = invalid.history.at(-3);
+    record.payload = JSON.stringify({ ...JSON.parse(record.payload), reviewEvidence: {} });
+    for (const s of structured ? [absent, invalid] : [])
+      assert.deepEqual(lines(s, start + 1), Array(2).fill(["rejected", "unknown"]));
   });
 
   test("a run result is separate from the result of the attempt, in both orders", () => {
