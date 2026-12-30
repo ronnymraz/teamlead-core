@@ -484,3 +484,160 @@ test("a stale project view or catalog cannot replace approved identity", () => {
   assert.equal(admit(s, updated, [other], { catalog }), true);
   assert.equal(admit(s, updated, [other], {}), false);
 });
+
+function approveLimits(s, limits) {
+  const session = s.history[0].at;
+  send(s, "propose", { tasks: s.tasks.map((t) => t.assignment), limits, session });
+  const { key: proposal, digest: proposalDigest, limitsDigest } = s.proposal;
+  send(s, "approve", { session, proposal, proposalDigest, limitsDigest, reason: "owner" });
+}
+
+function holdStart(s, index = 0) {
+  const e = { ...reservation(s, index), session: s.history[0].at };
+  admit(s, e, [s], { catalog });
+  return e;
+}
+
+test("a deadline crossed during checkout validation blocks reserve and the final launch claim", (t) => {
+  const s = board("owner", [{}, {}]);
+  const deadline = "2099-01-01T00:00:00.000Z";
+  approveLimits(s, { deadline });
+  let now = Date.parse(deadline) - 1;
+  t.mock.method(Date, "now", () => now);
+  const session = s.history[0].at;
+  const report = () => readiness(s, [s], { catalog, now: 0 });
+  assert.equal(report().budget.remainingMs, 1);
+  const late = readiness(s, [s], { catalog }, () => { now = Date.parse(deadline); });
+  assert.deepEqual(late.ready, []);
+  assert.deepEqual(late.tickets, {});
+  assert.equal(late.budget.expired, true);
+  now--;
+  const e = { ...reservation(s), session };
+  assert.throws(() => assertReservation(s, reservation(s), [s], { catalog }), /session/);
+  assert.throws(() => admit(s, { ...e, limitsDigest: "old" }, [s], { catalog }), /Stale/);
+  const options = { catalog, verifyBase: () => now++ };
+  const before = structuredClone(s);
+  assert.throws(() => admit(s, e, [s], options), /deadline/);
+  assert.deepEqual(s, before);
+  now--;
+  holdStart(s);
+  const launch = event(s, "launch", { session, id: e.id, attempt: e.key, proposal: e.proposal });
+  const reserved = structuredClone(s);
+  assert.throws(() => apply(s, launch, options), /deadline/);
+  assert.deepEqual(s, reserved);
+  assert.deepEqual(report().ready, []);
+  assert.equal(report().budget.expired, true);
+  assert.equal(report().budget.launchesRemaining, null);
+  assert.throws(() => holdStart(s, 1), /deadline/);
+  assert.equal(admit(s, e, [s], {}), false);
+  send(s, "halt", { reason: "stop" });
+  observe(s, 0, "cancelled", { reason: "unused" });
+  assert.equal(report().budget.launchesReserved, 0);
+  assert.equal(report().budget.launchesUsed, 0);
+});
+
+test("clock rollback and missing or changed approvals fail closed without blocking halt", () => {
+  const s = board("owner", [{}, {}]);
+  approveLimits(s, { deadline: "2099-01-01T00:00:00Z", maxLaunches: 3 });
+  const e = holdStart(s);
+  for (const change of [
+    (v) => delete v.budget,
+    (v) => {
+      delete v.budget;
+      delete v.proposal.limits;
+      delete v.proposal.limitsDigest;
+    },
+    (v) => delete v.proposal.limits,
+    (v) => delete v.budget.limits,
+    (v) => v.budget.limits.maxLaunches++,
+    (v) => v.proposal.limits.deadline = "invalid",
+    (v) => v.history[0].at = "2026-01-01T00:00:00.000Z",
+    (v) => v.history.at(-1).at = "2098-01-01T00:00:00.000Z",
+  ]) {
+    const v = structuredClone(s);
+    change(v);
+    const report = readiness(v, [v], { catalog });
+    assert.deepEqual(report.ready, []);
+    assert.equal(report.budget, undefined);
+    assert.throws(() => holdStart(v, 1));
+    assert.throws(() => observe(v, 0, "unknown"));
+    send(v, "halt", { reason: "stop" });
+    observe(v, 0, "cancelled", { reason: "no launch" });
+  }
+  const stale = structuredClone(s);
+  current(stale.tasks[0]).limitsDigest = "different";
+  assert.throws(() => observe(stale, 0, "unknown"), /Stale/);
+  approveLimits(s, { maxLaunches: 4 });
+  assert.throws(() => observe(s, 0, "unknown"), /approved reservation/);
+  assert.equal(current(s.tasks[0]).key, e.key);
+});
+
+test("a claimed start survives cancellation, failed retries, reapproval and a board reload", () => {
+  let s = board("owner", [{}, {}]);
+  approveLimits(s, { maxLaunches: 1 });
+  const report = () => readiness(s, [s], { catalog });
+  const e = holdStart(s);
+  assert.deepEqual(report().ready, []);
+  assert.equal(report().budget.launchesRemaining, 0);
+  observe(s, 0, "cancelled", { reason: "unused" });
+  assert.equal(report().budget.launchesRemaining, 1);
+  const second = holdStart(s, 1);
+  observe(s, 1, "unknown");
+  send(s, "halt", { reason: "owner" });
+  assert.equal(report().budget.seatsFree, 0);
+  observe(s, 1, "cancelled", { notLaunched: true, proof: "no send", reason: "stopped" });
+  send(s, "resume", { reason: "owner" });
+  assert.equal(report().budget.launchesUsed, 1);
+  assert.throws(() => holdStart(s), /allowance/);
+  approveLimits(s, { maxLaunches: 2 });
+  assert.equal(report().budget.launchesRemaining, 1);
+  holdStart(s);
+  observe(s, 0, "failed", { taskId: "failure", childThreadId: "thread" });
+  s = JSON.parse(JSON.stringify(s));
+  approveLimits(s);
+  assert.equal(report().budget.launchesUsed, 2);
+  assert.equal(report().budget.launchesReserved, 0);
+  assert.deepEqual(report().ready, []);
+  assert.throws(() => holdStart(s, 1), /allowance/);
+  for (const saved of [e, second]) assert.equal(admit(s, saved, [s], {}), false);
+  assert.equal(report().budget.launchesUsed, 2);
+});
+
+test("adding a limit includes earlier starts and refuses a partial rollback of claim history", () => {
+  const s = board("owner", [{}, {}]);
+  reserve(s);
+  observe(s, 0, "failed", { taskId: "prior", childThreadId: "thread" });
+  approveLimits(s, { maxLaunches: 2 });
+  const report = () => readiness(s, [s], { catalog });
+  assert.equal(report().budget.launchesRemaining, 1);
+  s.tasks[0].attempts = [];
+  assert.equal(report().budget, undefined);
+  assert.deepEqual(report().ready, []);
+  assert.throws(() => holdStart(s, 1), /Missing claimed attempt/);
+});
+
+test("a halted native cancellation keeps its seat until settlement and never refunds the claim", () => {
+  const s = board("owner", [{}, {}], { cap: 2 });
+  approveLimits(s, { maxLaunches: 1 });
+  const e = holdStart(s);
+  const native = { taskId: "native", childThreadId: "child" };
+  observe(s, 0, "running", native);
+  send(s, "halt", { reason: "owner" });
+  const work = { session: e.session, id: e.id, attempt: e.key };
+  const request = event(s, "cancel", { ...work, taskId: native.taskId, status: "requested" });
+  apply(s, request);
+  assert.throws(() => apply(s, request), /already claimed/);
+  send(s, "cancel", { ...work, taskId: native.taskId, request: request.key, status: "acknowledged" });
+  const budget = () => readiness(s, [s], { catalog }).budget;
+  assert.equal(budget().seatsOccupied, 2);
+  send(s, "reconcile", {
+    ...work,
+    source: "wake",
+    native: { ...native, status: "cancelled", workState: "result_available", hasPendingChildRuns: false },
+  });
+  assert.equal(budget().seatsOccupied, 1);
+  send(s, "resume", { reason: "owner" });
+  assert.equal(budget().seatsFree, 1);
+  assert.equal(budget().launchesRemaining, 0);
+  assert.throws(() => holdStart(s, 1), /allowance/);
+});

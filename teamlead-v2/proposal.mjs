@@ -1,4 +1,5 @@
 import { hash } from "./files.mjs";
+import { limitsDigest, validateLimits } from "./budget.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 
 function check(ok, message) {
@@ -94,7 +95,14 @@ export function propose(s, e) {
   check(s.phase === "open", "Resume before proposing");
   check(text(e.key) && e.key !== s.proposal?.key, "Supply a new proposal key");
   const tasks = assignments(s, e.tasks);
-  s.proposal = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
+  const p = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
+  if (e.limits !== undefined || s.budget !== undefined) {
+    // Replacing the unstarted queue must not silently drop a session limit.
+    const limits = validateLimits(e.limits === undefined ? s.budget.limits : e.limits);
+    p.limits = { ...s.budget?.limits, ...limits };
+    p.limitsDigest = limitsDigest(s, p);
+  }
+  s.proposal = p;
 }
 
 export function decideProposal(s, e) {
@@ -107,7 +115,17 @@ export function decideProposal(s, e) {
     "Proposal contents changed",
   );
   check(["approve", "reject"].includes(e.op) && text(e.reason), "Record explicit owner decision");
-  check(e.tasks === undefined, "Amend tasks with a new proposal");
+  check(e.tasks === undefined && e.limits === undefined, "Amend tasks or limits with a new proposal");
+  if (p.limits !== undefined || p.limitsDigest !== undefined || s.budget !== undefined) {
+    check(
+      p.digest === digest &&
+        p.limitsDigest === limitsDigest(s, p) &&
+        e.session === s.history[0].at &&
+        e.proposalDigest === digest &&
+        e.limitsDigest === p.limitsDigest,
+      "Confirm the exact proposal, session and limits digest",
+    );
+  } else check(e.limitsDigest === undefined, "Unexpected limits digest");
   if (e.op === "approve") {
     check(s.phase === "open", "Resume before approving");
     // An amendment replaces only the unstarted queue. Keep live attempts and their evidence intact.
@@ -132,6 +150,10 @@ export function decideProposal(s, e) {
       });
     }
     s.tasks = retained;
+    if (p.limits) {
+      const { key, limits, limitsDigest } = p;
+      s.budget = { key, decisionKey: e.key, digest, limitsDigest, limits: { ...limits } };
+    }
   }
   p.status = e.op === "approve" ? "approved" : "rejected";
   p.reason = e.reason;
@@ -142,6 +164,7 @@ export function authorizeReservation(s, e) {
   check(s.phase === "open", "Cannot dispatch while suspended");
   const p = s.proposal;
   check(p?.status === "approved" && e.proposal === p.key, "Need exact approved proposal");
+  if (s.budget) check(e.session === s.history[0].at, "Confirm the approved limits session");
   const t = s.tasks.find((t) => t.id === e.id);
   const a = p.tasks.find((item) => item.id === e.id);
   check(a && same(t?.assignment, a), "Task outside approved proposal");

@@ -1,4 +1,5 @@
 import { assertAvailable } from "./selection.mjs";
+import { assertLaunchBudget, occupancy } from "./budget.mjs";
 import {
   active,
   cancel,
@@ -43,7 +44,7 @@ export function route(catalog, request) {
 }
 
 const limit = (n) => n === "unlimited" || (Number.isSafeInteger(n) && n >= 0);
-export { active };
+export { active, occupancy };
 export const current = (t) => t.attempts.at(-1);
 const str = (x) => typeof x === "string" && x.trim();
 const sha = (x) => typeof x === "string" && /^[a-f0-9]{40}$/.test(x);
@@ -63,9 +64,6 @@ function invalidate(s) {
     t.stale = Boolean(t.attempts.length && !fresh(s, t));
     if (t.stale && !active(current(t))) t.state = "stale";
   }
-}
-export function occupancy(s) {
-  return 1 + s.external + s.tasks.filter((t) => active(current(t))).length;
 }
 export function start(e) {
   check(
@@ -120,6 +118,14 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
   );
   checkRevision(s, e);
   check(s.phase !== "closed", "Session closed");
+  check(
+    (e.op === "propose" || e.limits === undefined) &&
+      e.maxLaunches === undefined &&
+      e.deadline === undefined,
+    "Set limits only in proposal.limits",
+  );
+  if (["reserve", "launch"].includes(e.op) && e.limitsDigest !== undefined)
+    check(e.limitsDigest === s.budget?.limitsDigest, "Stale limits digest");
   if (e.op === "reserve") authorizeReservation(s, e);
   const t = e.id ? task(s, e.id) : null,
     a = t && current(t);
@@ -211,11 +217,13 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
           !t.attempts.some((old) => old.strategy === e.strategy && old.base === e.base),
           "Change the failed strategy or document a changed condition",
         );
+      assertLaunchBudget(s);
       charge(s, t);
       t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
       t.attempts.push({
         key: e.key,
         proposal: e.proposal,
+        ...(s.budget && { limitsDigest: s.budget.limitsDigest }),
         clientRequestId: requestId(s, e.key),
         base: e.base,
         target,
@@ -234,7 +242,13 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
     case "launch":
       matches();
       check(fresh(s, t), "Dependency changed");
-      claimLaunch(s, t, a, e, reservationRoute(catalog, a.target), verifyBase);
+      // Git checks can take time. Sample the clock immediately before the
+      // one-use claim, still inside the same locked event transaction.
+      claimLaunch(s, t, a, e, reservationRoute(catalog, a.target), (assignment) => {
+        check(typeof verifyBase === "function", "Verify dispatch checkout");
+        verifyBase(assignment);
+        assertLaunchBudget(s, a);
+      });
       break;
     case "cancel":
       matches();

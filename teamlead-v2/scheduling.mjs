@@ -1,4 +1,5 @@
 import { isDeepStrictEqual as same } from "node:util";
+import { assertLaunchBudget, budgetSummary } from "./budget.mjs";
 import { hostEpoch, overlaps, writeClaim } from "./claims.mjs";
 import { hash, requireThat as check } from "./files.mjs";
 import { remainingCorrections } from "./integration.mjs";
@@ -113,6 +114,7 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
       project.stamp,
       bindingId(s),
       s.proposal.key,
+      ...(s.budget ? [s.budget.limitsDigest] : []),
       t.assignment,
       last?.key,
       driver,
@@ -139,6 +141,7 @@ export function readiness(s, boards, { catalog, capacity, byHost = {} } = {}, ve
         : {};
     const event = {
       id: t.id,
+      session: s.history[0].at,
       proposal: s.proposal?.key,
       base: assignment?.base,
       target: assignment?.target,
@@ -154,7 +157,23 @@ export function readiness(s, boards, { catalog, capacity, byHost = {} } = {}, ve
       blocked.push({ id: t.id, reason: error.message });
     }
   }
-  return { seats: project.seats, ready, blocked, tickets: Object.fromEntries(tickets) };
+  // Sample once for the whole queue, after potentially slow checkout checks.
+  let budget;
+  try {
+    budget = assertLaunchBudget(s);
+  } catch (error) {
+    budget = budgetSummary(s, Date.now());
+    for (const id of ready) blocked.push({ id, reason: error.message });
+    ready.length = 0;
+    tickets.clear();
+  }
+  return {
+    seats: project.seats,
+    ...(budget && { budget }),
+    ready,
+    blocked,
+    tickets: Object.fromEntries(tickets),
+  };
 }
 
 // Call immediately before policy.apply in the same locked transaction. Always
@@ -170,6 +189,7 @@ export function assertReservation(s, event, boards, { catalog, capacity } = {}, 
     "Stale reservation revision or session",
   );
   const admission = eligible(s, t, event, projectState(s, boards), { catalog, capacity }, p);
+  assertLaunchBudget(s);
   if (admission.epoch !== null || event.ticket !== undefined)
     check(admission.ticket === event.ticket, "Stale reservation ticket. Recheck readiness.");
   return admission;
@@ -237,6 +257,8 @@ export function assertDispatch(
     "Provider driver changed",
   );
   const project = projectState(s, boards);
+  check(project.seats.occupied <= PROJECT_LIMIT, "Project seat limit exceeded");
+  check(project.seats.local <= s.cap, "Team seat limit exceeded");
   const claim = writeClaim(s, assignment, p, project.aliases);
   check(same(claim, a.claim), "Write path changed. Reconcile before dispatch.");
   if (claim)
@@ -249,6 +271,7 @@ export function assertDispatch(
       );
     }
   verifyBase?.(assignment);
+  assertLaunchBudget(s, a);
 }
 
 // Only increases need admission. A project already above its limit must be able to drain.

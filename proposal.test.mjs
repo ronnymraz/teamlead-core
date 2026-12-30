@@ -243,3 +243,88 @@ test("a rejected result consumes one correction, even on duplicate reserve deliv
   assert.equal(s.tasks[0].attempts.length, 2);
   assert.equal(s.tasks[0].rejections, 1);
 });
+
+const session = "2026-01-01T01:00:00.000Z";
+function limitedBoard() {
+  return { ...board(), project: "repo", lead: "lead", history: [{ at: session }] };
+}
+function confirm(s) {
+  const { key: proposal, digest: proposalDigest, limitsDigest } = s.proposal;
+  return { ...decision, proposal, session, proposalDigest, limitsDigest };
+}
+
+test("limits are optional, strict and normalized before the owner sees the proposal", () => {
+  const s = limitedBoard();
+  propose(s, { key: "first", tasks: [task] });
+  const before = structuredClone(s);
+  for (const limits of [
+    null, [], {}, "unlimited", { maxLaunches: 1, typo: 2 },
+    ...[null, "1", true, -1, 0.1, Infinity, Number.MAX_SAFE_INTEGER + 1].map((maxLaunches) => ({
+      maxLaunches,
+    })),
+    ...[null, 0, "", "tomorrow", "2028-02-30T00:00:00Z", "2028-01-01T00:00:00"].map(
+      (deadline) => ({ deadline }),
+    ),
+  ]) {
+    assert.throws(() => propose(s, { key: "bad", tasks: [task], limits }));
+    assert.deepEqual(s, before);
+  }
+  const limits = { maxLaunches: 0, deadline: "2028-02-29T00:00:00Z" };
+  propose(s, { key: "p1", tasks: [task], limits });
+  limits.maxLaunches = 1;
+  assert.deepEqual(s.proposal.limits, { maxLaunches: 0, deadline: "2028-02-29T00:00:00.000Z" });
+  assert.equal(s.budget, undefined);
+  decideProposal(s, { ...confirm(s), op: "reject" });
+  assert.equal(s.budget, undefined);
+});
+
+test("bounded decisions pin the exact assignment, session, proposal and limits", () => {
+  const s = limitedBoard();
+  const plan = { key: "p1", tasks: [task], limits: { maxLaunches: 2 } };
+  propose(s, plan);
+  const owner = confirm(s);
+  for (const change of [
+    { session: undefined }, { proposalDigest: undefined }, { limitsDigest: undefined },
+    { limitsDigest: "old" }, { limits: plan.limits },
+  ]) {
+    assert.throws(() => decideProposal(s, { ...owner, ...change }));
+  }
+  for (const mutate of [
+    (v) => v.history[0].at = "2026-01-02T01:00:00.000Z",
+    (v) => v.lead = "other",
+    (v) => v.project = "other",
+    (v) => v.environment = "other",
+    (v) => v.proposal.key = "other",
+    (v) => v.proposal.limits.maxLaunches++,
+    (v) => delete v.proposal.limits,
+    (v) => delete v.proposal.limitsDigest,
+    (v) => v.proposal.tasks[0].scope.push("changed"),
+  ]) {
+    const changed = structuredClone(s);
+    mutate(changed);
+    assert.throws(() => decideProposal(changed, {
+      ...owner, session: changed.history[0].at, proposal: changed.proposal.key,
+    }));
+    assert.equal(changed.budget, undefined);
+  }
+  decideProposal(s, owner);
+  const original = structuredClone(s.budget);
+  propose(s, { ...plan, key: "p2", limits: { maxLaunches: 5 } });
+  assert.throws(() => decideProposal(s, { ...owner, proposal: "p2" }));
+  decideProposal(s, { ...confirm(s), op: "reject" });
+  assert.deepEqual(s.budget, original);
+  propose(s, { key: "p3", tasks: [task] });
+  assert.deepEqual(s.proposal.limits, original.limits);
+  assert.notEqual(s.proposal.limitsDigest, owner.limitsDigest);
+  decideProposal(s, confirm(s));
+  assert.equal(s.budget.key, "p3");
+});
+
+test("historical proposals without a digest remain usable without limits", () => {
+  const s = board();
+  propose(s, { key: "p1", tasks: [task] });
+  delete s.proposal.digest;
+  decideProposal(s, decision);
+  authorizeReservation(s, reserve);
+  assert.equal(s.budget, undefined);
+});
