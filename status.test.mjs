@@ -7,6 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import * as controls from "./teamlead-v2/controls.mjs";
+import { handoff } from "./teamlead-v2/handoff.mjs";
 import { integrationStatus } from "./teamlead-v2/integration.mjs";
 import { apply, start } from "./teamlead-v2/policy.mjs";
 import { compactBoard } from "./teamlead-v2/retention.mjs";
@@ -377,11 +378,11 @@ function scenarios() {
     t.observe("build", "running", { followup: { taskId: "native-next", runId: "native-run" } });
     const at = { id: "build", attempt: t.last("build").key };
     const local = (state, extra) => t.send("observe", { ...at, state, ...extra });
-    const ask = (updatedAt) =>
+    const ask = (updatedAt, signal, question = { question: secret }) =>
       t.send("reconcile", {
         ...at,
         source: "reply",
-        question: secret,
+        ...question,
         native: {
           taskId: "native-next",
           childRunId: "native-run",
@@ -390,6 +391,7 @@ function scenarios() {
           hasPendingQuestion: true,
           hasPendingChildRuns: false,
           updatedAt,
+          ...signal,
         },
       });
     return { ...t, local, ask };
@@ -407,6 +409,14 @@ function scenarios() {
   answered.local("running");
   answered.ask(early);
   add("answered", answered.s, recent(answered.s, 1));
+
+  // The follow-up waits for its child runs, first without a question and then with one.
+  const children = pair();
+  const busy = { status: "waiting", workState: "working", hasPendingChildRuns: true };
+  children.ask(undefined, { ...busy, hasPendingQuestion: false }, {});
+  add("child-wait", structuredClone(children.s), recent(children.s, 1));
+  children.ask(undefined, busy);
+  add("child-question", children.s, recent(children.s, 1));
 
   // The approval predates structured evidence. The fourth confirmed blocker follows it.
   const upgraded = team();
@@ -1660,6 +1670,182 @@ function tests() {
     for (const name of reached) assert.ok(seen[name] >= 10, name + " " + seen[name]);
   });
 
+  const childWait = { hasPendingQuestion: false, hasPendingChildRuns: true };
+  const worded = { question: secret };
+  // One task with one live run, so that no other task can account for a question.
+  const solo = team();
+  solo.plan(work("build"));
+  solo.reserve("build");
+  solo.launch("build");
+  solo.observe("build", "running");
+  // Every reader of one saved board. The core's own handoff keeps only questions with words.
+  const surfaces = (s) => {
+    const after = statusSnapshot(s, { since: cursor(s, s.revision - 1) });
+    const [item] = after.changes.items;
+    assert.deepEqual(reread(s), item);
+    const [{ id }] = s.tasks;
+    const { blockers } = task(after, id);
+    const asks = blockers.includes("question");
+    const [text, report, alert] = [formatStatus, formatReport, formatTransitions].map((f) => f(after));
+    assert.equal(after.decisions.items.some((d) => d.kind === "question"), asks);
+    assert.equal(new RegExp("Pending decisions: question " + id).test(text), asks);
+    assert.equal(new RegExp("Pending decisions: question " + id).test(report), asks);
+    assert.equal(/blocked by question/.test(text), asks);
+    assert.doesNotMatch(JSON.stringify(after) + report + alert, /PRIVATE|native-/);
+    const { unfinished, update } = handoff({ board: s, thread: s.lead, git: { head: base } });
+    const saved = Boolean(unfinished.find((t) => t.id === id)?.question);
+    // A core with a plain summary for chat takes it from the same evidence.
+    if (update) assert.equal(/worker has a question/.test(update), saved);
+    if (saved) assert.ok(asks);
+    return { asks, saved, alert, item, blockers };
+  };
+
+  test("a wait for child runs is not a question", () => {
+    for (const [run, live] of [[{}, solo.s], [other, follow(solo.s)]])
+      for (const [status, signal, words, asks] of [
+        ["running", childWait, {}, false],
+        ["waiting", childWait, {}, false],
+        ["running", { hasPendingQuestion: false }, {}, false],
+        ["waiting", { hasPendingQuestion: false }, {}, false],
+        ["running", { hasPendingQuestion: true }, worded, true],
+        ["running", { hasPendingQuestion: true }, {}, true],
+        ["running", { ...childWait, hasPendingQuestion: true }, worded, true],
+        ["waiting", { ...childWait, hasPendingQuestion: true }, {}, true],
+        // A wait that does not rule a question out could be one.
+        ["waiting", { hasPendingQuestion: undefined }, {}, true],
+      ]) {
+        const name = JSON.stringify([run, status, signal, words]);
+        const s = reply(live, { ...run, status, ...signal }, words);
+        const { item, blockers, alert, saved, ...read } = surfaces(s);
+        assert.equal(item.outcome, s.tasks[0].state, name);
+        if (status === "waiting") assert.equal(item.outcome, "waiting", name);
+        assert.deepEqual([read.asks, item.question, item.notable], [asks, asks, asks], name);
+        assert.deepEqual(blockers, asks ? ["question"] : [], name);
+        assert.equal(alert !== "", asks, name);
+        assert.equal(saved, asks && Boolean(words.question), name);
+      }
+
+    // A result is still announced, and says that the rest of the attempt asks nothing.
+    const wait = reply(follow(solo.s), { ...other, status: "waiting", ...childWait });
+    const failed = { status: "failed", workState: "result_available", hasPendingQuestion: false };
+    const { asks, item, alert } = surfaces(reply(wait, failed));
+    assert.deepEqual([asks, item.question, item.notable], [false, false, true]);
+    assert.equal(alert, "r9 build reconcile waiting; run 1 of 2 failed; no question pending");
+  });
+
+  test("a wait for child runs hides no question and announces none", (t) => {
+    const { timers } = t.mock;
+    timers.enable({ apis: ["Date"], now: Date.parse(now) });
+    const stamp = () => new Date(Date.now()).toISOString();
+    const step = (f) => {
+      timers.tick(1000);
+      return f();
+    };
+    const waits = (s, signal) => step(() => reply(s, { status: "waiting", ...childWait, ...signal }));
+    const live = step(() => follow(solo.s));
+
+    // Contact with one run is lost, the other asks, and then the first waits for its children.
+    for (const words of [worded, {}]) {
+      const lost = step(() => local(live, "unknown"));
+      const quiet = surfaces(waits(lost, { ...other, updatedAt: stamp() }));
+      assert.deepEqual([quiet.asks, quiet.item.notable, quiet.alert], [false, false, ""]);
+      const asked = step(() => reply(lost, { ...other, updatedAt: stamp() }, words));
+      const first = surfaces(asked);
+      assert.deepEqual([first.asks, first.item.notable], [true, true]);
+      assert.equal(first.blockers.includes("attempt-uncertain"), recovering);
+      assert.equal(surfaces(waits(asked, { updatedAt: step(stamp) })).asks, true);
+      // The other way around, the question is still announced when it arrives.
+      const later = surfaces(
+        step(() => reply(waits(live, {}), { ...other, updatedAt: stamp() }, words)),
+      );
+      assert.deepEqual([later.asks, later.item.notable], [true, true]);
+      assert.match(later.alert, /pending decisions: question build/);
+    }
+
+    // An older wait that arrives late does not close a question, with or without words.
+    for (const words of [worded, {}]) {
+      const updatedAt = step(stamp);
+      const asked = step(() => reply(live, { ...other, updatedAt: stamp() }, words));
+      const late = surfaces(waits(asked, { ...other, updatedAt }));
+      assert.deepEqual([late.asks, late.item.notable, late.alert], [true, false, ""]);
+      // A newer one closes it on a core that compares dates. Another core keeps it open.
+      const newer = surfaces(waits(asked, { ...other, updatedAt: step(stamp) }));
+      assert.deepEqual([newer.asks, newer.alert], [!recovering, ""]);
+    }
+
+    // An answered question stays answered through later waits and a late copy.
+    const updatedAt = step(stamp);
+    const asked = step(() => local(live, "waiting", worded));
+    const answered = step(() => local(asked, "running"));
+    const after = surfaces(waits(answered, { ...other, updatedAt: stamp() }));
+    assert.deepEqual([after.asks, after.item.notable, after.alert], [false, false, ""]);
+    const copy = surfaces(step(() => reply(answered, { ...other, updatedAt }, worded)));
+    assert.deepEqual([copy.asks, copy.item.notable], [!recovering, !recovering]);
+
+    // Without evidence of its cause, a saved wait on an older board can still be a question.
+    const saved = structuredClone(live);
+    saved.tasks[0].state = saved.tasks[0].attempts[0].state = "waiting";
+    const pending = (s) => statusSnapshot(s).decisions.items.some((d) => d.kind === "question");
+    assert.equal(pending(saved), true);
+    delete saved.history;
+    assert.equal(pending(saved), true);
+    const child = waits(live, other);
+    assert.equal(pending(child), false);
+    const last = child.history.at(-1);
+    const { native: lost, ...damaged } = JSON.parse(last.payload);
+    last.payload = JSON.stringify(damaged);
+    assert.equal(pending(child), true);
+    delete child.tasks[0].attempts[0].followups[0].taskId;
+    assert.equal(pending(child), true);
+    last.payload = "{";
+    assert.equal(pending(child), true);
+  });
+
+  test("waits for child runs follow the question that the board saved", (t) => {
+    const { timers } = t.mock;
+    timers.enable({ apis: ["Date"], now: Date.parse(now) });
+    const seen = { asks: 0, waits: 0, quiet: 0 };
+    for (let seed = 1; seed <= 40; seed++) {
+      let n = seed;
+      const random = (size) => {
+        n = (Math.imul(n, 1103515245) + 12345) & 0x7fffffff;
+        return (n >>> 12) % size;
+      };
+      const pick = (items) => items[random(items.length)];
+      const boards = [follow(solo.s)];
+      const dates = [undefined];
+      for (let i = 0; i < 24; i++) {
+        timers.tick(1000);
+        dates.push(new Date(Date.now()).toISOString());
+        const s = boards.at(-1);
+        const signal = {
+          ...pick([{}, other]),
+          status: pick(["running", "waiting"]),
+          hasPendingQuestion: !random(3),
+          hasPendingChildRuns: !random(2),
+          updatedAt: pick([dates.at(-1), pick(dates)]),
+        };
+        // Every question has words here, so the board alone shows whether one is open.
+        const words = signal.hasPendingQuestion && { question: secret + i };
+        boards.push(
+          random(4)
+            ? reply(s, signal, words)
+            : local(s, ...pick([["running"], ["unknown"], ["waiting", { question: secret + i }]])),
+        );
+      }
+      for (const s of boards.slice(1)) {
+        const name = "seed " + seed + " revision " + s.revision;
+        const { asks, saved, item } = surfaces(s);
+        const [{ state, question }] = s.tasks;
+        assert.deepEqual([asks, saved, item.question], Array(3).fill(Boolean(question)), name);
+        assert.equal(item.outcome, state, name);
+        if (!asks && state !== "unknown") assert.equal(item.notable, false, name);
+        seen[asks ? "asks" : state === "waiting" ? "waits" : "quiet"]++;
+      }
+    }
+    for (const [name, total] of Object.entries(seen)) assert.ok(total >= 50, name + " " + total);
+  });
+
   // Tries the reservation that the next step would need.
   const reserves = (board, id) => {
     const t = board.tasks.find((item) => item.id === id);
@@ -2549,7 +2735,8 @@ function tests() {
             tally("question");
           } else tally("quiet");
           const before = boards[i - 1].tasks[0].state;
-          if (before !== a.state && a.state === "waiting") assert.ok(item.notable, name);
+          if (before !== a.state && a.state === "waiting")
+            assert.equal(item.notable, item.question || settled >= 0, name);
         } else assert.equal(item.run, null, name);
         if (item.op === "observe") {
           assert.equal(item.outcome, t.state, name);

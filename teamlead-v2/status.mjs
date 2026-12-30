@@ -26,7 +26,8 @@
 //             open, for example, when later progress does not answer it.
 //   question  for observe and reconcile, whether a question was pending afterwards. It does
 //             not depend on the outcome. One run can wait for an answer while contact with
-//             another is lost, and the attempt is then unknown with a question pending.
+//             another is lost, and the attempt is then unknown with a question pending. An
+//             attempt that only waits for its child runs is waiting with no question.
 //   run       for reconcile, the one native run the evidence was about, as { number, total,
 //             status }. A run can fail or finish while the attempt continues, or be the
 //             last one to report after a newer run decided the result.
@@ -45,7 +46,9 @@
 // A task is blocked by "question" while any run of its live attempt waits for an answer, also
 // when "attempt-uncertain" applies. Only the fact is reported, never the words. An event is
 // announced as a question when the core took one from it. A late copy of an answered question
-// is not.
+// is not. Neither is a wait for child runs, which is routine progress. Native evidence asks
+// when hasPendingQuestion is true, or when it is waiting and does not rule a question out. A
+// saved wait that the history does not explain counts as a question, so none is lost.
 //
 // Integration seams. Status runs the core's own rules on scratch copies, so changes to
 // them carry over without an edit here:
@@ -53,7 +56,8 @@
 //                                   for observe, reconcile, review and dispute (replay)
 //   controls.recoveryView           optional. The state and open questions of a live attempt,
 //                                   as recovery and handoff read them from the history. A
-//                                   core without it keeps a question only while waiting
+//                                   core without it keeps a question only while waiting, and
+//                                   takes evidence from the newest run only
 //   integration.integrationStatus   the gate, and its optional disposition of structured
 //                                   review evidence. Without one, reviews.evidence is null
 //   proposal.authorizeReservation   the proposal check (proposalBlocker)
@@ -773,11 +777,20 @@ function continuous(board, history, revision) {
   });
 }
 
-// Evidence that asks something, with or without the words.
+// Evidence that asks something, with or without the words. A run can also wait only for its
+// child runs, and native evidence then says that no question is pending.
 const asks = ({ op, state, native: n }) =>
   op === "observe"
     ? state === "waiting"
-    : op === "reconcile" && (n?.status === "waiting" || n?.hasPendingQuestion === true);
+    : op === "reconcile" &&
+      (n?.hasPendingQuestion === true ||
+        (n?.status === "waiting" && n.hasPendingQuestion !== false));
+
+// Evidence of a wait for any reason.
+const waits = (e) =>
+  asks(e) ||
+  (e.op === "reconcile" &&
+    (e.native?.status === "waiting" || e.native?.hasPendingChildRuns === true));
 
 const wordless = (h) => asks(h.event) && !words(h.event.question);
 
@@ -791,22 +804,55 @@ function projection(board, t, history) {
   }
 }
 
-// Whether the live attempt has a question that nobody has answered. The state cannot tell,
-// because an uncertain run hides the wait of another. The board saves only a question with
-// words, so one without them gets its event key instead and the core decides if it is open.
+// The run that native evidence is about. A repeated task ID needs the run ID as well.
+function runOf(a, n) {
+  const same = runs(a).filter((run) => run.taskId === n.taskId);
+  return same.length === 1
+    ? same[0]
+    : same.find((run) => run.runId === (n.childRunId ?? n.remoteChild?.runId));
+}
+
+// Whether the history shows a wait that no question is part of, for a core that sets the state
+// from the last observation or the last progress of the newest run. Such a core keeps a
+// question through later waits, so everything since the last progress counts.
+function waitsWithoutQuestion(a, own) {
+  let shown = false;
+  for (const { event: e } of own.toReversed()) {
+    if (e.op === "reconcile") {
+      const run = e.native && runOf(a, e.native);
+      // Evidence without a clear run cannot rule anything out.
+      if (!run) return false;
+      if (run !== runs(a).at(-1) || terminalStates.has(e.native.status)) continue;
+    } else if (e.op !== "observe") continue;
+    if (asks(e)) return false;
+    if (e.native?.status !== "waiting") return shown || waits(e);
+    shown = true;
+  }
+  return shown;
+}
+
+// Whether the live attempt has a question that nobody has answered. The state cannot tell. An
+// uncertain run hides the wait of another, and a wait can be for child runs only. The board
+// saves only a question with words, so one without them gets its event key instead and the
+// core decides if it is open.
 function questionPending(board, t, history) {
   const a = t.attempts.at(-1);
   if (!active(a)) return false;
-  if (a.state === "waiting" || words(t.question)) return true;
-  // Work that is being stopped needs no answer unless the core saved the question.
-  if (a.state === "stopping") return false;
+  // What the board shows by itself. Work that is being stopped needs no answer otherwise.
+  const saved = words(t.question);
+  if (a.state === "stopping") return saved;
+  const shown = saved || a.state === "waiting";
   const own = history.slice(1).filter((h) => h?.key === a.key || h?.event.attempt === a.key);
+  if (!core.recoveryView) return saved || (shown && !waitsWithoutQuestion(a, own));
   // The core has just read a scratch board this way, so only a question without words is left.
-  if (board.current && !own.some(wordless)) return false;
+  if (board.current && !own.some(wordless)) return saved;
   const worded = own.map((h) =>
     wordless(h) ? { ...h, payload: JSON.stringify({ ...h.event, question: h.key }) } : h,
   );
-  return Boolean(projection(board, t, [history[0], ...worded])?.questions.length);
+  const view = projection(board, t, [history[0], ...worded]);
+  if (view?.questions.length) return true;
+  // The core found nothing open. That settles it only when the history shows a wait at all.
+  return shown && !(view && own.some((h) => waits(h.event)));
 }
 
 const slot = (id, attempt) => JSON.stringify([id, attempt]);
@@ -919,26 +965,23 @@ function replayAttempt(trace, record, index, wanted) {
     asks(e) &&
     advance(saved, prior, record, index, key).tasks[0].question === key &&
     (!words(e.question) || t.question === e.question);
-  return { question, ...attemptEffect(t, e, key, prior.tasks[0].state, asked) };
+  return { question, ...attemptEffect(t, e, key, prior.tasks[0].state, question, asked) };
 }
 
-function attemptEffect(t, e, key, before, asked) {
+function attemptEffect(t, e, key, before, question, asked) {
   const [a] = t.attempts;
+  // A wait without a question is routine progress, like running.
+  const routine = a.state === "running" || (a.state === "waiting" && !question);
   if (e.op === "observe")
     // A core can keep an open question when a progress report does not answer it.
     return {
       outcome: a.state,
-      notable: asked || (a.state !== "running" && (a.state === e.state || a.state !== before)),
+      notable: asked || (!routine && (a.state === e.state || a.state !== before)),
     };
   const all = runs(a);
   const n = e.native;
   const ended = all.find((run) => run.outcome?.key === key);
-  const same = all.filter((run) => run.taskId === n.taskId);
-  const about =
-    ended ??
-    (same.length === 1
-      ? same[0]
-      : same.find((run) => run.runId === (n.childRunId ?? n.remoteChild?.runId)));
+  const about = ended ?? runOf(a, n);
   return {
     outcome: a.state,
     run: {
@@ -946,7 +989,7 @@ function attemptEffect(t, e, key, before, asked) {
       total: all.length,
       status: oneOf(nativeStates, ended ? ended.outcome.status : n.status),
     },
-    notable: Boolean(ended) || asked || (a.state === "waiting" && before !== a.state),
+    notable: Boolean(ended) || asked || (!routine && a.state === "waiting" && before !== a.state),
   };
 }
 
@@ -1504,6 +1547,7 @@ function transitionText(i) {
   if (terminalStates.has(run?.status) && (run.total > 1 || run.status !== i.outcome))
     parts.push("run " + run.number + " of " + run.total + " " + run.status);
   if (i.question === true && i.outcome !== "waiting") parts.push("question pending");
+  if (i.question === false && i.outcome === "waiting") parts.push("no question pending");
   if (i.requires === "assessment") parts.push("assessment required");
   else if (i.requires === UNKNOWN) parts.push("assessment requirement unknown");
   return parts.join("; ");

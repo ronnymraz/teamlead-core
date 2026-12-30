@@ -367,6 +367,20 @@ test("questions and assessments agree with inline status over stdio, read again 
   assert.equal(asks(answered.snapshot), waits);
   assert.equal(/^r\d+ build reconcile/m.test(answered.text), waits);
 
+  // A wait for child runs is progress. The same wait with a question needs an answer.
+  for (const [name, pending] of [
+    ["child-wait", false],
+    ["child-question", true],
+  ]) {
+    const { snapshot, text } = await follow(fixtures[name]);
+    const [item] = snapshot.changes.items;
+    assert.equal(item.outcome, "waiting");
+    assert.deepEqual([item.question, item.notable, asks(snapshot)], [pending, pending, pending]);
+    assert.deepEqual(snapshot.tasks.items[0].blockers, pending ? ["question"] : []);
+    assert.equal(/question/.test(text), pending);
+    assert.equal(/^r\d+ build reconcile waiting$/m.test(text), pending);
+  }
+
   const upgraded = await follow(fixtures.upgraded);
   assert.deepEqual(
     upgraded.snapshot.changes.items.map((c) => [c.outcome, c.requires]),
