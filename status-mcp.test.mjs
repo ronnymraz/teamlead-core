@@ -381,6 +381,33 @@ test("questions and assessments agree with inline status over stdio, read again 
     assert.equal(/^r\d+ build reconcile waiting$/m.test(text), pending);
   }
 
+  // An answer from an earlier version stays one, before and after the first newer event.
+  for (const [name, seen, alerts] of [
+    ["answer-recorded", [["running", false, false]], []],
+    ["contact-lost", [["unknown", false, true]], ["r9 build observe unknown"]],
+    [
+      "contact-restored",
+      [
+        ["unknown", false, true],
+        ["running", false, false],
+      ],
+      ["r9 build observe unknown"],
+    ],
+  ]) {
+    const { snapshot, text } = await follow(fixtures[name]);
+    const { items } = snapshot.changes;
+    assert.deepEqual(items.map((c) => [c.outcome, c.question, c.notable]), seen, name);
+    assert.deepEqual(text.match(/^r\d+ .*$/gm) ?? [], alerts, name);
+    assert.equal(asks(snapshot), false);
+    assert.doesNotMatch(text, /question/);
+  }
+  const { board: restored, request: missed } = fixtures["contact-restored"];
+  save(restored);
+  const first = { since: missed.since, changeLimit: 1 };
+  const { result } = await observe(grant(restored)).status({ ...first, format: "text" });
+  const [alert, more] = result.content[0].text.match(/^(r\d+|More) .*$/gm);
+  assert.deepEqual([alert, more], ["r9 build observe unknown", "More changes after revision 9."]);
+
   const upgraded = await follow(fixtures.upgraded);
   assert.deepEqual(
     upgraded.snapshot.changes.items.map((c) => [c.outcome, c.requires]),

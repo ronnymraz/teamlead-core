@@ -62,11 +62,16 @@
 //                                   review evidence. Without one, reviews.evidence is null
 //   proposal.authorizeReservation   the proposal check (proposalBlocker)
 //   scheduling.readiness            the limit on repeated failures (retriesExhausted)
+//   controls.preserveRecordedAnswer optional. Finds the undated reply that an earlier version
+//                                   took as the answer to a question, before the core's next
+//                                   write saves its event key as legacyAnswerKey
 // The replay relies on three details: reconcile stores outcome.key as the event key, the
 // newest open question becomes t.question, and only reserve, launch, observe and reconcile
 // change an attempt's state. A board does not store the state that an event left behind, so a
 // rule that changes later also changes how older events are read. A review from before
 // structured evidence is the exception. The core now refuses it, so the rule of its time applies.
+// An undated answer from an earlier version is another, but only while the core can name it. A
+// core names the one that was current at its first write to a live attempt, and none before it.
 //
 // scheduling combines the phase with explicit owner approval and nothing else:
 //   allowed            open, and the current proposal is approved
@@ -859,10 +864,24 @@ const slot = (id, attempt) => JSON.stringify([id, attempt]);
 
 const sameRun = (x, y) => x.taskId === y.taskId && x.runId === y.runId;
 
+// The event key of an undated reply that an earlier version took as the answer to a question. A
+// newer core keeps the question open after such a reply, unless the attempt has this key. The
+// key is saved with the core's next write. Until then the core finds it on a copy.
+function recordedAnswer({ at, ...binding }, t, a, history) {
+  if (a.legacyAnswerKey || a !== t.attempts.at(-1)) return a.legacyAnswerKey;
+  const copy = structuredClone(t);
+  try {
+    core.preserveRecordedAnswer?.({ ...binding, history, tasks: [copy] }, copy);
+  } catch {
+    // Damaged evidence shows no answer.
+  }
+  return copy.attempts.at(-1).legacyAnswerKey;
+}
+
 // A scratch board with one attempt, as it was before its first event. The attempt keeps its
 // identity, which never changes once recorded. Facts without an event of their own, as on
 // older boards, count as present from the start.
-function traceAttempt({ at, ...binding }, t, a, logged, followed, asking) {
+function traceAttempt({ at, ...binding }, t, a, logged, followed, asking, legacyAnswerKey) {
   const unlogged = [...a.followups];
   for (const run of followed) {
     const i = unlogged.findIndex((saved) => sameRun(saved, run));
@@ -874,6 +893,7 @@ function traceAttempt({ at, ...binding }, t, a, logged, followed, asking) {
   });
   const { key, clientRequestId, host, launch: claim, childThreadId, remoteChild } = a;
   const identity = { key, clientRequestId, host, launch: claim, childThreadId, remoteChild };
+  if (legacyAnswerKey) identity.legacyAnswerKey = legacyAnswerKey;
   const first = { ...before(a), ...identity, state: "reserved", followups: unlogged.map(before) };
   const scratch = { id: t.id, deps: [], pins: {}, attempts: [first] };
   return {
@@ -1115,7 +1135,8 @@ function replay({ environment, project, lead, history: [{ at }], tasks }, histor
       const id = slot(t.id, a.key);
       const added = followed.get(id) ?? [];
       const open = asking.has(t) && a === t.attempts.at(-1);
-      attempts.set(id, traceAttempt(binding, t, a, logged, added, open));
+      const answer = recordedAnswer(binding, t, a, history);
+      attempts.set(id, traceAttempt(binding, t, a, logged, added, open, answer));
     }
   }
   for (const [i, record] of history.entries()) {

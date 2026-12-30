@@ -170,6 +170,15 @@ function unstructured(s, fields = {}) {
   return s;
 }
 
+// Saves the last reply the way a core that ignored source dates did, which is as the answer to
+// any open question. On such a core this changes nothing.
+function answeredBefore(s) {
+  const [t] = s.tasks;
+  t.state = t.attempts.at(-1).state = "running";
+  t.question = null;
+  return s;
+}
+
 function scenarios() {
   const out = {};
   const add = (name, board, request = {}) => (out[name] = { board, request: { now, ...request } });
@@ -417,6 +426,37 @@ function scenarios() {
   add("child-wait", structuredClone(children.s), recent(children.s, 1));
   children.ask(undefined, busy);
   add("child-question", children.s, recent(children.s, 1));
+
+  // An earlier core took undated progress as the answer. Then contact is lost and comes back.
+  const resumed = team();
+  resumed.plan(work("build"));
+  resumed.reserve("build");
+  resumed.launch("build");
+  resumed.observe("build", "running", { runId: "native-run" });
+  const report = (native, question) =>
+    resumed.send("reconcile", {
+      id: "build",
+      attempt: resumed.last("build").key,
+      source: "reply",
+      ...(question && { question }),
+      native: {
+        taskId: "native-task-build",
+        childThreadId: "native-thread-build",
+        childRunId: "native-run",
+        status: "running",
+        hasPendingQuestion: false,
+        hasPendingChildRuns: false,
+        ...native,
+      },
+    });
+  report({ hasPendingQuestion: true }, secret);
+  report({});
+  answeredBefore(resumed.s);
+  add("answer-recorded", structuredClone(resumed.s), recent(resumed.s, 1));
+  resumed.observe("build", "unknown");
+  add("contact-lost", structuredClone(resumed.s), recent(resumed.s, 1));
+  report({ updatedAt: resumed.s.history.at(-1).at });
+  add("contact-restored", resumed.s, recent(resumed.s, 2));
 
   // The approval predates structured evidence. The fourth confirmed blocker follows it.
   const upgraded = team();
@@ -1844,6 +1884,81 @@ function tests() {
       }
     }
     for (const [name, total] of Object.entries(seen)) assert.ok(total >= 50, name + " " + total);
+  });
+
+  test("an answer that an earlier version recorded stays answered in every change", (t) => {
+    const { timers } = t.mock;
+    timers.enable({ apis: ["Date"], now: Date.parse(now) });
+    const step = (f) => {
+      timers.tick(1000);
+      return f(new Date(Date.now()).toISOString());
+    };
+    const quiet = { childRunId: "native-run", hasPendingQuestion: false };
+    const live = step(() => local(solo.s, "running", { runId: "native-run" }));
+    const asked = step(() => reply(live, { ...quiet, hasPendingQuestion: true }, worded));
+    const answers = {
+      undated: (s) => answeredBefore(reply(s, quiet)),
+      dated: (s, updatedAt) => reply(s, { ...quiet, updatedAt }),
+      local: (s) => local(s, "running"),
+    };
+    const lose = (s) => local(s, "unknown");
+    const resume = (s, updatedAt) => reply(s, { ...quiet, updatedAt });
+    const wait = (s) => reply(s, { ...quiet, ...childWait, status: "waiting" });
+    const ask = (s, updatedAt) =>
+      reply(s, { ...quiet, hasPendingQuestion: true, updatedAt }, { question: secret + " new" });
+    // Each step with the state, question and notice that its change must always have.
+    const answered = ["running", false, false];
+    const lost = [lose, "unknown", false, true];
+    const back = [resume, "running", false, false];
+    const again = [ask, "waiting", true, true];
+    const paths = [
+      [lost, back, again, back],
+      [lost, again, back, lost],
+      [[wait, "waiting", false, false], lost, back],
+      [back, lost, back],
+      // Updates that do not concern the task come first.
+      [[(s) => act(s, "note"), null, null, false], lost, back],
+    ];
+    for (const [name, answer] of Object.entries(answers))
+      for (const [i, path] of paths.entries()) {
+        const boards = [step((at) => answer(asked, at))];
+        const expected = [answered];
+        for (const [move, ...change] of path) {
+          boards.push(step((at) => move(boards.at(-1), at)));
+          expected.push(change);
+        }
+        for (const [n, s] of boards.entries())
+          for (const from of [asked.revision, boards[0].revision]) {
+            const at = [name, "path " + i, "revision " + s.revision, "since " + from].join(", ");
+            const want = expected.slice(from - asked.revision, n + 1);
+            const before = structuredClone(s);
+            const since = cursor(s, from);
+            const { changes, decisions } = statusSnapshot(s, { since });
+            const seen = changes.items.map((c) => [c.outcome, c.question, c.notable]);
+            assert.deepEqual(seen, want, at);
+            const packed = statusSnapshot(large(s), { since }).changes.items;
+            assert.deepEqual(packed.slice(0, -1), changes.items, at);
+            // A client that reads one change at a time gets the same ones, and no other alert.
+            for (const [j, item] of changes.items.entries()) {
+              const page = statusSnapshot(s, { since: cursor(s, from + j), changeLimit: 1 });
+              assert.deepEqual(page.changes.items, [item], at);
+              const [line] = formatTransitions(page).split("\n").filter((l) => /^r\d/.test(l));
+              const alert = `r${item.revision} build ${item.op} ${item.outcome}`;
+              assert.equal(line, item.notable ? alert : undefined, at);
+            }
+            const pending = decisions.items.some((d) => d.kind === "question");
+            assert.equal(pending, expected[n][1] === true, at);
+            assert.deepEqual(s, before, at);
+          }
+        surfaces(boards.at(-1));
+      }
+
+    // Without that decision on the board, the same reply is no answer to a core that wants a date.
+    const open = step(() => reply(asked, quiet));
+    const later = step(() => lose(open));
+    const { item, asks } = surfaces(later);
+    assert.deepEqual([asks, item.question], [recovering, recovering]);
+    assert.deepEqual(reread(later, step((at) => resume(later, at))), item);
   });
 
   // Tries the reservation that the next step would need.
