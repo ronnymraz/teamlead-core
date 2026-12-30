@@ -11,7 +11,9 @@ git clone https://github.com/ronnymraz/teamlead-core.git
 cd teamlead-core
 ```
 
-Review the installer before running it. To run the tests locally without installing the skill, use Node 24 and run `node --test test.mjs *.test.mjs evals/behavior/run.test.mjs`. The [behavior replay guide](./evals/behavior/README.md) covers the public scenarios.
+Review the installer before running it. To run the tests locally without installing the skill, use Node 24 and run `node --test test.mjs *.test.mjs evals/*/*.test.mjs`. See the [behavior replay](./evals/behavior/README.md), [reviewer evals](./evals/review/README.md) and [correction worker evals](./evals/worker/README.md). The offline controls verify the graders. They do not measure actual model quality.
+
+Use `node teamlead-v2/tl.mjs brief review` or `node teamlead-v2/tl.mjs brief worker` to print the same instructions used by the paired evals. Include the applicable brief alongside the exact assignment and evidence. These commands do not start work or change a board.
 
 ## Install once on this Mac
 

@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { independentReview, integrationStatus, preflight } from "./integration.mjs";
 import { controlStatus, recoveryPlan } from "./controls.mjs";
 import { hostStatus, updateHost } from "./claims.mjs";
+import { reviewBrief, workerBrief } from "./review-brief.mjs";
 import { selectCases } from "./cases.mjs";
 import { assertAvailable } from "./selection.mjs";
 import { assertBudget, assertDispatch, reserve, readiness } from "./scheduling.mjs";
@@ -188,6 +189,10 @@ function run() {
   const [cmd = "show", sub, path, expected] = args;
   const thread = process.env.T3CODE_THREAD_ID;
   if (cmd === "recover") return thread ? restore(readBoard(process.cwd(), thread, id), thread) : "";
+  if (cmd === "brief") {
+    check(args.length === 2 && (sub === "review" || sub === "worker"), "Use brief review or brief worker");
+    return sub === "review" ? reviewBrief() : workerBrief();
+  }
   const p = project();
   const verifyBase = (state) => {
     let git;
@@ -285,7 +290,7 @@ function run() {
     if (cmd === "show") return state ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
-      "Use sessions, show, board, controls, reconcile, host, cases, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
+      "Use sessions, show, board, controls, reconcile, host, cases, brief, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
     );
   }
   const data = JSON.parse(sub ?? stdin());
