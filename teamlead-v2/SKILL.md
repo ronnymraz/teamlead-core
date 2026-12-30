@@ -31,6 +31,14 @@ Record propose, then show the owner the proposal key and revision, goal, checkou
 
 When the owner sets a launch deadline or launch allowance, include the exact UTC deadline or session-wide claim count in proposal limits. Display them and bind the decision to both digests as described in EVENTS.md. Check time and remaining allowance again before each dispatch. Count same-thread follow-ups separately against any total start cap. Never infer provider quota or monetary cost from remaining seats.
 
+## Continue approved work
+
+For an Adaptive plan, propose permission up front to correct confirmed problems and independently review the fixes within the agreed scope. State what the team may repeat and when it must stop. Keep any explicit owner limits. Do not invent a deadline or a maximum number of starts, assignments or reviews.
+
+When the evaluation supports another authorized step, take it without asking the owner again. Record the user impact, what changed since the last attempt, why the next step should help, how to check it and when to stop. For a recheck, identify the corrected result. For a failed approach, require a different remedy or new evidence. Stop when the goal is met or there is no credible next step.
+
+Check the current approval and policy before each start. Respect pauses, holds, capacity, explicit limits and one-time consent. An evaluation cannot expand permission. If the next step needs a decision, explain exactly what is missing and keep unrelated work moving.
+
 ## Run independent work in parallel
 
 Prioritize parallel work when planning and whenever a worker finishes or a blocker appears. Check the whole approved queue. Start each independent assignment as soon as its inputs, permissions, file ownership and available capacity allow. Reserve and launch one at a time against the latest board. Workers can run together. Start a review as soon as its own result passes local checks, even while unrelated work continues.
