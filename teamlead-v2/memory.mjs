@@ -15,6 +15,7 @@ import { memoryHealth, overlap } from "./health.mjs";
 import {
   attemptResolver,
   caseList,
+  eventOrder,
   fields,
   evidenceFor,
   incidents,
@@ -135,7 +136,9 @@ function candidates(p, input, rows) {
   const notes = lessonNotes(p);
   const active = activeLessons(p, notes);
   const retired = retiredLessons(p, notes);
-  const { candidates: derived, excluded } = lessonCandidates(rows, attemptResolver(p));
+  const attemptOf = attemptResolver(p);
+  const { candidates: derived, excluded } = lessonCandidates(rows, attemptOf);
+  const order = eventOrder(rows, attemptOf);
   const verified = active.filter(({ rule }) => {
     try {
       validateLesson(p, rule);
@@ -153,15 +156,15 @@ function candidates(p, input, rows) {
     // Only an occurrence recorded after the retired evidence can reopen a rule. One
     // published from another source has no recorded order, so it stays retired. A missing
     // or unrelated incident leaves the order unknown, so the candidate returns for review.
-    const position = (evidence) => rows.findIndex(({ id }) => evidence === evidenceFor(id));
-    const latest = position(item.evidence);
+    const cited = (evidence) => rows.find(({ id }) => evidence === evidenceFor(id));
+    const latest = cited(item.evidence);
     const seen = ({ evidence }) => {
-      const at = position(evidence);
-      if (at === -1) return !citesIncident(evidence);
+      const row = cited(evidence);
+      if (!row) return !citesIncident(evidence);
       const related = ["component", "behavior", "taskType", "version"].every(
-        (k) => rows[at][k] === rows[latest][k],
+        (k) => row[k] === latest[k],
       );
-      return related && at >= latest;
+      return related && order.get(row.id) >= order.get(latest.id);
     };
     const withdrawn = retired.some((rule) => states(rule) && seen(rule));
     if (published || withdrawn)

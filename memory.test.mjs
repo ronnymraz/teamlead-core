@@ -1710,3 +1710,133 @@ test("a reviewer settles a lesson held by an unproven statement", (t) => {
   assert.deepEqual([item.status, item.conflicts], ["needs-review", []]);
   assert.ok(command("promote", { ...topic, id: item.id }).revision);
 });
+
+// Another name for the board session: 08:49 on the next day in a zone ahead of UTC.
+const aheadOfUtc = (session) => {
+  const [binding, at] = session.split("/");
+  const local = new Date(Date.parse(at) + 345 * 60000).toISOString();
+  return binding + "/" + local.replace("Z", "+05:45");
+};
+
+test("a late alias of an earlier event is neither a recurrence nor newer evidence", (t) => {
+  const { command, record, update, p } = boardFixture(t);
+  const later = { ...covered, diagnosis: "Skipped CSV" };
+  const first = update(record("c-run", correction), covered);
+  const next = record("a-again", { ...correction, sourceEvent: "owner-2" });
+  assert.equal(next.status, "reopened");
+  // The alias keeps the links of its first delivery, which no check had missed.
+  const alias = record("c-run-task", { ...correction, session: aheadOfUtc(first.session) });
+  assert.deepEqual(
+    [alias.duplicate, alias.reopened, alias.missedCaseIds, alias.session],
+    [false, undefined, undefined, first.session],
+  );
+  // Its passing check does not cover the real recurrence.
+  update(alias, covered);
+  assert.deepEqual(command("candidates").candidates, []);
+  update(next, later);
+  const [item] = command("candidates").candidates;
+  assert.match(item.evidence, new RegExp(next.id));
+  retire(command, command("promote", { ...topic, id: item.id }).revision);
+  const history = memory(p, "read", topic.path).content;
+  const reasons = () => command("candidates").excluded.map((entry) => entry.reason);
+  for (const [attempt, sourceEvent] of [
+    ["c-run-native", "owner-1"],
+    ["a-again-task", "owner-2"],
+    ["a-again-native", "owner-2"],
+  ]) {
+    const row = record(attempt, { ...correction, sourceEvent });
+    assert.deepEqual(reasons(), ["retired by review"], attempt);
+    update(row, sourceEvent === "owner-2" ? later : covered);
+    assert.deepEqual(reasons(), ["retired by review"], attempt);
+  }
+  assert.equal(memory(p, "read", topic.path).content, history);
+  // A new source event on the same attempt is new evidence.
+  update(record("a-again-task", { ...correction, sourceEvent: "owner-3" }), later);
+  assert.equal(command("candidates").candidates.length, 1);
+});
+
+test("a retired lesson returns when no board proves that two names are one event", (t) => {
+  const start = (attempt) => {
+    const tools = boardFixture(t);
+    tools.update(tools.record(attempt, correction), covered);
+    const [{ id }] = tools.command("candidates").candidates;
+    retire(tools.command, tools.command("promote", { ...topic, id }).revision);
+    assert.deepEqual(tools.command("candidates").candidates, []);
+    return (name, session) => {
+      const row = tools.record(name, { ...correction, ...(session && { session }) });
+      tools.update(row, { ...covered, diagnosis: "Skipped CSV" });
+      return tools.command("candidates").candidates.length;
+    };
+  };
+  // Two attempts share a-run, an unknown name proves nothing and a-again is another attempt.
+  assert.equal(start("a-run")("a-run-native"), 1);
+  assert.equal(start("c-run")("unknown"), 1);
+  assert.equal(start("c-run")("a-again"), 1);
+  const session = bindingId({ environment: "local", project: "repo", lead: "lead" }) + "/";
+  assert.equal(start("c-run")("c-run-task", session + boardAt.replace("678", "679")), 1);
+  assert.equal(start("c-run")("c-run-task", session + boardAt.replace("Z", "+01:00")), 1);
+  assert.equal(start("c-run")("c-run-task", session + boardAt), 0);
+});
+
+test("a review of one delivery decides every unreviewed delivery of the same event", (t) => {
+  const alarm = { classification: "false-alarm" };
+  for (const [first, second] of [
+    ["c-run", "c-run-task"],
+    ["c-run-native", "c-run"],
+  ]) {
+    const { command, record, update } = boardFixture(t);
+    const kinds = () => command("list").map((row) => row.classification);
+    const one = record(first, correction);
+    const reviewed = update(one, alarm);
+    const two = record(second, { ...correction, cause: "reworded" });
+    assert.deepEqual([two.status, two.decisionFrom], ["excluded", one.id]);
+    assert.deepEqual(kinds(), ["false-alarm", "false-alarm"]);
+    // The delivery stays as written, and coverage cannot be claimed for it.
+    assert.equal(
+      command("read", { id: two.id }).source.classification,
+      correction.classification,
+    );
+    assert.throws(() => update(two, covered), /cannot count as coverage/);
+    // A changed decision follows. A review of the delivery itself takes precedence.
+    const changed = update(reviewed, { classification: "defect" });
+    assert.deepEqual(kinds(), ["defect", "defect"]);
+    update(changed, alarm);
+    const own = command("list")[1];
+    update(own, { classification: "safety" });
+    assert.deepEqual(kinds(), ["false-alarm", "safety"]);
+    // Reviews that disagree decide nothing for a third delivery.
+    const third = first === "c-run" ? "c-run-native" : "c-run-task";
+    assert.equal(record(third, correction).classification, correction.classification);
+  }
+});
+
+test("a decision applied after coverage keeps every stored delivery readable", (t) => {
+  const { command, record, update } = boardFixture(t);
+  const one = record("c-run", correction);
+  update(record("c-run-task", correction), covered);
+  assert.equal(command("candidates").candidates.length, 1);
+  update(one, { classification: "false-alarm" });
+  const [, alias] = command("list");
+  assert.deepEqual([alias.status, alias.verification, alias.resolved], ["excluded", null, false]);
+  assert.deepEqual(command("candidates").candidates, []);
+  assert.deepEqual(command("status").unresolved, []);
+});
+
+test("a review never decides another finding, event, attempt or ambiguous name", (t) => {
+  const { record, update } = boardFixture(t);
+  update(record("c-run", correction), { classification: "false-alarm" });
+  update(record("a-run", correction), { classification: "false-alarm" });
+  for (const [attempt, changes] of [
+    ["c-run-task", { behavior: "row-loss" }],
+    ["c-run-task", { component: "importer", sourceEvent: "owner-1b" }],
+    ["c-run-native", { sourceEvent: "owner-2" }],
+    ["a-again", {}],
+    ["a-run-native", {}],
+    ["unknown", {}],
+    ["c-run-task", { session: "f".repeat(64) + "/" + boardAt }],
+  ]) {
+    const row = record(attempt, { ...correction, ...changes });
+    assert.equal(row.classification, correction.classification, attempt);
+    assert.equal(row.decisionFrom, undefined);
+  }
+});

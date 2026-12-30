@@ -894,7 +894,7 @@ function team(t, ids, { lead = "lead", deps = {}, live = catalog(claude(), codex
     Object.fromEntries(outcomes(labels).excluded.map((row) => [row.task, row.reason]));
   const select = (history) => run(["select"], { catalog: live, ...work, history }).target.model;
   const helpers = { send, task, latest, bound, launch, native, settle, finish, accept, review };
-  return { ...helpers, state, session, object, incident, outcomes, archive, reasons, select };
+  return { ...helpers, run, state, session, object, incident, outcomes, archive, reasons, select };
 }
 const three = ["a", "b", "c"];
 
@@ -1299,4 +1299,42 @@ test("a follow-up run on other or unreported settings withholds the outcome", (t
   );
   assert.equal(board.reasons().b, "more than one execution setting");
   assert.equal(board.reasons().c, "execution settings not confirmed");
+});
+
+test("a reviewed false alarm stays out of history when it arrives under a native ID", (t) => {
+  const board = team(t, three);
+  for (const id of three) {
+    board.finish(id);
+    board.accept(id);
+    board.review(id);
+  }
+  const interventions = () => {
+    const { history } = board.outcomes();
+    return history.map((row) => row.avoidableInterventions);
+  };
+  const { history: before } = board.outcomes();
+  const review = ({ id, revision }, classification) =>
+    board.run(["memory", "incident", "update"], {
+      ...{ id, revision, classification },
+      ...{ reviewer: "fixture", reason: "Owner confirmed" },
+    });
+  const original = board.incident();
+  assert.deepEqual(interventions(), [1, 0, 0]);
+  const reviewed = review(original, "false-alarm");
+  const session = board.session.replace("Z", "+00:00");
+  assert.equal(board.incident({ session }).duplicate, true);
+  for (const attempt of ["a-run-task", "a-run-native"]) {
+    assert.equal(board.incident({ session, attempt }).duplicate, false);
+    assert.deepEqual(board.outcomes().history, before);
+  }
+  assert.equal(board.select(board.outcomes().history), board.select(before));
+  // A different event or attempt is still charged, and so is a changed decision.
+  board.incident({ attempt: "b-run-task" });
+  assert.deepEqual(interventions(), [0, 1, 0]);
+  const reminder = board.incident({ attempt: "a-run-task", sourceEvent: "owner-2" });
+  assert.deepEqual(interventions(), [1, 1, 0]);
+  review(reminder, "defect");
+  assert.deepEqual(interventions(), [0, 1, 0]);
+  review(reviewed, "avoidable-correction");
+  assert.deepEqual(interventions(), [1, 1, 0]);
 });

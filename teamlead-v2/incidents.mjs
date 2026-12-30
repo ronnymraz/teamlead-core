@@ -311,9 +311,32 @@ const routeFields = ["provider", "model"];
 
 const linksOf = ({ prior, protections = [] }) => (prior ? [prior] : protections);
 
+// Reviewers settle these facts about an event. Coverage belongs to one record only.
+const decisions = ["classification", "cause", "lesson"];
+const reviewed = ({ updates }, field) => updates.some((change) => Object.hasOwn(change, field));
+
+// Apply reviews of other deliveries of this event where this record has none of its own.
+// A changed classification or cause voids earlier coverage, as it does in review().
+function inherit(row, record, decided) {
+  for (const field of decisions) {
+    const from = decided[field];
+    if (!from || reviewed(record, field) || row[field] === from[field]) continue;
+    row[field] = from[field];
+    row.decisionFrom = from.id;
+    if (field === "lesson") continue;
+    for (const key of ["owner", "reproduction"]) row[key] ??= from[key];
+    Object.assign(row, { verification: null, resolved: false, exception: null });
+    delete row.diagnosis;
+    delete row.fixedRevision;
+  }
+}
+
 // The stored source keeps the session name as delivered. Rows use the canonical name, so
 // every reader attributes and counts them alike. origin can replace or drop a link.
-function projectRecord(record, origin = (link) => link) {
+function projectRecord(
+  record,
+  { links = linksOf(record), origin = (link) => link, decided = {} } = {},
+) {
   const { id, source, updates, sequence } = record;
   validateSource(source);
   const row = {
@@ -331,7 +354,7 @@ function projectRecord(record, origin = (link) => link) {
   for (const k of withheld) delete row[k];
   if (withheld.length) row.withheld = withheld;
   const known = new Map();
-  for (const link of linksOf(record)) {
+  for (const link of links) {
     fields(link, ["id", "group", "caseIds"]);
     check(
       /^[a-f0-9]{64}$/.test(link.id) && /^[a-f0-9]{64}$/.test(link.group),
@@ -353,6 +376,8 @@ function projectRecord(record, origin = (link) => link) {
     review(row, change);
     match();
   }
+  inherit(row, record, decided);
+  match();
   if (missed.size && failure(row.classification)) {
     row.reopened = true;
     row.reopenedFrom = missed.keys().next().value;
@@ -730,7 +755,7 @@ const eventOf = ({ session, attempt, sourceEvent }) => ({
 
 function records(p, attemptOf) {
   const path = safe(p.root, directory);
-  if (!fs.existsSync(path)) return [];
+  if (!fs.existsSync(path)) return { items: [], optionsFor: () => ({}) };
   const project = projectId(p);
   const all = [];
   const damaged = (entry) => Error("Cannot verify private incident " + entry);
@@ -769,21 +794,50 @@ function records(p, attemptOf) {
   }
   all.sort((a, b) => a.record.sequence - b.record.sequence);
   const originOf = originReader(all, attemptOf);
-  return all.map((item) => {
-    const { text, record } = item;
-    const project = () => projectRecord(record, originOf(item));
+  const deliveries = new Map();
+  for (const item of all) {
+    const key = eventKey({ ...item.record.source, ...item.event }, attemptOf);
+    if (!deliveries.has(key)) deliveries.set(key, []);
+    deliveries.get(key).push(item);
+    item.key = key;
+  }
+  // A later delivery of an event keeps what its first delivery was linked to.
+  const context = (key) => {
+    const [first] = deliveries.get(key) ?? [];
+    return first && { links: linksOf(first.record), origin: originOf(first) };
+  };
+  const decidedFor = new Map();
+  const guarded = (item, read) => {
     try {
-      return { ...item, project, row: { ...project(), revision: hash(text) } };
+      return read();
     } catch {
-      throw damaged(record.id + ".json");
+      throw damaged(item.record.id + ".json");
     }
+  };
+  for (const [key, items] of deliveries) {
+    const decided = {};
+    for (const field of decisions) {
+      const [row, ...others] = items
+        .filter(({ record }) => reviewed(record, field))
+        .map((item) => guarded(item, () => projectRecord(item.record, context(key))));
+      // Reviews that disagree settle nothing for the deliveries without one.
+      if (row && others.every((other) => other[field] === row[field])) decided[field] = row;
+    }
+    decidedFor.set(key, decided);
+  }
+  const optionsFor = (key) => ({ ...context(key), decided: decidedFor.get(key) });
+  const items = all.map((item) => {
+    const { text, record, key } = item;
+    const project = () => projectRecord(record, optionsFor(key));
+    return { ...item, project, row: { ...guarded(item, project), revision: hash(text) } };
   });
+  return { items, optionsFor };
 }
 
 // The caller holds the project lock across discovery, recurrence calculation and publication.
 export function incidents(p, action, input = {}) {
   const attemptOf = attemptResolver(p);
-  const all = records(p, attemptOf);
+  const { items: all, optionsFor } = records(p, attemptOf);
   const rows = classify(
     all.map(({ row }) => row),
     attemptOf,
@@ -810,8 +864,9 @@ export function incidents(p, action, input = {}) {
     const record = { format: 1, project, id, sequence, source, updates: [] };
     // Freeze one protection per possible cause, even before triage. A check
     // added tomorrow cannot have missed an incident recorded today.
-    const protections = new Map();
-    for (const row of rows) {
+    const options = optionsFor(eventKey({ ...source, ...event }, attemptOf));
+    const protections = new Map((options.links ?? []).map((link) => [link.group, link]));
+    for (const row of options.links ? [] : rows) {
       if (
         row.component === source.component &&
         row.behavior === source.behavior &&
@@ -824,7 +879,7 @@ export function incidents(p, action, input = {}) {
       }
     }
     if (protections.size) record.protections = [...protections.values()];
-    const row = classify([...rows, projectRecord(record)], attemptOf).at(-1);
+    const row = classify([...rows, projectRecord(record, options)], attemptOf).at(-1);
     const text = encode(record);
     check(Buffer.byteLength(text) <= 1024 * 1024, "Incident exceeds 1 MiB");
     prepareCollection(p, "incidents");
@@ -846,6 +901,10 @@ export function incidents(p, action, input = {}) {
   classify(
     rows.map((row) => (row.id === id ? updated : row)),
     attemptOf,
+  );
+  check(
+    !change.verification || !ignored(updated.classification),
+    "Excluded event cannot count as coverage",
   );
   check(!updated.resolved || updated.status === "resolved", "Coverage required before resolution");
   check(!change.exception || updated.unresolvedException, "No unresolved coverage requirement");
