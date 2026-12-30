@@ -9,7 +9,7 @@ import {
   requestId,
   resume,
 } from "./controls.mjs";
-import { boundReview, checkStatus, remainingCorrections } from "./integration.mjs";
+import { approvedReview, boundReview, checkStatus, remainingCorrections } from "./integration.mjs";
 import {
   checkRepeat,
   correctionNeeds,
@@ -419,6 +419,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
       check(
         boundReview(s, e),
         "Need a fresh independent review of the exact result from another provider",
+      );
+      check(
+        approvedReview(s, e),
+        "This older review has no approved driver. Propose a new review assignment for the verdict",
       );
       const repeated = checkRepeat(t, e);
       // Stored apart from reviews so that no reader can mistake it for a clean verdict.

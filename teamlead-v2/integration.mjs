@@ -133,12 +133,34 @@ export function boundReview(board, e) {
   );
 }
 
+// A new verdict needs the driver the owner approved for the review, not only the reserved one.
+// Verdicts already on older boards keep their meaning, so this is not part of boundReview.
+const approvedDriver = (review) =>
+  text(review.assignment?.driverKind) && review.assignment.driverKind === last(review)?.driverKind;
+
+export function approvedReview(board, e) {
+  const review = board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
+  return !!review && approvedDriver(review);
+}
+
 // Only a consistent approval of a current, locally accepted result can support integration.
+// It does not count while a required check of that review could not run.
 export function independentReview(board, e) {
   if (!approves(e) || !boundReview(board, e)) return false;
   const review = board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
-  return completed(review) && fresh(board, review);
+  return completed(review) && fresh(board, review) && checkStatus(review) !== "unavailable";
 }
+
+// Another reviewer's approval does not stand in for a required check that could not run.
+const withheldReview = (board, t) =>
+  board.tasks.find(
+    (r) =>
+      r.assignment?.role === "review" &&
+      r.deps.includes(t.id) &&
+      last(r)?.state === "completed" &&
+      r.commit === t.commit &&
+      checkStatus(r) === "unavailable",
+  );
 
 export function integrationStatus(board, id) {
   const t = find(board, id);
@@ -230,9 +252,19 @@ export function integrationStatus(board, id) {
         "clarify",
         "The evidence request is recorded on the implementation. Send the missing evidence to this reviewer and record a fresh verdict.",
       );
-    return recorded
-      ? result("recorded", "The verified verdict is recorded on the implementation.")
-      : result("record", "Record the verdict against the exact implementation attempt.");
+    if (checked === "unavailable")
+      return result(
+        "check",
+        "A required check of this review could not run. Restore it and record the result on this review. An approval from it does not count until then.",
+      );
+    if (recorded)
+      return result("recorded", "The verified verdict is recorded on the implementation.");
+    return result(
+      "record",
+      approvedDriver(t)
+        ? "Record the verdict against the exact implementation attempt."
+        : "This older review has no approved driver, so Core refuses a new verdict from it. Propose a new review assignment.",
+    );
   }
   if (checked === "unavailable")
     return result(
@@ -246,6 +278,14 @@ export function integrationStatus(board, id) {
     return result(
       "revalidate",
       "Reconcile the missing route and result evidence before integration.",
+    );
+  const withheld = withheldReview(board, t);
+  if (withheld)
+    return result(
+      "review",
+      "A required check of review " +
+        withheld.id +
+        " could not run. Restore it and record the result on that review. Until then, do not record it as passed or failed.",
     );
   if (!review)
     return result(

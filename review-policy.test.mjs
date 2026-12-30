@@ -450,6 +450,144 @@ test("a rejected strategy is not new because its task has a new ID", () => {
   reserve("W2", { strategy: "Rebuild the queue from receipts" });
 });
 
+// Adds an unstarted replacement for W, which has the same base and scope.
+function replacement(f, extra) {
+  const tasks = f.s.tasks.map((t) => t.assignment);
+  f.send("propose", { tasks: [...tasks, f.assign("N", 0, extra)] });
+  f.send("approve", { proposal: f.s.proposal.key, reason: "owner" });
+  return (strategy, fields) => f.reserve("N", { strategy, ...fields });
+}
+
+test("a rejected strategy stays rejected through a live, failed or no-edit correction and a dispute", () => {
+  const f = board();
+  const { W, review, send, work, verify, reserve, settle, refuse } = f;
+  review(0, blocker("a"));
+  reserve("W", { strategy: "Append each receipt", correction: correction(["a"]) });
+  settle("W", newSha);
+  verify();
+  reserve("R0");
+  settle("R0", newSha);
+  const { key } = review(0, blocker("b"));
+  const start = replacement(f);
+  const refused = () => {
+    for (const strategy of ["append each receipt.", "method 0"])
+      refuse(/Change the failed strategy/, () => start(strategy));
+  };
+  refused();
+  const second = { baseline: newSha, remedy: "Rebuild from receipts" };
+  reserve("W", { strategy: "Rebuild", correction: correction(["b"], second) });
+  refused();
+  settle("W", undefined, "failed");
+  assert.equal(W.state, "failed");
+  refused();
+  reserve("W", { strategy: "Rebuild again" });
+  settle("W", newSha);
+  assert.equal(W.state, "completed");
+  refused();
+  send("dispute", { ...work(), review: key, findings: ["b"], proof: "Q2 kept", reason: "ask" });
+  refused();
+  // The worker made no edit, so its own approach has not failed.
+  start("Rebuild again");
+});
+
+test("a changed result, a passing check or a withdrawal releases the strategy", () => {
+  const changed = board();
+  changed.review(0, blocker("a"));
+  const start = replacement(changed);
+  changed.refuse(/Change the failed strategy/, () => start("method 0"));
+  changed.send("change", { ...changed.work(), commit: newSha, correction: correction(["a"]) });
+  start("method 0");
+
+  const f = board();
+  const { send, work, reserve, settle, refuse } = f;
+  const again = replacement(f);
+  send("check", { ...work(), pass: false, proof: "Queue test fails" });
+  reserve("W", { correction: correction([]) });
+  settle("W", sha);
+  refuse(/Change the failed strategy/, () => again("method 0"));
+  send("check", { ...work(), pass: true, proof: "Queue test passes" });
+  again("method 0");
+
+  const withdrawn = board();
+  const { key } = withdrawn.review(0, blocker("a"));
+  const retry = replacement(withdrawn);
+  withdrawn.reserve("W", { correction: correction(["a"]) });
+  withdrawn.settle("W", sha);
+  withdrawn.refuse(/Change the failed strategy/, () => retry("method 0"));
+  withdrawn.send("resolve", {
+    ...withdrawn.work(), review: key, ...withdrawn.who(0), proof: "traced", reason: "wrong",
+  });
+  retry("method 0");
+});
+
+test("another task cannot reuse a failed remedy after its correction became stale", () => {
+  const f = board();
+  const { W, review, send, verify, reserve, settle, refuse, task } = f;
+  review(0, blocker("a"));
+  reserve("W", { correction: correction(["a"]) });
+  settle("W", newSha);
+  verify();
+  reserve("R0");
+  settle("R0", newSha);
+  review(0, blocker("b"));
+  replacement(f)("Rebuild from receipts");
+  settle("N", "c".repeat(40));
+  const N = task("N");
+  const result = { id: "N", attempt: N.attempts[0].key, commit: N.commit };
+  send("check", { ...result, pass: false, proof: "Queue test fails" });
+  const next = (extra) => ({
+    strategy: "retry",
+    correction: correction([], { baseline: N.commit, ...extra }),
+  });
+  refuse(/already failed/, () => reserve("N", next()));
+  // An upstream change marks W stale. Its rejection still stands.
+  W.state = "stale";
+  refuse(/already failed/, () => reserve("N", next()));
+  reserve("N", next({ remedy: "Store each receipt separately" }));
+});
+
+test("comparisons keep different files apart and still match one file or wording", () => {
+  const scoped = (first, second) => {
+    const f = board(0);
+    const tasks = [f.assign("A", 0, { scope: first }), f.assign("B", 0, { scope: second })];
+    f.send("propose", { tasks: [f.W.assignment, ...tasks] });
+    f.send("approve", { proposal: f.s.proposal.key, reason: "owner" });
+    f.reserve("A", { strategy: "Add missing rows" });
+    f.settle("A");
+    const result = { id: "A", attempt: f.task("A").attempts[0].key, commit: sha };
+    f.send("check", { ...result, pass: false, proof: "Rows missing" });
+    return { ...f, retry: () => f.reserve("B", { strategy: "add missing  rows." }) };
+  };
+  const file = "src/order-items.js";
+  for (const other of [
+    "src/order/items.js",
+    "src/order_items.js",
+    "src/order.items.js",
+    ["src/order", "items.js"],
+    [file, "src/order/items.js"],
+    "src/orders.js",
+  ])
+    scoped(file, other).retry();
+  for (const [first, second] of [
+    [".env", "env"],
+    ["order-items", "order/items"],
+    ["Dockerfile-dev", "Dockerfile.dev"],
+  ])
+    scoped(first, second).retry();
+  for (const [first, second] of [
+    [file, file],
+    [file, [file]],
+    [file, "`./src/order-items.js`."],
+    ["Fix " + file + ", then src/list.js", "fix (" + file + ") then: src/list.js."],
+    [[file, "src/list.js"], file + ", src/list.js"],
+    ["src/orders/", "src/orders"],
+    ["Fix the re-order queue!", "fix  the re order QUEUE"],
+  ]) {
+    const { refuse, retry } = scoped(first, second);
+    refuse(/Change the failed strategy/, retry);
+  }
+});
+
 test("a launch failure keeps the approved correction without another charge", () => {
   const { W, review, reserve, settle, verify, refuse } = board();
   review(0, blocker("a"));
@@ -566,6 +704,59 @@ test("older boards keep their records, holds and replay, but not their submissio
   refuse(/Reproduce the problem first/, () => reserve("W"));
   reserve("W", { correction: correction(rejected.findings) });
   assert.equal(W.corrections, 1);
+});
+
+test("a review without an approved driver keeps its records but cannot add a verdict", () => {
+  const { s, W, event, send, work, who, refuse, status, task, assign, reserve, settle } = board();
+  delete task("R0").assignment.driverKind;
+  assert.match(status("R0").next, /Propose a new review assignment/);
+  const fields = { ...work(), ...who(0), proof: "inspected" };
+  for (const outcome of [verdict(), verdict(blocker()), verdict(question("q"))])
+    refuse(/no approved driver/, () => send("review", { ...fields, ...outcome }));
+  task("R0").assignment.driverKind = "another";
+  refuse(/no approved driver/, () => send("review", { ...fields, ...verdict() }));
+  delete task("R0").assignment.driverKind;
+  // Stored before the upgrade, when Core accepted the reserved driver alone.
+  const old = event("review", { ...fields, reject: false, findings: [] });
+  W.reviews.push(old);
+  s.history.push({ key: old.key, at: "2026-01-01T00:00:00.000Z", payload: JSON.stringify(old) });
+  s.revision++;
+  assert.equal(status().action, "preflight");
+  assert.equal(status("R0").action, "recorded");
+  assert.equal(apply(s, structuredClone(old)), false);
+  W.reviews.pop();
+  assert.equal(status().action, "review");
+  send("propose", { tasks: [assign("R9", 2)] });
+  send("approve", { proposal: s.proposal.key, reason: "owner" });
+  reserve("R9");
+  settle("R9");
+  const { key } = task("R9").attempts[0];
+  const reviewer = { reviewer: key + "-thread", reviewerAttempt: key };
+  send("review", { ...fields, ...reviewer, ...verdict() });
+  assert.equal(status().action, "preflight");
+});
+
+test("an unavailable reviewer check withholds approval and keeps objections", () => {
+  const { W, send, review, status, who, task, work, refuse, verify } = board();
+  const own = { id: "R0", attempt: who(0).reviewerAttempt, commit: sha, proof: "No simulator" };
+  send("check", { ...own, unavailable: true });
+  assert.equal(status("R0").action, "check");
+  review(0);
+  assert.deepEqual([status().action, status().ready], ["review", false]);
+  assert.match(status().next, /R0 could not run/);
+  send("check", { ...own, pass: true, proof: "Simulator passes" });
+  assert.equal(status().action, "preflight");
+  assert.equal(status("R0").action, "recorded");
+  send("check", { ...own, unavailable: true });
+  assert.equal(status().ready, false);
+  assert.equal(task("R0").state, "completed");
+  const rejected = review(0, blocker("a"));
+  assert.deepEqual([W.state, W.rejections], ["blocked", 1]);
+  assert.equal(status().action, "correct");
+  refuse(/Outstanding rejection/, () => send("accept", { ...work(), reason: "skip" }));
+  send("resolve", { ...work(), review: rejected.key, ...who(0), proof: "traced", reason: "wrong" });
+  verify();
+  assert.match(status().next, /R0 could not run/);
 });
 
 test("an older rejection without finding names can be corrected or disputed as a whole", () => {

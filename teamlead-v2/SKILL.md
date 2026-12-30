@@ -67,7 +67,7 @@ Before recording a verdict, verify it yourself. Check that the workflow is suppo
 
 If Core refuses a verdict, nothing was recorded. Do not edit the reviewer's claims to make it pass. Ask the reviewer for the missing part. If it cannot supply it now, record its concern as clarify so that the result stays held.
 
-Record a required check as passed, failed or unavailable. Leave it unrecorded if nobody ran it, and report it as missing. An unavailable check is not a failure and does not count as a pass. No verdict replaces a required check.
+Record a required check as passed, failed or unavailable. Leave it unrecorded if nobody ran it, and report it as missing. An unavailable check is not a failure and does not count as a pass. This also applies to a review's own checks: record the result on the review task before relying on its approval. No verdict replaces a required check.
 
 ## Corrections
 

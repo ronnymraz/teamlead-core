@@ -5,13 +5,23 @@ const texts = (v) => Array.isArray(v) && v.length > 0 && [...v].every(text);
 const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const line = (v) => v.trim().replace(/\s+/g, " ");
-// Compare wording without case, spacing or punctuation. Meaning stays with the lead.
+// Compare wording without case, spacing or punctuation. A word that looks like a file name keeps
+// its punctuation, because src/order-items.js and src/order/items.js are different files. Case is
+// ignored there too, as it is for write claims. Meaning stays with the lead.
+const FILE = /[\\/_]|^\.[\p{L}\p{N}]|[^.]\.[^.]/u;
 const plain = (v) =>
   v
     .normalize("NFKC")
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim() || v.trim();
+    .split(/\s+/)
+    .map((word) => {
+      const name = word
+        .replace(/^["'`(]+|["'`),.;:!?]+$/g, "")
+        .replace(/^(?:\.\/)+|\/+$/g, "");
+      return FILE.test(name) ? name : word.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    })
+    .filter(Boolean)
+    .join(" ") || v.trim();
 const PLACEHOLDER =
   /^(?:n\/?a|none|unknown|tbd|todo|not (?:run|tested|checked|available)|[^\p{L}\p{N}]+)\.?$/iu;
 const stated = (v) => text(v) && !PLACEHOLDER.test(v.trim());
@@ -244,17 +254,35 @@ export function validateDispute(t, e) {
   return { key, rev, commit, review, reviewer: r.reviewer, findings };
 }
 
-// A remedy failed when its attempt finished and the task was blocked again.
+const failure = (t, match) =>
+  t.checks.findLast(match)?.pass === false ||
+  t.reviews.some((r) => r.reject && match(r) && !t.resolved?.includes(r.key)) ||
+  (t.assessment?.hold === true && match(t.assessment));
+
+// Finished attempts of a task whose last result is still rejected or failing. A new reservation,
+// a failed launch or a worker that made no edit moves the task out of blocked, but settles
+// nothing. A withdrawal, a passing check or a different commit does.
+function failedAttempts(t) {
+  const done = t.attempts.filter((a) => a.state === "completed");
+  if (t.state === "blocked") return done;
+  const commit = t.commit ?? done.at(-1)?.commit;
+  if (!commit || !failure(t, (e) => e.commit === commit)) return [];
+  // Returning the rejected commit unchanged did not try the new approach.
+  return done.filter((a, i) => i < done.length - 1 || failure(t, (e) => e.attempt === a.key));
+}
+
+// A remedy failed when its attempt finished and the task needed another one.
 function failedRemedies(board, t) {
-  return board.tasks.flatMap((task) =>
-    (task.remedies ?? [])
+  return board.tasks.flatMap((task) => {
+    const failed = failedAttempts(task);
+    return (task.remedies ?? [])
       .filter(
         (r, i, all) =>
           task.attempts.find((a) => a.key === r.attempt)?.state === "completed" &&
-          (i < all.length - 1 || task.state === "blocked"),
+          (i < all.length - 1 || failed.some((a) => a.key === r.attempt)),
       )
-      .map((r) => ({ ...r, local: task === t })),
-  );
+      .map((r) => ({ ...r, local: task === t }));
+  });
 }
 
 export function validateCorrection(board, t, correction, checkFailed) {
@@ -316,21 +344,17 @@ export function validateCorrection(board, t, correction, checkFailed) {
 // A new task ID does not make a rejected approach new.
 export function repeatsFailedStrategy(board, t, { base, strategy }) {
   const scope = (task) => plain([task.assignment?.scope ?? []].flat().join(" "));
-  return board.tasks.some(
-    (other) =>
-      (other === t ||
-        (other.state === "blocked" &&
-          other.assignment?.role === "implementation" &&
-          t.assignment?.role === "implementation" &&
-          scope(other) === scope(t))) &&
-      other.attempts.some(
-        (a) =>
-          (other === t || a.state === "completed") &&
-          a.base === base &&
-          text(a.strategy) &&
-          plain(a.strategy) === plain(strategy),
-      ),
-  );
+  const tried = (other) => {
+    if (other === t) return other.attempts;
+    const replaces =
+      other.assignment?.role === "implementation" &&
+      t.assignment?.role === "implementation" &&
+      scope(other) === scope(t);
+    return replaces ? failedAttempts(other) : [];
+  };
+  return board.tasks
+    .flatMap(tried)
+    .some((a) => a.base === base && text(a.strategy) && plain(a.strategy) === plain(strategy));
 }
 
 // Older findings can be prose. Only short identifiers leave the board through status.

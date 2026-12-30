@@ -42,6 +42,7 @@ Send review with the implementation's id, attempt and commit, the review thread 
 - A blocker needs every field in the example. Use local evidence references. Use method deterministic when every run fails, controlled for a forced valid order of events, and repeated for at least two observed failures. A single failure among passing runs is not a blocker.
 - An observation or needs-evidence item needs id, disposition and reason. It can include runs and failures.
 - List required checks the reviewer could not run in checksNotRun. This does not replace the lead's own check events.
+- Record a required check of the review itself with check on the review task. While it is unavailable, an approval from that review does not count and the implementation cannot pass preflight or landing, even with another reviewer's approval. The verdict stays recorded and applies again once a passing result is recorded on the review. Objections apply throughout.
 
 Core refuses missing or contradictory evidence and leaves the board unchanged. That includes the older form without reviewEvidence. Existing records without it keep their earlier meaning, and existing holds remain.
 
@@ -49,7 +50,7 @@ A clarify verdict is stored under clarifications. It holds acceptance, preflight
 
 The fourth rejection, or four distinct confirmed blockers on one commit, sets the assessment hold. Observations, evidence requests, withdrawn findings, repeated IDs and duplicate deliveries do not count toward the four blockers. A withdrawn rejection still counts as a rejection.
 
-An older review assignment without an approved driverKind cannot submit a formal verdict. Propose a new review assignment for it.
+An older review assignment without an approved driverKind cannot submit a formal verdict, even if its reservation has a driverKind. Propose a new review assignment for it. Verdicts it recorded before the upgrade keep their meaning, and its reviewer can still withdraw a rejection.
 
 ### Corrections
 
@@ -59,8 +60,8 @@ To reserve a blocked implementation again, or to send change for it, include cor
 
 - baseline is the exact blocked commit on which the problem was reproduced.
 - findings lists every outstanding finding that reproduces. Use [] when only a failed check or an assessment blocks the task.
-- A remedy that already failed on this task is refused, also under a different finding ID. For another task on the board, the cause must match too. Supply newEvidence only for facts that were not available then. Core ignores case, spacing and punctuation in this comparison. It cannot recognize a paraphrase.
-- A new task ID with the scope, base and strategy of a blocked implementation is refused.
+- A remedy that already failed on this task is refused, also under a different finding ID. For another task on the board, the cause must match too. Supply newEvidence only for facts that were not available then. Core ignores case, spacing and punctuation in this comparison, but keeps the punctuation inside file names and paths. It cannot recognize a paraphrase.
+- A new task ID with the scope, base and failed strategy of a blocked implementation is refused. This continues while the last result is still rejected or failing, including during a correction, after one that made no edit and after a dispute. It ends when the task is no longer blocked and the rejection is withdrawn, the check passes or the commit changes. Scopes that name different files are different scopes.
 - Each accepted correction uses one round when it is reserved or changed, even if the worker makes no edit. After a failed or cancelled launch, reserve without correction. The previous one carries over without another charge.
 
 When a finding does not reproduce, send dispute with id, attempt, commit, review (the rejection's event key), findings (the IDs that did not reproduce), proof (steps, counts and result) and reason. It changes no count and withdraws nothing. While every outstanding finding is disputed, Core refuses a correction. The original reviewer either withdraws through resolve, or sends a fresh block verdict for the same id with new evidence. That verdict is not counted as another rejection. Withdraw each of its review events separately if it later withdraws the finding.
