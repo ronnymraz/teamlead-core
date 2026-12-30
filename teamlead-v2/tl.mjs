@@ -1,3 +1,4 @@
+import { budgetSummary } from "./budget.mjs";
 import { land, landingRequest } from "./landing.mjs";
 import { refreshSupervision, incidentSession } from "./supervision.mjs";
 import { memoryCommand } from "./memory.mjs";
@@ -38,8 +39,29 @@ function board(s) {
     "",
     "Lead " + s.lead + " in " + s.project + " on " + s.environment,
   ];
+  const budget = budgetSummary(s, Date.now());
+  if (budget) {
+    const { deadline, expired, launchesUsed, launchesReserved, launchesRemaining } = budget;
+    out.push(
+      "",
+      `Approved launch claims: ${launchesUsed} used, ${launchesReserved} reserved, ` +
+        (launchesRemaining === null ? "no set limit" : `${launchesRemaining} remaining`),
+    );
+    if (deadline) out.push("Launch deadline: " + deadline + (expired ? " (expired)" : ""));
+    out.push("Provider quota and cost unknown");
+  } else if (
+    s.budget !== undefined ||
+    (s.proposal?.status === "approved" && (s.proposal.limits || s.proposal.limitsDigest))
+  ) {
+    out.push("", "Approved limits unavailable. Verify the decision before dispatch.");
+  }
   if (s.proposal) {
     out.push("", "## Proposal " + s.proposal.key + " (" + s.proposal.status + ")");
+    if (s.proposal.status === "pending" && s.proposal.limits) {
+      const { deadline, maxLaunches } = s.proposal.limits;
+      if (deadline) out.push("Proposed launch deadline: " + deadline);
+      if (maxLaunches !== undefined) out.push("Proposed launch allowance: " + maxLaunches);
+    }
     for (const item of s.proposal.tasks) {
       out.push(
         "",

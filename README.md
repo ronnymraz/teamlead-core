@@ -86,6 +86,12 @@ Memory stays in .teamlead/memory in the primary checkout. Use the memory command
 
 This is a cooperative protocol. Stock T3 owns actual tasks, permissions and delivery. The model chooses actions and must record them. A reservation is not a launch. Only a verified check and local integration decision mark the result accepted. No formal approval or publication is granted. Native T3 limits and provider availability still apply. One lead must account for all seats including remote work. Separate machines do not share the lock or memory. A disconnect leaves a reservation until reconciled. Do not retry an ambiguous dispatch. There is no background monitor, global slot service or automatic migration.
 
+### Limit new launches
+
+Ask the lead to include a deadline, a maximum number of launches, or both in the proposal. Check the UTC deadline and session total before approving. Each reservation holds a place. Cancelling before the launch claim releases it. After the claim, even a failed start counts. An amended proposal carries forward existing limits and usage.
+
+A deadline stops new launches when the lead is active. Running work can continue. There is no background timer. Follow-up messages on existing attempts can start additional runs, so ask the lead to count those separately if you want a total run cap. Provider quota and cost remain separate from the launch count.
+
 ## Maintain or remove
 
     node install.mjs --global status
