@@ -96,6 +96,41 @@ test("chat and recovery distinguish a question without text from a child wait", 
   assert.doesNotMatch(add(1000, false, true), /question/);
 });
 
+test("a child wait cannot revive an old answer or silently answer a late question", () => {
+  const at = (age) => new Date(now - age).toISOString();
+  const event = (age, question, children, updatedAt) => ({
+    key: "r" + age, at: at(age), payload: JSON.stringify({
+      environment: "mac", project: "fixture", lead: "lead", op: "reconcile",
+      id: "PRIVATE-id", attempt: "PRIVATE-key", native: {
+        taskId: "native", childThreadId: "worker", status: "running", updatedAt,
+        workState: "working", hasPendingQuestion: question, hasPendingChildRuns: children,
+      },
+    }),
+  });
+  const read = (events, extra = {}) => summary("waiting", {}, {
+    revision: events.length + 1,
+    tasks: [{ id: "PRIVATE-id", state: "waiting", attempts: [{
+      key: "PRIVATE-key", state: "waiting", taskId: "native", childThreadId: "worker", ...extra,
+    }] }],
+    history: [{ at: at(10000), payload: '{"op":"init"}' }, ...events],
+  });
+  const child = event(3000, false, true);
+  const late = event(1000, true, false, at(4000));
+  assert.match(read([child, late]), /worker has a question/);
+  assert.doesNotMatch(read([event(3000, false, true, at(3000)), late]), /question/);
+  const saved = [event(8000, true, false), event(6000, false, false), child];
+  assert.match(read(saved), /worker has a question/);
+  assert.doesNotMatch(read(saved, { legacyAnswerKey: "r6000" }), /question/);
+});
+
+test("a halt with incomplete work records never confirms a stop", () => {
+  for (const attempts of [undefined, [{ key: "a", state: "running", outcome: {} }],
+    [{ key: "a", state: "running", outcome: { status: "running" } }]]) {
+    const update = summary("running", {}, { phase: "halt", tasks: [{ id: "job", state: "running", attempts }] });
+    assert.match(update, /still needs to confirm/);
+  }
+});
+
 test("pending approval, uncertainty and a stop request keep their distinct meanings", () => {
   const pending = summary("planned", {}, { proposal: { status: "pending" } });
   assert.match(pending, /owner to review the plan/);

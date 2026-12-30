@@ -328,12 +328,15 @@ function updateNative(s, model, run, signal, receipt, question) {
       source <= answered.questionTime && text(question) && question === answered.question)
     return false;
   if (source !== null && bound != null && source < bound) {
-    // Supply missing words only within the current unanswered interval.
+    // An undated child wait cannot prove that an earlier question was answered.
     // A late payload cannot change activity, metadata or a populated question.
     const target = wait ?? previous;
-    if (asking && waiting && !text(target.question) && text(question)) {
-      target.question = question;
-      target.order = ++model.order;
+    if (asking && waiting && !text(target.question)) {
+      target.asking = true;
+      if (text(question)) {
+        target.question = question;
+        target.order = ++model.order;
+      }
     }
     return false;
   }
@@ -467,6 +470,7 @@ function restoreRecordedAnswer(model, event) {
   }
   row.answeredThrough = waitBound(row, null);
   row.state = "running";
+  row.asking = false;
   row.question = row.questionTime = null;
 }
 

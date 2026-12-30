@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { dirname, join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { recoveryView } from "./controls.mjs";
-import { formatUpdate } from "./updates.mjs";
+import { formatUpdate, stopUnconfirmed } from "./updates.mjs";
 import { recoveryOptions } from "./supervision.mjs";
 import { selectBoard, sessions } from "./sessions.mjs";
 
@@ -33,7 +33,7 @@ export function restore(s, thread, dir = here, options) {
   if (!validBoard(s))
     return "TeamLead V2 board cannot be verified. Suspend scheduling and report the recovery error.";
   const view = recoveryView(s, undefined, options);
-  const { status, pending, recovery } = view.report;
+  const { pending, recovery } = view.report;
   const { overdue, stalled, waiting, unknown } = recovery.counts;
   const unidentified = pending.filter((item) => !item.taskId).length;
   const failed = pending.filter((item) => item.cancellation?.status === "failed").length;
@@ -67,7 +67,7 @@ export function restore(s, thread, dir = here, options) {
       : []),
     ...(s.phase === "halt"
       ? [
-          status === "stopping"
+          stopUnconfirmed(s, view.report)
             ? "Halt acknowledged, still stopping. Track each task_cancel separately. A request is not confirmation."
             : "Halt acknowledged. No outstanding assignments.",
         ]

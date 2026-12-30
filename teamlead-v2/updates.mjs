@@ -1,3 +1,11 @@
+import { active } from "./controls.mjs";
+
+// Missing attempts or malformed outcomes can leave a live task off the pending list.
+export function stopUnconfirmed(board, report) {
+  return report.pending.length > 0 ||
+    board.tasks.some((task) => active(task) || active(task.attempts?.at(-1)));
+}
+
 // Use only fixed wording and validated counts. The lead can add context in chat.
 // Project prose, worker questions and evidence are private and can contain instructions.
 export function formatUpdate(board, { report, attempts }) {
@@ -12,7 +20,7 @@ export function formatUpdate(board, { report, attempts }) {
     ? "Revision " + board.revision + "." : "The last update could not be verified.";
   if (board.phase === "closed") return "This session has ended. " + revision;
   if (board.phase === "halt") {
-    lines.push(pending
+    lines.push(stopUnconfirmed(board, report)
       ? "A stop was requested. The team still needs to confirm that all work has stopped."
       : "Work has stopped.");
   } else if (board.phase === "pause") {
