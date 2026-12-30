@@ -1237,41 +1237,102 @@ function tests() {
     };
     assert.equal(read(ask(board, done)).outcome, "failed");
 
-    // Evidence for an earlier run or a stopping attempt leaves the attempt as it was.
+    // Whether an earlier run can still ask a question is for the core to decide. The state it
+    // recorded is the reference, and the snapshot has to agree with it in every detail.
     const native = { status: "running", hasPendingQuestion: true };
     const observe = (s, state, extra) =>
       act(s, "observe", { id: "running", attempt: a.key, state, ...extra });
     const followup = { taskId: "native-next", runId: "native-run" };
     const followed = observe(board, "running", { followup });
+    const earlier = ask(followed, native).tasks[0].state;
+    assert.ok(["running", "waiting"].includes(earlier));
+    const counts = earlier === "waiting";
     const stale = read(ask(followed, native));
-    assert.deepEqual([stale.outcome, stale.notable, stale.state], ["running", false, "running"]);
+    assert.deepEqual([stale.outcome, stale.notable, stale.state], [earlier, counts, earlier]);
+    assert.equal(stale.blockers.includes("question"), counts);
+    assert.equal(/pending decisions: question running, /.test(stale.text), counts);
     const fresh = { ...native, taskId: "native-next", childRunId: "native-run" };
     assert.deepEqual(read(ask(followed, fresh)).state, "waiting");
     assert.deepEqual(read(ask(followed, fresh)).outcome, "waiting");
     // A follow-up recorded later does not rewrite an earlier question.
-    const asked = observe(ask(board, native), "running", { followup });
+    const question = ask(board, native);
+    const asked = observe(question, "running", { followup });
     const { items } = statusSnapshot(asked, { since: cursor(asked, 13) }).changes;
-    assert.deepEqual(items.map((i) => i.outcome), ["waiting", "running"]);
+    assert.equal(question.tasks[0].state, "waiting");
+    assert.deepEqual(
+      items.map((i) => [i.outcome, i.notable]),
+      [
+        ["waiting", true],
+        [asked.tasks[0].state, false],
+      ],
+    );
     const stopping = read(ask(observe(board, "stopping"), native));
     assert.deepEqual([stopping.outcome, stopping.notable], ["stopping", false]);
     // An explicit wait follows the same rules as a pending question.
     const waits = { status: "waiting" };
-    for (const s of [followed, observe(board, "stopping")]) {
-      const ignored = read(ask(s, waits));
-      assert.deepEqual([ignored.notable, ignored.text], [false, ""]);
-      assert.equal(ignored.run.status, "waiting");
-      assert.ok(!ignored.blockers.includes("question"));
+    for (const [s, taken] of [
+      [followed, counts],
+      [observe(board, "stopping"), false],
+    ]) {
+      const other = read(ask(s, waits));
+      assert.deepEqual([other.notable, other.text !== ""], [taken, taken]);
+      assert.equal(other.run.status, "waiting");
+      assert.equal(other.blockers.includes("question"), taken);
     }
     const real = read(ask(followed, { ...fresh, status: "waiting" }));
     assert.deepEqual([real.outcome, real.notable], ["waiting", true]);
     assert.deepEqual(real.run, { number: 2, total: 2, status: "waiting" });
-    // A repeated question is announced again. Evidence for the older run is not.
+    // A repeated question is announced again. Evidence for the older run is announced only
+    // when the core lets that run ask.
     const waiting = ask(followed, { ...fresh, status: "waiting" });
     assert.equal(read(ask(waiting, { ...fresh, status: "waiting" })).notable, true);
     assert.deepEqual([read(ask(waiting, waits)).outcome, read(ask(waiting, waits)).notable], [
       "waiting",
-      false,
+      counts,
     ]);
+  });
+
+  test("a quiet signal closes a question only when the board recorded that", () => {
+    const { board } = all.working;
+    const { key: attempt, taskId, childThreadId } = board.tasks[0].attempts[0];
+    const signal = (s, native, extra) =>
+      act(s, "reconcile", {
+        id: "running",
+        attempt,
+        source: "reply",
+        native: { taskId, childThreadId, status: "running", ...native },
+        ...extra,
+      });
+    const observe = (s, state) => act(s, "observe", { id: "running", attempt, state });
+    const boards = [signal(board, { hasPendingQuestion: true }, { question: secret })];
+    const next = (s) => boards.push(s);
+    // Undated progress, an explicit "no question", a local answer, then a new question.
+    next(signal(boards.at(-1), {}));
+    next(signal(boards.at(-1), { hasPendingQuestion: false }));
+    next(observe(boards.at(-1), "running"));
+    next(signal(boards.at(-1), {}));
+    next(signal(boards.at(-1), { status: "waiting" }));
+    next(signal(boards.at(-1), { status: "queued", hasPendingQuestion: false }));
+    next(settle(boards.at(-1), "running", "failed"));
+    assert.deepEqual([boards[0], boards[3], boards[5], boards[7]].map((s) => s.tasks[0].state), [
+      "waiting",
+      "running",
+      "waiting",
+      "failed",
+    ]);
+    for (const [i, s] of boards.entries()) {
+      const { state } = s.tasks[0];
+      const snapshot = statusSnapshot(s);
+      const asks = snapshot.decisions.items.some((d) => d.task === "running");
+      assert.equal(asks, state === "waiting");
+      assert.equal(/question running/.test(formatStatus(snapshot)), asks);
+      // Reading the change at that revision or after any later one gives the same answer.
+      const since = cursor(s, s.revision - 1);
+      for (const later of boards.slice(i)) {
+        const [item] = statusSnapshot(later, { since, changeLimit: 1 }).changes.items;
+        assert.equal(item.outcome, state, "revision " + s.revision + " from " + later.revision);
+      }
+    }
   });
 
   // Tries the reservation that the next step would need.
@@ -1799,7 +1860,10 @@ function tests() {
       assert.deepEqual(read(edit), []);
   });
 
-  test("every change matches what the board recorded at that revision", () => {
+  test("every change matches what the board recorded at that revision", (t) => {
+    // The core reads the clock when evidence arrives, so the test controls it.
+    const { timers } = t.mock;
+    timers.enable({ apis: ["Date"], now: Date.parse(now) });
     // Random real events. The policy decides which ones are valid.
     const walk = (seed) => {
       let n = seed;
@@ -1810,6 +1874,7 @@ function tests() {
         return Math.floor((((x ^ (x >>> 14)) >>> 0) / 2 ** 32) * size);
       };
       const pick = (items) => items[random(items.length)];
+      const dated = (offset) => ({ updatedAt: new Date(Date.now() + offset).toISOString() });
       const boards = [team({ limit: "unlimited" }).s];
       boards.push(act(boards[0], "propose", { tasks: [work("build")] }));
       boards.push(act(boards[1], "approve", { proposal: boards[1].proposal.key }));
@@ -1851,7 +1916,9 @@ function tests() {
                 ...["running", "queued", "waiting"],
                 ...["completed", "failed", "cancelled", "interrupted"],
               ]),
-              hasPendingQuestion: !random(4),
+              hasPendingQuestion: pick([true, false, false, undefined]),
+              // Undated, from before this evidence arrived, or from a clock that runs ahead.
+              ...pick([{}, dated(-1500), dated(0), dated(1500)]),
               ...ended,
             },
             ...(!random(3) && { legacyRun: { status: pick(["completed", "running"]) } }),
@@ -1868,6 +1935,7 @@ function tests() {
         };
         // Reviews repeat, so that findings can add up before the result changes.
         const op = pick([...Object.keys(steps), "review", "review", "review", "review"]);
+        timers.tick(1000);
         try {
           boards.push(act(s, op, steps[op]()));
         } catch {
@@ -1889,6 +1957,8 @@ function tests() {
         ({ next: since, more } = changes);
       }
       const compact = JSON.parse(compactBoard(final));
+      // By now every clock that ran ahead has been overtaken.
+      timers.tick(3600000);
       for (const [i, s] of boards.entries()) {
         const { item } = latest(s);
         const name = "seed " + seed + " revision " + s.revision + " " + item.op;
@@ -1919,6 +1989,10 @@ function tests() {
           const before = boards[i - 1].tasks[0].state;
           if (before !== a.state && a.state === "waiting") assert.ok(item.notable, name);
         } else assert.equal(item.run, null, name);
+        if (item.op === "observe") {
+          assert.equal(item.outcome, t.state, name);
+          tally("observed");
+        }
         if (item.op === "review") {
           const raised = Boolean(t.hold) && !boards[i - 1].tasks[0].hold;
           assert.equal(item.requires, raised ? "assessment" : null, name);
@@ -1928,7 +2002,9 @@ function tests() {
       }
     }
     // The walks have to reach each case for the comparison to mean anything.
-    for (const name of ["partial", "settled", "question", "quiet", "raised", "review"])
+    for (const name of [
+      ...["partial", "settled", "question", "quiet", "observed", "raised", "review"],
+    ])
       assert.ok(seen[name] >= 10, name + " " + seen[name]);
   });
 

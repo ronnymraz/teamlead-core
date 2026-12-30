@@ -21,7 +21,9 @@
 //
 // A change item says what its event left behind when it was applied. Later events never
 // alter it.
-//   outcome   for reconcile, the state of the whole attempt, as the board recorded it
+//   outcome   for observe and reconcile, the state of the whole attempt, as the board
+//             recorded it. That can differ from what the event reported. A question can stay
+//             open, for example, when later progress does not answer it.
 //   run       for reconcile, the one native run the evidence was about, as { number, total,
 //             status }. A run can fail or finish while the attempt continues, or be the
 //             last one to report after a newer run decided the result.
@@ -39,13 +41,14 @@
 //
 // Integration seams. Status runs the core's own rules on scratch copies, so changes to
 // them carry over without an edit here:
-//   controls.reconcile              attempt state and run outcome (replay)
-//   policy.apply, review            the mandatory assessment rule (replay)
+//   policy.apply                    attempt states, run outcomes and mandatory assessments,
+//                                   for observe, reconcile and review (replay)
 //   proposal.authorizeReservation   the proposal check (proposalBlocker)
 //   scheduling.readiness            the limit on repeated failures (retriesExhausted)
 // The replay relies on three details: reconcile stores outcome.key as the event key, sets
 // t.question from the event when it makes an attempt wait, and only reserve, launch,
-// observe and reconcile change an attempt's state.
+// observe and reconcile change an attempt's state. A board does not store the state that an
+// event left behind, so a rule that changes later also changes how older events are read.
 //
 // scheduling combines the phase with explicit owner approval and nothing else:
 //   allowed            open, and the current proposal is approved
@@ -54,7 +57,7 @@
 //   unknown            open, but the recorded approval cannot be verified
 // "allowed" does not mean that a task is ready or that work may start. Dependencies,
 // seats and live capacity are checked when a task is reserved.
-import { active, checkRevision, controlStatus, reconcile } from "./controls.mjs";
+import { active, checkRevision, controlStatus } from "./controls.mjs";
 import { deliveryReport } from "./delivery.mjs";
 import { hash, requireThat as check } from "./files.mjs";
 import { summary } from "./incidents.mjs";
@@ -691,7 +694,8 @@ function records(board) {
     if (typeof h?.key !== "string" || !h.key || !timestamp(h.at)) return null;
     try {
       const event = JSON.parse(h.payload);
-      return object(event) && event.key === h.key ? { key: h.key, at: h.at, event } : null;
+      const { key, at, payload } = h;
+      return object(event) && event.key === key ? { key, at, payload, event } : null;
     } catch {
       return null;
     }
@@ -729,26 +733,120 @@ function continuous(board, history, revision) {
 
 const slot = (id, attempt) => JSON.stringify([id, attempt]);
 
-// A scratch attempt that starts before its first event. The board supplies identity, which
-// never changes once recorded. Facts without an event of their own, as on older boards,
-// count as present from the start.
-function traceAttempt(a, logged) {
-  const all = runs(a).map((saved) => ({
-    saved,
-    from: -1,
-    run: {
-      taskId: saved.taskId,
-      outcome: logged.has(saved.outcome?.key) ? undefined : saved.outcome,
-    },
-  }));
+const sameRun = (x, y) => x.taskId === y.taskId && x.runId === y.runId;
+
+// A scratch board with one attempt, as it was before its first event. The attempt keeps its
+// identity, which never changes once recorded. Facts without an event of their own, as on
+// older boards, count as present from the start.
+function traceAttempt({ at, ...binding }, t, a, logged, followed) {
+  const unlogged = [...a.followups];
+  for (const run of followed) {
+    const i = unlogged.findIndex((saved) => sameRun(saved, run));
+    if (i >= 0) unlogged.splice(i, 1);
+  }
+  const before = ({ taskId, outcome }) => ({
+    taskId,
+    outcome: logged.has(outcome?.key) ? undefined : outcome,
+  });
   const { key, clientRequestId, host, launch: claim, childThreadId, remoteChild } = a;
   const identity = { key, clientRequestId, host, launch: claim, childThreadId, remoteChild };
-  Object.assign(all[0].run, { ...identity, state: "reserved" });
+  const first = { ...before(a), ...identity, state: "reserved", followups: unlogged.map(before) };
+  const scratch = { id: t.id, deps: [], pins: {}, attempts: [first] };
   return {
-    all,
-    state: a.state,
-    broken: all.some(({ saved }) => saved.outcome != null && !settledRun(saved)),
+    saved: a,
+    board: { ...binding, phase: "open", history: [{ at }], tasks: [scratch] },
+    broken: runs(a).some((run) => run.outcome != null && !settledRun(run)),
     effects: [],
+  };
+}
+
+// A replay counts only when it leads to the runs and the state that the board recorded.
+function agrees({ saved, board, broken }) {
+  const [a] = board.tasks[0].attempts;
+  const [all, recorded] = [runs(a), runs(saved)];
+  return (
+    !broken &&
+    a.state === saved.state &&
+    all.length === recorded.length &&
+    all.every(
+      (run, i) =>
+        run.taskId === recorded[i].taskId &&
+        run.outcome?.status === recorded[i].outcome?.status,
+    )
+  );
+}
+
+// The core compares a source date with its own clock when evidence arrives. A date that was
+// ahead of that clock then has to stay ahead of it now, or a later reading would trust it.
+function asReceived(native, at) {
+  const ahead = Date.parse(native?.updatedAt) - Date.parse(at);
+  return ahead > 0
+    ? { ...native, updatedAt: new Date(Date.now() + ahead).toISOString() }
+    : native;
+}
+
+// Applies one recorded event with the core's own rules. The scratch board then keeps the
+// event as it was recorded, because later rules can depend on earlier evidence and its time.
+function replayAttempt({ saved, board }, { key, at, payload, event: e }, index) {
+  const [t] = board.tasks;
+  const [a] = t.attempts;
+  const before = a.state;
+  let effect;
+  if (e.op === "launch") t.state = a.state = UNKNOWN;
+  else if (e.op === "observe" || e.op === "reconcile") {
+    for (const [i, run] of runs(a).entries())
+      if (runs(a).filter((other) => other.taskId === run.taskId).length > 1)
+        run.runId ??= runs(saved)[i]?.runId;
+    const { environment, project, lead, history } = board;
+    const stamps = { environment, project, lead, session: history[0].at, rev: index };
+    const native = asReceived(e.native, at);
+    // The event key stands in for the question, which shows whether this evidence asked one.
+    const event = { ...e, ...stamps, question: key, ...(native && { native }) };
+    const prior = structuredClone(t);
+    Object.assign(board, { revision: index, external: 0 });
+    t.question = null;
+    try {
+      apply(board, event);
+      board.history.pop();
+    } catch (error) {
+      if (e.op === "reconcile") throw error;
+      // An earlier version accepted this observation, so what it recorded stands.
+      prior.state = prior.attempts[0].state = e.state;
+      if (object(e.followup)) prior.attempts[0].followups.push({ ...e.followup });
+      board.tasks = [prior];
+    }
+    effect = attemptEffect(board.tasks[0], e, key, before);
+  }
+  board.history.push({ key, at, payload });
+  return effect;
+}
+
+function attemptEffect(t, e, key, before) {
+  const [a] = t.attempts;
+  if (e.op === "observe")
+    // A core can keep an open question when a progress report does not answer it.
+    return {
+      outcome: a.state,
+      notable: a.state !== "running" && (a.state === e.state || a.state !== before),
+    };
+  const all = runs(a);
+  const n = e.native;
+  const ended = all.find((run) => run.outcome?.key === key);
+  const same = all.filter((run) => run.taskId === n.taskId);
+  const about =
+    ended ??
+    (same.length === 1
+      ? same[0]
+      : same.find((run) => run.runId === (n.childRunId ?? n.remoteChild?.runId)));
+  const asked = a.state === "waiting" && (before !== a.state || t.question === key);
+  return {
+    outcome: a.state,
+    run: {
+      number: known(about, all.indexOf(about) + 1),
+      total: all.length,
+      status: oneOf(nativeStates, ended ? ended.outcome.status : n.status),
+    },
+    notable: Boolean(ended) || asked,
   };
 }
 
@@ -772,38 +870,6 @@ function traceReviews(t, history, logged) {
   };
 }
 
-function replayReconcile(binding, trace, e, index) {
-  const visible = trace.all.filter(({ from }) => from <= index);
-  for (const { run, saved } of visible)
-    if (visible.filter((other) => other.run.taskId === run.taskId).length > 1)
-      run.runId ??= saved.runId;
-  const [a, ...followups] = visible.map(({ run }) => run);
-  a.followups = followups;
-  const before = a.state;
-  const t = { attempts: [a], question: null };
-  // The event key stands in for the question, which shows whether this evidence asked one.
-  reconcile({ ...binding, phase: "open", tasks: [t] }, t, a, { ...e, question: e.key });
-  const all = runs(a);
-  const n = e.native;
-  const ended = all.find((run) => run.outcome?.key === e.key);
-  const same = all.filter((run) => run.taskId === n.taskId);
-  const about =
-    ended ??
-    (same.length === 1
-      ? same[0]
-      : same.find((run) => run.runId === (n.childRunId ?? n.remoteChild?.runId)));
-  const asked = a.state === "waiting" && (before !== a.state || t.question === e.key);
-  return {
-    outcome: a.state,
-    run: {
-      number: known(about, all.indexOf(about) + 1),
-      total: all.length,
-      status: oneOf(nativeStates, ended ? ended.outcome.status : n.status),
-    },
-    notable: Boolean(ended) || asked,
-  };
-}
-
 function replayReview({ environment, project, lead, history }, { task: t }, e) {
   const { hold } = t;
   const s = { environment, project, lead, phase: "open", revision: 1, tasks: [t] };
@@ -815,38 +881,39 @@ function replayReview({ environment, project, lead, history }, { task: t }, e) {
   return !hold && t.hold ? "assessment" : null;
 }
 
-// What each reconcile and review left behind, by history index. Every step sees only the
-// events before it. A replay that does not end at the recorded state proves nothing.
+// What each observation, reconcile and review left behind, by history index. Every step sees
+// only the events before it. A replay that does not end at the recorded state proves nothing.
 function replay({ environment, project, lead, history: [{ at }], tasks }, history) {
   const binding = { environment, project, lead, history: [{ at }] };
   const logged = new Set(history.map((h) => h.key));
+  const followed = new Map();
+  for (const { event: e } of history)
+    if (e.op === "observe" && object(e.followup)) {
+      const id = slot(e.id, e.attempt);
+      followed.set(id, [...(followed.get(id) ?? []), e.followup]);
+    }
   const attempts = new Map();
   const reviews = new Map();
   for (const t of tasks) {
     reviews.set(t.id, traceReviews(t, history, logged));
-    for (const a of t.attempts) attempts.set(slot(t.id, a.key), traceAttempt(a, logged));
+    for (const a of t.attempts) {
+      const id = slot(t.id, a.key);
+      const added = followed.get(id) ?? [];
+      attempts.set(id, traceAttempt({ environment, project, lead, at }, t, a, logged, added));
+    }
   }
-  for (const [i, { event: e }] of history.entries()) {
-    if (e.op !== "observe" || !object(e.followup)) continue;
-    const { taskId, runId } = e.followup;
-    const added = attempts
-      .get(slot(e.id, e.attempt))
-      ?.all.slice(1)
-      .find(({ saved, from }) => from < 0 && saved.taskId === taskId && saved.runId === runId);
-    if (added) added.from = i;
-  }
-  for (const [i, { event: e }] of history.entries()) {
-    const trace = attempts.get(slot(e.id, e.attempt));
-    const a = trace?.all[0].run;
-    if (e.op === "launch" && a) a.state = UNKNOWN;
-    else if (e.op === "observe" && a) a.state = e.state;
-    else if (e.op === "reconcile" && a) {
+  for (const [i, record] of history.entries()) {
+    const { event: e } = record;
+    const trace = attempts.get(slot(e.id, e.op === "reserve" ? record.key : e.attempt));
+    if (trace && !trace.broken) {
       try {
-        trace.effects.push([i, replayReconcile(binding, trace, e, i)]);
+        const effect = replayAttempt(trace, record, i);
+        if (effect) trace.effects.push([i, effect]);
       } catch {
         trace.broken = true;
       }
-    } else if (e.op === "assess" && reviews.has(e.id)) {
+    }
+    if (e.op === "assess" && reviews.has(e.id)) {
       const { task } = reviews.get(e.id);
       task.assessed.push(e.commit);
       task.hold = false;
@@ -860,13 +927,8 @@ function replay({ environment, project, lead, history: [{ at }], tasks }, histor
     }
   }
   const effects = new Map();
-  for (const { all, state, broken, effects: found } of attempts.values()) {
-    const agrees = all.every(
-      ({ run, saved }) => saved.outcome == null || run.outcome?.status === saved.outcome.status,
-    );
-    if (!broken && agrees && all[0].run.state === state)
-      for (const [i, effect] of found) effects.set(i, effect);
-  }
+  for (const trace of attempts.values())
+    if (agrees(trace)) for (const [i, effect] of trace.effects) effects.set(i, effect);
   for (const { task, held, broken, effects: found } of reviews.values())
     if (!broken && Boolean(task.hold) === held)
       for (const [i, effect] of found) effects.set(i, effect);
@@ -896,8 +958,8 @@ function change(history, index, effect) {
       outcome = "rejected";
       break;
     case "observe":
-      outcome = oneOf(taskStates, e.state);
-      show = outcome !== "running";
+      outcome = effect ? oneOf(taskStates, effect.outcome) : UNKNOWN;
+      show = effect ? effect.notable : true;
       break;
     case "reconcile":
       outcome = effect ? oneOf(taskStates, effect.outcome) : UNKNOWN;
@@ -1046,7 +1108,12 @@ export function statusSnapshot(board, { now, ...request } = {}) {
     describe(state, board.tasks[i], t, approved),
   );
   const work = { ...state, tasks: state.tasks.map(outstanding) };
-  const { status, pending } = controlStatus(work);
+  // Damaged attempts can lack a key or share one, and a core may look attempts up by it.
+  const keyed = work.tasks.map((t) => ({
+    ...t,
+    attempts: t.attempts.map((a) => ({ ...a, key: Symbol() })),
+  }));
+  const { status, pending } = controlStatus({ ...work, tasks: keyed });
   const sent = controls(work);
   // An attempt that is missing or contradicts itself may still hold a seat.
   const seated = state.tasks.map(

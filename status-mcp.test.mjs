@@ -205,6 +205,9 @@ test("damaged evidence is not reported as a stop or a change over stdio", async 
     (task) => (task.attempts[0].outcome = {}),
     (task) => (task.attempts[0].outcome = { status: "running" }),
     (task) => delete task.attempts,
+    // Attempts that cannot be told apart by key still count one by one.
+    (task) => delete task.attempts[0].key,
+    (task) => (task.attempts[0].key = "same"),
   ]) {
     const board = structuredClone(fixtures.halted.board);
     board.tasks.forEach(edit);
