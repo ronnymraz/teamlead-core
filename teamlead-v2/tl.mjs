@@ -1,3 +1,11 @@
+import { consentRequest } from "./admission.mjs";
+import { rotationRequest } from "./rotation.mjs";
+import { deferralRequest } from "./deferral.mjs";
+import { continuationResolutionRequest } from "./evaluation.mjs";
+import { deliveryModeStatus, preferenceOnly, deliveryPermissionRequest, deliveryPolicyRequest } from "./delivery-mode.mjs";
+import { workStatus, runSummary } from "./run-status.mjs";
+import { statusSnapshot } from "./status.mjs";
+import { repositoryGuard, saveReservations, verifyWorkerCheckout, multiRoot } from "./repositories.mjs";
 import { retirementAudit } from "./retirement.mjs";
 import { captureLearning, startupMemory } from "./learning.mjs";
 import { planIncrements, refreshIncrements } from "./increments.mjs";
@@ -51,6 +59,11 @@ function board(s) {
     "",
     "Lead " + s.lead + " in " + s.project + " on " + s.environment,
   ];
+  const run = runSummary(s);
+  if (run.protocol) out.push("", "Run policy " + JSON.stringify(run.usage?.policy) +
+    (run.unattended ? " (unattended)" : " (attended)"),
+    "Deferrals awaiting owner " + run.deferrals.pending,
+    "Delivery " + JSON.stringify(run.deliveryMode), "Pending merge claims " + run.mergeClaims.join(", "));
   const { budget, budgetUnavailable } = budgetFields(s, Date.now());
   if (budget) {
     const { deadline, expired, launchesUsed, launchesReserved, launchesRemaining } = budget;
@@ -71,6 +84,7 @@ function board(s) {
       if (deadline) out.push("Proposed launch deadline: " + deadline);
       if (maxLaunches !== undefined) out.push("Proposed launch allowance: " + maxLaunches);
     }
+    if (s.proposal.settings) out.push("Proposed settings " + JSON.stringify(s.proposal.settings));
     for (const item of s.proposal.tasks) {
       out.push(
         "",
@@ -104,6 +118,8 @@ function board(s) {
         " | rejections " +
         t.rejections,
     );
+    if (t.continuation) out.push("Continuation " + t.continuation.status + " " +
+      (t.continuation.decision ?? "") + " " + (t.continuation.reason ?? ""));
     if (t.evaluation) out.push("Evaluation: " + t.evaluation.status + " for " + t.evaluation.review);
     if (a)
       out.push(
@@ -227,6 +243,17 @@ function run() {
     return {
       ...current,
       repository: p.root,
+      verifyRemote({ remote, branch }, head, members) {
+        const read = (...args) => localGit(p.root, args);
+        check(remote && read("remote", "get-url", "--all", "origin") === remote &&
+          read("remote", "get-url", "--push", "--all", "origin") === remote &&
+          read("rev-parse", "--verify", "refs/remotes/origin/" + branch + "^{commit}") === current.head,
+          "Refresh the approved origin and reconcile the destination HEAD.");
+        check(read("rev-parse", "--verify", head + "^{commit}") === head,
+          "Verify the exact proposed PR head in Git.");
+        for (const m of members) read("merge-base", "--is-ancestor", m.commit, head);
+        read("merge-tree", "--write-tree", current.head, head);
+      },
       matchesRepository(task, environment) {
         const { host, repository, base } = task.assignment;
         try {
@@ -242,21 +269,19 @@ function run() {
       },
     };
   };
-  if (cmd === "workflow") return configuredWorkflow(p.root);
-  const verifyBase = (state) => {
-    let git;
-    return (assignment) => {
-      if (assignment.host !== state.environment || assignment.role !== "implementation") return;
-      git ??= checkout(p.root);
-      check(
-        fs.existsSync(assignment.repository) &&
-          fs.realpathSync(assignment.repository) === fs.realpathSync(p.root) &&
-          git.branch === assignment.branch &&
-          git.head === assignment.base,
-        "Dispatch checkout changed. Propose the new base for approval. Replace started tasks using new IDs.",
-      );
-    };
-  };
+  if (cmd === "workflow") {
+    const workflow = configuredWorkflow(p.root);
+    const mode = localGit(p.root, ["config", "--get", "teamlead.deliveryMode"], { allowOne: true });
+    return mode ? { ...workflow, deliveryPreference: preferenceOnly({ mode, source: "git" }) } : workflow;
+  }
+  if (cmd === "verify-worker") {
+    const input = JSON.parse(stdin());
+    return locked(p, () => {
+      const state = selectBoard(p.root, thread, id);
+      check(thread && thread === state?.lead && state.phase === "open", "Use the active owning lead");
+      return verifyWorkerCheckout(p, state, input);
+    });
+  }
   if (cmd === "cases") {
     const { matches, projectCaseIds } = JSON.parse(stdin());
     return selectCases(matches, projectCaseIds);
@@ -322,10 +347,23 @@ function run() {
   }
   if (cmd !== "event") {
     const state = selectBoard(p.root, thread, id);
+    if (cmd === "status") return statusSnapshot(state);
+    const commands = new Map([
+      ["deferral-request", deferralRequest], ["continuation-request", continuationResolutionRequest],
+      ["delivery-policy-request", deliveryPolicyRequest], ["delivery-permission-request", deliveryPermissionRequest],
+      ["start-request", consentRequest], ["rotation-request", rotationRequest],
+    ]);
+    if (commands.has(cmd) || cmd === "morning" || cmd === "delivery-mode") {
+      check(thread && thread === state?.lead, "Use the owning lead for policy decisions and private reports");
+      if (cmd === "morning") return workStatus(state);
+      if (cmd === "delivery-mode") return deliveryModeStatus(state, destination(), sub === "--stdin" ? JSON.parse(stdin()) : {});
+      const { allowedDecisions, ...request } = commands.get(cmd)(state, JSON.parse(stdin()));
+      return request;
+    }
     if (cmd === "controls" || cmd === "reconcile" || cmd === "host") {
       check(state, "No matching team");
       if (cmd === "controls")
-        return { ...controlStatus(state, recoveryOptions(p, state)), incidentSession: incidentSession(state) };
+        return { ...controlStatus(state, recoveryOptions(p, state)), ...runSummary(state), incidentSession: incidentSession(state) };
       const input = JSON.parse(stdin());
       if (cmd === "reconcile") return recoveryPlan(state, input, recoveryOptions(p, state));
       check(input.environment === state.environment, "Host environment mismatch");
@@ -360,11 +398,12 @@ function run() {
     if (cmd === "ready") {
       check(state, "No matching team");
       check(!sub || sub === "--stdin", "Use ready [--stdin]");
+      const resources = sub ? JSON.parse(stdin()) : {};
       return readiness(
         state,
         projectBoards(p.root),
-        sub ? JSON.parse(stdin()) : {},
-        verifyBase(state),
+        resources,
+        repositoryGuard(p, state, resources),
         p,
       );
     }
@@ -378,7 +417,7 @@ function run() {
     if (cmd === "show") return inspect(state, args.slice(1)) ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
-      "Use startup, guide, increments, retirement-request, retirement, workflow, sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
+      "Use startup, guide, morning, delivery-mode, delivery-policy-request, delivery-permission-request, start-request, rotation-request, deferral-request, continuation-request, verify-worker, increments, retirement-request, retirement, workflow, sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
     );
   }
   const data = JSON.parse(sub ?? stdin());
@@ -397,6 +436,12 @@ function run() {
       events.length === 1 || !events.some((e) => e.op === "approve-landing"),
       "Record local landing approval separately",
     );
+    const decisions = ["approve-start", "decide-deferral", "resolve-continuation", "approve-delivery-policy",
+      "approve-delivery-permission", "revoke-delivery-policy", "reassign-review", "worker-check",
+      "queue-continuation", "retry-continuation", "continuation-unavailable"];
+    check(!events.some((e) => decisions.includes(e.op)) ||
+      (events.length === 1 && thread && thread === events[0].lead && events[0].session),
+      "Record this decision separately in the owning lead thread.");
     const solo = events.some((e) => ["increment", "approve-retirement", "integration-result"].includes(e.op));
     check(!events.some((e) => e.op === "retirement-observation"), "Use retirement verify");
     check(!solo || (events.length === 1 && thread && thread === events[0].lead),
@@ -423,7 +468,8 @@ function run() {
     check(id === undefined || store.id === id, "Session does not match event");
     let s = store.state;
     let refreshDelivery = false;
-    for (const { catalog, capacity, ...e } of events) {
+    const routes = new Map();
+    for (const { catalog, capacity, routing, ...e } of events) {
       const replayInit = e.op === "init" && s && e.key === s.history[0].key;
       if (!replayInit && (e.session !== undefined || s?.previousSession))
         check(e.session === s?.history[0].at, "Session changed. Reconcile before continuing.");
@@ -437,9 +483,10 @@ function run() {
       }
       if (e.op === "approve-retirement" && !s.history.some((row) => row.key === e.key))
         checkUnclaimed(p, s, e);
-      const resources = { catalog, capacity, verifyBase: verifyBase(s) };
+      const verifyBase = repositoryGuard(p, s, { routing });
+      const resources = { catalog, capacity, verifyBase, multiRoot: () => multiRoot(p, s) };
       if (e.op === "reserve") {
-        reserve(s, e, store.peers, resources, p);
+        if (reserve(s, e, store.peers, resources, p)) routes.set(e.key, routing);
         continue;
       }
       if (e.op === "launch" && !s.history.some((item) => item.key === e.key)) {
@@ -450,13 +497,13 @@ function run() {
       if (e.op === "budget") assertBudget(s, e, store.peers);
       let workflow;
       const changed = apply(s, e, {
-        catalog,
+        ...resources,
         destination,
         defaultWorkflow: () => (workflow ??= configuredWorkflow(p.root)),
         captureDelivery: (input) => captureDelivery({ ...input, primaryRepo: p.root }),
-        verifyBase: verifyBase(s),
+        verifyWorker: (input) => verifyWorkerCheckout(p, s, input),
       });
-      if (changed && (["accept", "delivery", "change", "check", "review", "resolve", "assess"].includes(e.op) ||
+      if (changed && (["accept", "delivery", "change", "check", "review", "resolve", "assess", "decide-deferral", "resolve-continuation"].includes(e.op) ||
           (e.op === "reconcile" && s.tasks.find((t) => t.id === e.id)?.assignment?.role === "evaluation")))
         refreshDelivery = true;
     }
@@ -467,7 +514,7 @@ function run() {
       try { current = destination(); } catch { /* Unavailable Git evidence blocks readiness. */ }
       refreshIncrements(s, current);
     }
-    store.save(s, board(s));
+    const behind = saveReservations(p, store, s, board(s), routes);
     const capture = thread === s.lead && events.some((e) => e.correction ||
       ["reconcile", "accept", "delivery", "change", "close", "approve-retirement"].includes(e.op) ||
       (e.op === "increment" && e.status === "merged"));
@@ -475,6 +522,7 @@ function run() {
     refreshSupervision(p, [{ id: store.id, state: s }]);
     return {
       revision: s.revision,
+      ...(behind.length && { registrationsBehind: behind }),
       ...(learning && { learning }),
       ...(first.op === "launch"
         ? { clientRequestId: current(s.tasks.find((t) => t.id === first.id)).clientRequestId }

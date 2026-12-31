@@ -1,3 +1,4 @@
+import { approvedAssignments } from "./proposal.mjs";
 import { matchesModel } from "./model-identity.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check } from "./files.mjs";
@@ -37,7 +38,7 @@ export function claimLaunch(s, t, a, e, route, verifyBase) {
     "Uncertain or already claimed launch. Reconcile with T3.",
   );
   const p = s.proposal;
-  const assignment = p?.tasks.find((item) => item.id === t.id);
+  const assignment = approvedAssignments(s).find((item) => item.id === t.id);
   check(
     p?.status === "approved" &&
       p.key === e.proposal &&

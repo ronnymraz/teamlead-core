@@ -1,0 +1,557 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { clearCapacity } from "./simulated-capacity.mjs";
+
+const cli = resolve("teamlead-v2/tl.mjs");
+const target = (id) => ({ providerInstanceId: id, model: "model", options: {} });
+const catalog = {
+  environmentId: "local",
+  providers: ["author", "reviewer", "judge", "alternate"].map((id) => ({
+    providerInstanceId: id, driverKind: id, canRunChildTask: true, models: [{ id: "model" }],
+  })),
+};
+const blocker = (id) => ({ id, disposition: "blocker", actor: "reader", entryPoint: "export",
+  source: "saved rows", steps: ["export two rows"], impact: "loss", expected: "two", observed: "one",
+  method: "controlled", runs: 1, failures: 1, control: "one row works", evidence: ["trace"] });
+const priority = (id, benefit = "substantial") => ({ id, benefit, exposure: "routine", severity: "material",
+  recovery: "difficult", approach: "distinct", reason: "Verified impact on " + id });
+const fix = (baseline, findings, remedy = "read both rows") => ({ baseline, findings, remedy,
+  priorities: findings.map((id) => priority(id)), cause: "wrong index", reproduction: "one missing", control: "one works" });
+
+// Every call reloads the board in a fresh process. No provider, host service or network.
+function fixture(t, initial = {}) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "core-run-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, HOME: tmp, T3CODE_THREAD_ID: "lead",
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "test@example.invalid", GIT_ALLOW_PROTOCOL: "" };
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: "pipe" }).trim();
+  function repository(name) {
+    const root = join(tmp, name);
+    fs.mkdirSync(root);
+    git(root, "init", "-qb", "main");
+    fs.writeFileSync(join(root, ".gitignore"), ".teamlead/\nsrc/cache/\n");
+    git(root, "add", ".gitignore");
+    git(root, "commit", "-qm", name);
+    return root;
+  }
+  const repo = repository("primary");
+  const base = git(repo, "rev-parse", "HEAD");
+  const call = (args, data, refusal) => {
+    const r = spawnSync(process.execPath, [cli, ...args], { cwd: repo, env,
+      input: JSON.stringify(data), encoding: "utf8" });
+    if (refusal) {
+      assert.equal(r.status, 1, JSON.stringify(data));
+      assert.match(r.stderr, refusal);
+      return;
+    }
+    assert.equal(r.status, 0, args + " " + data?.op + " " + r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  let rev = 0, session, key = 0;
+  const show = () => call(["show"]);
+  const get = (id) => show().tasks.find((task) => task.id === id);
+  const last = (id) => get(id).attempts.at(-1);
+  const send = (op, data = {}, refusal) => {
+    const event = { environment: "local", project: "fixture", lead: "lead", op, session, rev,
+      key: "k" + ++key, ...(["propose", "reserve", "launch", "reassign-review"].includes(op) && { catalog }),
+      ...data };
+    const response = call(["event"], event, refusal);
+    if (response) rev = response.revision;
+    return event;
+  };
+  send("init", { goal: "overnight, report tomorrow", ...initial });
+  session = show().history[0].at;
+  function spec(id, role = "implementation", provider = "author", deps = [], root = repo) {
+    return { id, title: id, role, deps, target: target(provider), repository: root, branch: "main",
+      base: git(root, "rev-parse", "HEAD"), scope: "rows", checks: "export", why: "available",
+      ...(role === "implementation" && { writePaths: ["src"] }) };
+  }
+  const team = [{ ...spec("W"), reviewWorkflow: "teamlead" }, spec("R", "review", "reviewer", ["W"]),
+    spec("E", "evaluation", "judge", ["R"])];
+  let proposal;
+  function approve(tasks = team, extra = {}) {
+    proposal = send("propose", { tasks, ...extra }).key;
+    const { digest, settingsDigest, limitsDigest } = show().proposal;
+    send("approve", { proposal, proposalDigest: digest, settingsDigest, limitsDigest, reason: "approved exact version" });
+  }
+  const reserve = (id, extra = {}, refusal) => {
+    const task = get(id);
+    return send("reserve", { id, proposal, attempt: task.attempts.at(-1)?.key, target: task.assignment.target,
+      base: task.assignment.base, why: "checked", strategy: "inspect " + id, ...extra }, refusal);
+  };
+  const launch = (id, extra = {}, refusal) =>
+    send("launch", { id, proposal, attempt: last(id).key, ...extra }, refusal);
+  function finish(id, commit, result = "verified", status = "completed", data = {}, refusal) {
+    const { key: attempt, clientRequestId } = last(id);
+    return send("reconcile", { id, attempt, source: "wake", clientRequestId, executedModel: "model",
+      ...(status === "completed" && { commit, result }),
+      native: { taskId: attempt + "t", childThreadId: attempt + "c", childRunId: attempt + "r",
+        status, workState: "result_available", hasPendingChildRuns: false }, ...data }, refusal);
+  }
+  const run = (id, commit, result, extra) => { reserve(id, extra); launch(id); return finish(id, commit, result); };
+  const exact = () => ({ id: "W", attempt: last("W").key, commit: get("W").commit });
+  function accept() {
+    send("check", { ...exact(), pass: true, proof: "export passed" });
+    send("accept", { ...exact(), reason: "compared output" });
+  }
+  function review(priorities, decision = {}, reader = "R", evaluator = "E") {
+    const { commit } = exact();
+    run(reader, commit);
+    const findings = priorities.map((p) => p.id);
+    const a = last(reader);
+    send("review", { ...exact(), reviewer: a.childThreadId, reviewerAttempt: a.key, proof: "verified",
+      reject: !!findings.length, findings, reviewEvidence: { version: 1, verdict: findings.length ? "block" : "approve",
+        items: findings.map(blocker), checksNotRun: [] } });
+    const { review, evidenceDigest, reviewerAttempt } = get(reader).evaluation;
+    run(evaluator, commit, JSON.stringify({ review, evidenceDigest, reviewerAttempt, commit, proof: "trace",
+      priorities, ...decision }));
+    assert.equal(get(reader).evaluation.status, "complete", get(reader).evaluation.reason);
+    return review;
+  }
+  function judge(id, data, evaluator = "E") {
+    if (get(id).continuation?.status !== "pending")
+      send("queue-continuation", { id, attempt: last(id).key });
+    const { taskId, attempt, commit, evidenceDigest } = get(id).continuation;
+    run(evaluator, commit ?? base, JSON.stringify({ taskId, attempt, commit, evidenceDigest,
+      proof: "tested a different fixture", reason: "trace identifies a new path", ...data }));
+    return get(id).continuation;
+  }
+  const ready = () => call(["ready"]).ready;
+  return { tmp, repo, repository, git, base, call, send, spec, team, approve, show, get, last,
+    reserve, launch, finish, run, exact, accept, review, judge, ready };
+}
+
+test("CLI survives four bare failures, verifies new evidence, and never grants an evaluator self-retry", (t) => {
+  const f = fixture(t);
+  f.approve([{ ...f.spec("W"), reviewWorkflow: "pull-request" }, f.spec("E", "evaluation", "judge", ["W"])]);
+  for (let i = 0; i < 4; i++) {
+    f.reserve("W"); f.launch("W"); f.finish("W", null, null, "failed");
+    assert.deepEqual(f.ready(), []);
+    f.reserve("W", { strategy: "different" }, /continuation/);
+    const q = f.judge("W", { decision: "continue", nextStrategy: "inspect W", newEvidence: "restored shard " + i });
+    assert.equal(q.status, "complete", q.reason);
+    assert.deepEqual(f.ready(), ["W"]);
+    f.send("queue-continuation", { id: "E", attempt: f.last("E").key }, /recursiv/);
+  }
+  f.run("W", f.base);
+  assert.equal(f.get("W").continuations.length, 4);
+  assert.equal(f.call(["startup"]).usage.policy.deadline, undefined);
+});
+
+test("explicit unattended deferrals retain all rationales and unblock dependencies and reviewed delivery", (t) => {
+  const f = fixture(t);
+  f.approve([...f.team, { ...f.spec("next"), deps: ["W"] }, f.spec("free")], { unattended: true });
+  f.run("W", f.base); f.accept();
+  const deferred = ["unknown-occupancy", "unavailable-provider", "missing-lineage"].map((id) => priority(id, "modest"));
+  f.review(deferred);
+  assert.equal(f.get("W").state, "accepted");
+  assert.deepEqual(f.ready(), ["next", "free"]);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+  assert.deepEqual(f.call(["increments"]).ready, ["W"]);
+  const report = f.call(["morning"]);
+  assert.deepEqual(report.ledger.map((r) => r.rationale), deferred.map((p) => p.reason));
+  assert.ok(report.ledger.every((r) => r.authority === "unattended" && r.disposition === "approve-defer"));
+  assert.equal(f.get("W").resolved, undefined);
+  f.send("check", { ...f.exact(), pass: false, proof: "fresh failure" });
+  assert.equal(f.call(["integration", "W"]).ready, false);
+});
+
+for (const unattended of [false, true]) test("mixed report and four blockers, unattended=" + unattended, (t) => {
+  const f = fixture(t);
+  f.approve(f.team, { unattended });
+  f.run("W", f.base); f.accept();
+  const ids = ["rows", "format", "order"];
+  const review = f.review([...ids.map((id) => priority(id)), priority("minor", "modest")],
+    { decision: "continue", reason: "Confirmed loss", nextStrategy: "read both rows" });
+  assert.ok(!f.get("W").hold);
+  const change = { ...f.exact(), commit: "b".repeat(40), correction: fix(f.base, ids) };
+  if (!unattended) {
+    const decide = (decision) => f.send("decide-deferral", {
+      ...f.call(["deferral-request"], { id: "W", review, finding: "minor" }),
+      authority: "owner", reason: "owner chose " + decision, decision });
+    assert.deepEqual(f.ready(), []);
+    f.send("change", change, /owner/);
+    decide("stop");
+    f.send("change", change, /stopped/);
+    f.send("pause", { reason: "owner" });
+    f.send("resume", { reason: "owner" });
+    assert.deepEqual(f.ready(), []);
+    decide("approve-defer");
+  }
+  assert.deepEqual(f.ready(), ["W"]);
+  f.send("change", change);
+  assert.equal(f.get("W").commit, change.commit);
+  assert.equal(f.call(["handoff"]).run.ledger[0].disposition, "approve-defer");
+  f.accept(); f.review([]);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+});
+
+test("stopped report plus failed check needs both independent judgment and one atomic owner override", (t) => {
+  const f = fixture(t);
+  f.approve();
+  f.run("W", f.base); f.accept();
+  f.review([priority("data")], { decision: "stop", reason: "no viable path" });
+  f.send("check", { ...f.exact(), pass: false, proof: "new stack" });
+  f.judge("W", { decision: "redirect", direction: "read both rows" });
+  const correction = fix(f.base, ["data"]);
+  const change = { ...f.exact(), commit: "c".repeat(40), correction };
+  f.send("change", change, /stop/);
+  const request = f.call(["continuation-request"], { id: "W" });
+  f.send(request.op, { ...request, authority: "owner", decision: "continue", direction: correction.remedy,
+    reason: "verified offline fixture" });
+  f.send("change", { ...change, correction: { ...correction, baseline: "wrong" } }, /baseline/);
+  const event = f.send("change", change);
+  assert.equal(f.get("W").continuation.consumedBy, event.key);
+  assert.equal(f.get("W").evaluations[0].continuation.consumedBy, event.key);
+});
+
+test("confirmed interrupted review rotates once, retaining scope, identity and distinct providers", (t) => {
+  const f = fixture(t);
+  f.approve();
+  f.run("W", f.base); f.accept();
+  f.reserve("R"); f.launch("R");
+  const interruption = { kind: "refusal", verdict: false, safeToReassign: true, proof: "provider refused before review" };
+  f.finish("R", f.base, "block", "completed", { interruption }, /interruption/);
+  f.finish("R", null, null, "failed", { interruption: { ...interruption, safeToReassign: false } }, /interruption/);
+  f.finish("R", null, null, "failed", { interruption });
+  assert.deepEqual(f.ready(), ["E"]);
+  f.reserve("R", {}, /reassign/);
+  const request = (input, error) => f.call(["rotation-request"], { id: "R", catalog: input }, error);
+  request(catalog, /continuation/);
+  const q = f.judge("R", { decision: "redirect", direction: "use independent provider" });
+  assert.equal(q.status, "complete", q.reason);
+  request({ ...catalog, providers: catalog.providers.slice(0, 3) }, /No eligible/);
+  const r = request(catalog);
+  const [reviewer, evaluator] = r.assignments;
+  assert.deepEqual(new Set([reviewer.driverKind, evaluator.driverKind]), new Set(["alternate", "judge"]));
+  assert.equal(reviewer.scope, f.get("R").assignment.scope);
+  f.send(r.op, { ...r, commit: "a".repeat(40) }, /replacement/);
+  const event = f.send(r.op, r);
+  f.call(["event"], event);
+  assert.equal(f.show().tasks.length, 5);
+  assert.equal(f.last("R").reassigned, event.key);
+  request(catalog, /No eligible/);
+  f.review([], {}, reviewer.id, evaluator.id);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+  f.call(["rotation-request"], { id: reviewer.id, catalog }, /No eligible/);
+});
+
+test("real multi-root worktrees enforce all writer paths after setup and on HEAD changes", (t) => {
+  const f = fixture(t);
+  const sibling = f.repository("sibling");
+  const folders = [f.repo, sibling];
+  const [primary, secondary] = folders.map((root, index) => {
+    const wt = join(f.tmp, "child" + index);
+    f.git(root, "worktree", "add", "-q", "--detach", wt);
+    return wt;
+  });
+  const writers = [f.spec("W"), f.spec("P", "implementation", "author", [], sibling)];
+  f.send("propose", { tasks: [{ ...writers[0], writePaths: undefined }, writers[1]] }, /writePaths/);
+  f.approve([f.spec("probe", "review", "reviewer"), ...writers]);
+  const routing = { environment: "local", project: "fixture", folders,
+    observed: { threadId: "observed", folders: [primary, secondary] } };
+  const resources = { routing, capacity: clearCapacity(catalog) };
+  const observe = (id, childThreadId) => {
+    const a = f.last(id);
+    f.send("observe", { id, attempt: a.key, clientRequestId: a.clientRequestId,
+      taskId: a.key + "t", childThreadId, state: "running" });
+  };
+  f.reserve("probe"); f.launch("probe"); observe("probe", "observed");
+  f.reserve("W", resources); f.reserve("P", resources);
+  f.launch("W", resources);
+  const threadId = f.last("W").key + "c";
+  observe("W", threadId);
+  const check = { id: "W", attempt: f.last("W").key, threadId, checkout: primary, setupComplete: true };
+  f.send("worker-check", { ...check, checkout: secondary }, /separate worktree/);
+  const folder = join(primary, "src/cache/deep");
+  fs.mkdirSync(folder, { recursive: true });
+  const link = join(folder, "shared");
+  fs.symlinkSync(sibling, link);
+  f.send("worker-check", check, /write path|link|overlap|outside/i);
+  fs.unlinkSync(link);
+  f.send("worker-check", check);
+  assert.equal(f.last("W").workerCheckout.nativeRouting, "reported");
+  fs.writeFileSync(join(primary, "src/output"), "ok");
+  f.git(primary, "add", "src/output");
+  f.git(primary, "commit", "-qm", "worker");
+  const head = f.git(primary, "rev-parse", "HEAD");
+  fs.symlinkSync(sibling, link);
+  f.finish("W", head);
+  assert.match(f.last("W").checkoutFailure, /write path|link|overlap|outside/i);
+  assert.equal(f.call(["integration", "W"]).ready, false);
+});
+
+test("owner limits, deadlines and revision-bound supervised launches survive process restarts", (t) => {
+  const f = fixture(t);
+  const tasks = [f.spec("W"), f.spec("B")];
+  f.approve(tasks, { policy: { maxLaunches: 0 } });
+  f.reserve("W", {}, /starts/);
+  f.approve(tasks, { policy: { maxLaunches: 1, deadline: "2020-01-01T00:00:00Z" } });
+  f.reserve("W", {}, /deadline/);
+  f.approve(tasks, { policy: { deadline: null, mode: "supervised" } });
+  f.reserve("W");
+  f.launch("W", {}, /consent/);
+  const approve = () => {
+    const req = f.call(["start-request"], { id: "W" });
+    f.send(req.op, { ...req, authority: "owner", reason: "start only this attempt" });
+  };
+  approve();
+  f.send("pause", { reason: "owner" });
+  f.launch("W", {}, /suspended/);
+  f.send("resume", { reason: "owner" });
+  f.launch("W", {}, /consent/);
+  approve(); f.launch("W"); f.finish("W", f.base);
+  f.reserve("B", {}, /starts/);
+  assert.equal(f.call(["morning"]).usage.launchesUsed, 1);
+});
+
+for (const mode of ["local", "pr-only", "iterative-reviewed-pr-landing"])
+  test("standing " + mode + " enforces permissions and reconciles one-use host claims", (t) => {
+    const f = fixture(t);
+    const root = join(f.tmp, "topic");
+    f.git(f.repo, "worktree", "add", "-q", "--detach", root);
+    fs.mkdirSync(join(root, "src"));
+    fs.writeFileSync(join(root, "src/output"), "ok");
+    f.git(root, "add", "src/output");
+    f.git(root, "commit", "-qm", "reviewed");
+    const head = f.git(root, "rev-parse", "HEAD");
+    const remote = "https://example.test/group/project.git";
+    const prUrl = "https://example.test/group/project/pull/8";
+    const destination = { repository: f.repo, branch: "main", remote };
+    f.git(f.repo, "remote", "add", "origin", remote);
+    const tracking = "refs/remotes/origin/main";
+    f.git(f.repo, "update-ref", tracking, f.base);
+    f.approve([{ ...f.spec("W"), reviewWorkflow: "pull-request" }], { deliveryMode: mode });
+    f.run("W", head); f.accept();
+    const { key: proposal, digest: proposalDigest } = f.show().proposal;
+    const approve = (request) => f.send(request.op, { ...request, authority: "owner", reason: "authorize exact target" });
+    const grant = (permission, refusal) => {
+      const request = f.call(["delivery-permission-request"], { permission }, refusal);
+      if (request) return approve(request).key;
+    };
+    const hostEvidence = { branch: "main", repository: remote, base: f.base, head, conflict: false,
+      protectedChecksSatisfied: true, proof: "fresh host result", existingPr: false };
+    const exact = { ...f.exact(), proof: "verified head", prHead: head };
+    const action = { ...exact, proposal, proposalDigest, expectedHead: f.base, expectedBranch: "main", reason: "approved" };
+    const intent = { ...action, authority: "open-pr", status: "intent", hostEvidence };
+    const policy = approve(f.call(["delivery-policy-request"], { mode, destination, target: { scope: "proposal" } }));
+    intent.policyKey = policy.key;
+    if (mode === "local") {
+      grant("open-pr", /does not allow/);
+      f.send("increment", intent, /does not permit/);
+      return;
+    }
+    f.send("increment", intent, /Missing/);
+    intent.permissionKey = grant("open-pr");
+    f.git(f.repo, "update-ref", tracking, head);
+    f.send("increment", intent, /Refresh the approved origin/);
+    f.git(f.repo, "update-ref", tracking, f.base);
+    const opened = f.send("increment", intent);
+    f.call(["event"], opened, /claimed/);
+    const observed = { ...exact, prUrl, intentKey: opened.key };
+    f.send("increment", { ...exact, prHead: undefined, status: "absent", intentKey: opened.key }, /definitive/);
+    f.send("increment", { ...observed, status: "pr-open", prUrl: "https://example.test/other/repo/pull/8" }, /destination/);
+    f.send("increment", { ...observed, status: "pr-open" });
+    const merge = { ...action, ...observed, authority: "merge-pr", status: "merge-intent", policyKey: policy.key,
+      hostEvidence: { ...hostEvidence, state: "open", prUrl, mergeable: true, reviewBlocked: false, checksFailed: false },
+      prEvidence: { prUrl, prHead: head, checks: { passed: true, head, proof: "verified" },
+        review: { approved: true, head, proof: "confirmed" } } };
+    if (mode === "pr-only") {
+      grant("merge-pr", /does not allow/);
+      f.send("increment", merge, /does not permit/);
+      return;
+    }
+    f.send("increment", merge, /Missing/);
+    merge.permissionKey = grant("merge-pr");
+    f.send("increment", { ...merge, prReviewed: false }, /not approved/);
+    f.send("increment", { ...merge, hostEvidence: { ...merge.hostEvidence, conflict: true } }, /conflict/);
+    const claimed = f.send("increment", merge);
+    f.call(["event"], claimed, /claimed/);
+    f.send("increment", merge, /claimed/);
+    assert.deepEqual(f.call(["morning"]).mergeClaims, ["W"]);
+    const absent = { ...observed, status: "merge-absent", mergeKey: claimed.key, hostEvidence: {
+      ...merge.hostEvidence, mergeKey: claimed.key, pending: false, definitiveFailure: true } };
+    f.send("increment", { ...absent, hostEvidence: { ...absent.hostEvidence, pending: true } }, /definitive/);
+    f.send("increment", absent);
+    f.send("halt", { reason: "owner" });
+    f.send("revoke-delivery-policy", { policyKey: policy.key, policyDigest: policy.policyDigest,
+      authority: "owner", reason: "no more merges", scope: "merge-pr" });
+    f.send("resume", { reason: "owner" });
+    f.send("increment", merge, /revoked/);
+    assert.equal(f.call(["delivery-mode"]).permissions.mergePr, "revoked");
+  });
+
+test("charged retry remains eligible after upstream moves at a correction limit of one", (t) => {
+  const f = fixture(t, { limit: 1 });
+  const [w, r, e] = f.team;
+  f.approve([f.spec("U"), { ...w, deps: ["U"] }, r, e]);
+  const acceptUpstream = () => {
+    const exact = { id: "U", attempt: f.last("U").key, commit: f.get("U").commit };
+    f.send("check", { ...exact, pass: true, proof: "verified" });
+    f.send("accept", { ...exact, reason: "verified" });
+  };
+  f.run("U", f.base); acceptUpstream();
+  f.run("W", f.base); f.accept();
+  f.review([priority("rows")], { decision: "continue", nextStrategy: "read both rows", reason: "impact confirmed" });
+  f.reserve("W", { strategy: "read both rows", correction: fix(f.base, ["rows"]) });
+  f.launch("W"); f.finish("W", null, null, "failed");
+  f.send("change", { id: "U", attempt: f.last("U").key, commit: "e".repeat(40) });
+  acceptUpstream();
+  assert.equal(f.get("W").state, "stale");
+  assert.equal(f.get("W").corrections, 1);
+  assert.equal(f.judge("W", { decision: "redirect", direction: "stream rows" }).status, "complete");
+  assert.ok(f.ready().includes("W"));
+  f.run("W", "b".repeat(40), "corrected", { strategy: "stream rows" });
+  assert.equal(f.get("W").corrections, 1);
+  f.accept(); f.review([]);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+  f.send("check", { ...f.exact(), pass: false, proof: "new check failed" });
+  f.reserve("W", { strategy: "another strategy" }, /limit/);
+});
+
+test("peer failure invalidates unused directions and active evaluator must settle before replacement", (t) => {
+  const f = fixture(t);
+  f.approve([...f.team, f.spec("peer")]);
+  f.run("W", f.base);
+  const fail = (proof) => f.send("check", { ...f.exact(), pass: false, proof });
+  fail("first failure");
+  const queue = () => ({ id: "W", attempt: f.last("W").key });
+  f.send("queue-continuation", queue());
+  f.reserve("E"); f.launch("E");
+  fail("new evidence");
+  f.send("queue-continuation", queue(), /in-flight/);
+  f.finish("E", f.base, "stale");
+  assert.equal(f.get("W").continuation.status, "unavailable");
+  const q = f.judge("W", { decision: "redirect", direction: "stream rows" });
+  assert.equal(q.status, "complete", q.reason);
+  assert.ok(f.ready().includes("W"));
+  f.reserve("peer", { strategy: "stream rows" }); f.launch("peer"); f.finish("peer", null, null, "failed");
+  assert.ok(!f.ready().includes("W"));
+  const fresh = f.judge("W", { decision: "redirect", direction: "read in batches" });
+  assert.notEqual(fresh.evidenceDigest, q.evidenceDigest);
+  assert.equal(fresh.status, "complete", fresh.reason);
+  assert.ok(f.ready().includes("W"));
+});
+
+test("serialized pressure, ordered claims and starts since observation across restarts", (t) => {
+  const f = fixture(t);
+  f.approve([f.spec("A", "review", "author"), f.spec("B", "review", "reviewer"), f.spec("C", "review", "judge")]);
+  const severe = clearCapacity(catalog);
+  severe.machine.pressure.memory = "severe";
+  f.reserve("A", { capacity: severe }, /pressure/);
+  f.reserve("A", {}, /pressure/);
+  f.reserve("A", { capacity: clearCapacity(catalog, severe.observedAt) }, /pressure/);
+  for (const id of ["A", "B", "C"]) f.reserve(id, { capacity: clearCapacity(catalog) });
+  f.launch("B", {}, /pressure/);
+  f.launch("B", { capacity: { providers: { author: { available: false } } } });
+  assert.equal(f.last("A").state, "reserved");
+  const slots = { ...clearCapacity(catalog), freeSlots: 1 };
+  f.launch("A", { capacity: slots });
+  f.launch("C", { capacity: slots }, /capacity/);
+  f.launch("C", { capacity: clearCapacity(catalog) });
+});
+
+test("a local delivery preference is advisory, and only the owner can activate unattended operation", (t) => {
+  const f = fixture(t);
+  f.send("decide-deferral", {}, /Name the implementation/);
+  f.call(["start-request"], { id: "W" }, /approved supervised reservation/);
+  f.git(f.repo, "config", "--local", "teamlead.deliveryMode", "iterative-reviewed-pr-landing");
+  const draft = f.call(["workflow"]).deliveryPreference;
+  assert.equal(draft.authorized, false);
+  assert.equal(draft.mode, "iterative-reviewed-pr-landing");
+  const proposal = f.send("propose", { tasks: f.team, unattended: true }).key;
+  const { digest: proposalDigest } = f.show().proposal;
+  f.send("approve", { proposal, proposalDigest, reason: "missing pins" }, /settings digest/);
+  assert.equal(f.call(["startup"]).unattended, false);
+  assert.equal(f.call(["delivery-mode"]).status, "none");
+  assert.deepEqual(f.ready(), []);
+});
+
+test("migrated review reports retain their original meaning, including incidental decision text", (t) => {
+  const f = fixture(t);
+  const path = join(f.repo, ".teamlead/v2/board.json");
+  const prior = f.show();
+  delete prior.runProtocol;
+  prior.cap = 7;
+  fs.writeFileSync(path, JSON.stringify(prior, null, 2) + "\n");
+  f.approve();
+  f.run("W", f.base); f.accept();
+  f.review([], { decision: "approved" });
+  const saved = f.get("W").evaluations;
+  assert.equal(f.call(["integration", "W"]).ready, true);
+  f.approve(f.show().proposal.tasks, { upgrade: true });
+  assert.equal(f.show().runProtocol, 3);
+  assert.equal(f.show().cap, 7);
+  assert.deepEqual(f.get("W").evaluations, saved);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+});
+
+test("four independent rejections do not create a hold, including in status replay", (t) => {
+  const f = fixture(t);
+  f.approve();
+  f.run("W", f.base);
+  for (let round = 1; round <= 4; round++) {
+    f.accept();
+    const id = "case-" + round;
+    const remedy = "correct boundary " + round;
+    f.review([priority(id)], { decision: "redirect", direction: remedy, reason: "distinct failure " + round });
+    const w = f.get("W");
+    assert.equal(w.rejections, round);
+    assert.ok(!w.hold);
+    assert.ok(f.ready().includes("W"));
+    const status = f.call(["status"]);
+    assert.ok(!JSON.stringify(status).includes("assessment-required"));
+    assert.ok(!JSON.stringify(status).includes("retry-limit"));
+    f.send("change", { ...f.exact(), commit: String(round).repeat(40), correction: fix(w.commit, [id], remedy) });
+  }
+  f.accept(); f.review([]);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+});
+
+test("same SHA after upstream replacement requires a fresh review and evaluation with unchanged strategies", (t) => {
+  const f = fixture(t);
+  const [w, r, e] = f.team;
+  f.approve([f.spec("U"), { ...w, deps: ["U"] }, r, e]);
+  const accept = () => {
+    const exact = { id: "U", attempt: f.last("U").key, commit: f.get("U").commit };
+    f.send("check", { ...exact, pass: true, proof: "checked input" });
+    f.send("accept", { ...exact, reason: "verified input" });
+  };
+  f.run("U", f.base); accept();
+  f.run("W", f.base); f.accept(); f.review([]);
+  const first = f.get("R").evaluation;
+  f.send("change", { id: "U", attempt: f.last("U").key, commit: "a".repeat(40) });
+  accept();
+  f.run("W", f.base, "unchanged output", { strategy: "verify updated input" });
+  f.accept();
+  assert.equal(f.call(["integration", "W"]).ready, false);
+  f.review([]);
+  const second = f.get("R").evaluation;
+  assert.notEqual(second.evidenceDigest, first.evidenceDigest);
+  assert.notEqual(second.evaluatorAttempt, first.evaluatorAttempt);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+});
+
+test("attended defer-only result waits across restart and resumes on the exact owner decision", (t) => {
+  const f = fixture(t);
+  f.approve([...f.team, { ...f.spec("next"), deps: ["W"] }, f.spec("independent")]);
+  f.run("W", f.base); f.accept();
+  const review = f.review([priority("minor", "modest")]);
+  assert.deepEqual(f.ready(), ["independent"]);
+  assert.deepEqual(f.call(["increments"]).ready, []);
+  const req = f.call(["deferral-request"], { id: "W", review, finding: "minor" });
+  const decision = { ...req, decision: "approve-defer", authority: "owner", reason: "agreed follow-up" };
+  f.send(req.op, { ...decision, authority: "lead" }, /owner/);
+  f.send(req.op, decision);
+  assert.deepEqual(f.ready(), ["next", "independent"]);
+  assert.deepEqual(f.call(["increments"]).ready, ["W"]);
+  const w = f.get("W");
+  assert.ok(w.reviews[0].reject);
+  assert.equal(w.resolved, undefined);
+  assert.equal(f.call(["morning"]).ledger[0].authority, "owner");
+});

@@ -1,3 +1,4 @@
+import { protocol } from "./protocol.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { isDeferralProtocolActive, resolvedDeferral } from "./deferral.mjs";
 import { hash } from "./files.mjs";
@@ -7,11 +8,9 @@ export const OWNER_CONTINUATION_DECISIONS = ["continue", "redirect", "stop"];
 
 export function isContinuationProtocolActive(board, options = {}) {
   if (!board?.evaluationPolicy) return false;
+  if (protocol(board)) return true;
   if (typeof options?.continuationProtocol === "boolean") return options.continuationProtocol;
-  return (
-    Number.isSafeInteger(board.continuationPolicy) &&
-    board.continuationPolicy >= CONTINUATION_PROTOCOL_VERSION
-  );
+  return false;
 }
 
 export function continuationResolutionIntegrity(rec) {
@@ -379,7 +378,7 @@ function embeddedOwnerAllows(board, t, review, evaluation) {
 
 // A priority cannot withdraw a verdict. Pre-activation keeps the base carry
 // behavior on mixed reports while preserving all unresolved objections. When
-// explicitly activated (board.deferralPolicy / options.deferralProtocol), every
+// activated by the approved run protocol, every
 // evaluated defer holds for the owner's explicit decision and is never silently
 // deferred. When continuation protocol is activated, embedded stop/escalate
 // directives also block until explicitly resolved by the owner.
@@ -420,7 +419,7 @@ export function correctionScope(board, t, checkFailed, options = {}) {
           ownerFixNow.add(id);
         } else if (owner.decision === "approve-defer") {
           approvedDeferrals.add(id);
-          held.add(id);
+          if (!protocol(board)) held.add(id);
         } else {
           if (owner.decision === "stop") ownerStopped = true;
           held.add(id);
@@ -430,7 +429,10 @@ export function correctionScope(board, t, checkFailed, options = {}) {
       held.add(id);
     }
   }
-  const findings = needs.findings.filter((id) => !held.has(id));
+  const accepted = (id) => protocol(board) && approvedDeferrals.has(id) &&
+    unresolved(t).filter((r) => r.findings.includes(id)).every((r) =>
+      resolvedDeferral(board, t, r.key, id)?.decision === "approve-defer");
+  const findings = needs.findings.filter((id) => !held.has(id) && !accepted(id));
   const pending = [...held, ...openQuestions(t).map((q) => q.id)];
   const blocked =
     needs.disputed.length ||
@@ -440,6 +442,8 @@ export function correctionScope(board, t, checkFailed, options = {}) {
     (held.size && !findings.length && !checkFailed);
   return {
     ...needs,
+    needed: needs.needed && (findings.length > 0 || !protocol(board) || !approvedDeferrals.size ||
+      !!checkFailed || !!held.size || (t.assessment?.hold === true && t.assessment.commit === t.commit)),
     findings,
     pending,
     blocked: !!blocked,

@@ -1,3 +1,4 @@
+import { seatsOf } from "./protocol.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { active } from "./controls.mjs";
 import { hash, requireThat as check } from "./files.mjs";
@@ -85,7 +86,7 @@ function snapshot(s, now) {
     );
   const { deadline = null, maxLaunches = null } = b.limits;
   check(
-    count(now) && count(s.external) && count(s.cap) && s.cap > 0 && s.cap <= 10,
+    count(now) && count(s.external) && (s.cap === "unlimited" || (count(s.cap) && s.cap > 0)),
     "Invalid budget time or capacity",
   );
   // Use the committed claims for the whole session, even across amendments.
@@ -125,7 +126,7 @@ function snapshot(s, now) {
       maxLaunches === null ? null : Math.max(0, maxLaunches - launchesUsed - launchesReserved),
     seatsOccupied,
     seatCap: s.cap,
-    seatsFree: s.phase === "open" ? Math.max(0, s.cap - seatsOccupied) : 0,
+    seatsFree: s.phase === "open" ? s.cap === "unlimited" ? null : Math.max(0, s.cap - seatsOccupied) : 0,
     providerCapacity: null,
     cost: null,
   };
@@ -163,7 +164,7 @@ export function assertLaunchBudget(s, attempt) {
         attempt.clientRequestId,
       "Stale reservation or changed limits",
     );
-    check(budget.seatsOccupied <= budget.seatCap, "Team seat limit exceeded");
+    check(budget.seatsOccupied <= seatsOf(s), "Team seat limit exceeded");
   }
   // The launching attempt owns one of the held starts.
   const needed = budget.launchesUsed + budget.launchesReserved + (attempt ? 0 : 1);

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { clearCapacity } from "./simulated-capacity.mjs";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,7 +38,7 @@ const catalog = {
   ],
 };
 const local = { ...catalog, environmentId: environment };
-const resources = { catalog: local, byHost: { [host]: { catalog } } };
+const resources = () => ({ catalog: local, capacity: clearCapacity(local), byHost: { [host]: { catalog, capacity: clearCapacity(catalog) } } });
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "claims-")));
@@ -75,7 +76,7 @@ function fixture(t) {
   function team(lead, destination, paths) {
     const binding = { lead, environment, project: root };
     const read = () => selectBoard(root, lead);
-    const ready = (input = resources) =>
+    const ready = (input = resources()) =>
       readiness(read(), projectBoards(root), input, undefined, p);
     function send(op, fields, live = catalog) {
       return locked(p, () => {
@@ -84,7 +85,7 @@ function fixture(t) {
         const e = { ...binding, op, rev: s.revision, key: "k" + s.revision, ...fields };
         const changed =
           op === "reserve"
-            ? reserve(s, e, store.peers, { catalog: live }, p)
+            ? reserve(s, e, store.peers, { catalog: live, capacity: clearCapacity(live) }, p)
             : apply(s, e, { catalog: live, verifyBase: () => {} });
         if (changed) store.save(s, "fixture");
         return e;
@@ -239,12 +240,14 @@ test("restart and reconciliation preserve uncertain seats, paths and native iden
     },
   });
   a.send("resume", { reason: "owner" });
-  assert.deepEqual(a.ready().ready, ["T0", "T1"]);
+  assert.deepEqual(a.ready().ready, ["T1"]);
+  assert.match(a.ready().blocked[0].reason, /continuation/);
   assert.throws(() => b.send("reserve", competing, local), /Stale reservation/);
   b.send("reserve", b.request(), local);
   assert.deepEqual(current(b.read().tasks[0]).target, target);
   assert.equal(a.ready().seats.occupied, 3);
-  assert.match(a.ready().blocked[0].reason, /Overlapping/);
+  const peer = team("fresh", host, ["Src"]);
+  assert.match(peer.ready().blocked[0].reason, /Overlapping/);
 });
 
 test("linked and local aliases share ownership even when linked paths are not mounted", (t) => {

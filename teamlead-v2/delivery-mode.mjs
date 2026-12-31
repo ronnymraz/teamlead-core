@@ -245,6 +245,8 @@ export function deliveryPolicyRequest(board, { mode, destination, target }) {
     "Choose delivery mode: " + DELIVERY_MODES.join(", "),
   );
   const proposal = approvedProposal(board);
+  check(!proposal.settings?.deliveryMode || mode === proposal.settings.deliveryMode,
+    "Amend the approved delivery choice before changing modes.");
   const dest = normalizeDestination(destination);
   const normTarget = normalizeTarget(proposal, dest, target);
   const session = board.history?.[0]?.at;
@@ -838,7 +840,10 @@ function pinsAllMembers(board, headMember, members) {
 }
 
 function verifyMergeEvidence(board, row, members, statuses, { prEvidence, prChecksPassed, prReviewed }) {
-  if (prChecksPassed === false) {
+  if (prReviewed === false || prEvidence?.reviewBlocked === true || prEvidence?.conflict === true ||
+      prEvidence?.mergeable === false || prEvidence?.review?.changesRequested === true)
+    return "Project PR review is not approved or has conflicting host evidence.";
+  if (prChecksPassed === false || prEvidence?.checksFailed === true) {
     return "PR checks did not pass for " + row.prHead + ".";
   }
   if (!record(prEvidence)) {
@@ -928,9 +933,6 @@ function verifyMergeEvidence(board, row, members, statuses, { prEvidence, prChec
     return wf === "project" && !statuses.get(member.id).review;
   });
   if (needsPrReview) {
-    if (prReviewed === false) {
-      return "Project PR review is not approved for " + row.prHead + ".";
-    }
     if (
       !record(prEvidence.review) ||
       prEvidence.review.approved !== true ||
@@ -1061,6 +1063,7 @@ export function authorizeDeliveryAction(
       { incrementStatus: row.status },
     );
   }
+  if (row.mergeClaim) return deny("Merge already claimed. Reconcile the host result before retrying.");
   if (row.blocked) return deny(row.blocked);
   if (row.needsRecheck) return deny("Recheck this PR against the current destination HEAD before merging.");
   const statuses = new Map();
@@ -1089,7 +1092,7 @@ export function authorizeDeliveryAction(
     members: row.members,
     prUrl: row.prUrl,
     prHead: row.prHead,
-    nextStep: "merge-verified-pr-then-capture-delivery",
+    nextStep: "record-merge-intent",
   };
 }
 
@@ -1130,4 +1133,44 @@ export function deliveryModeStatus(board, checkout, { prEvidence } = {}) {
     });
   }
   return { ...base, increments };
+}
+
+// Support canonical HTTPS and SSH Git remotes. An alias alone cannot
+// establish a forge identity. Never take credentials from a URL.
+export function matchesPrDestination(url, remote) {
+  if (!text(remote) || !text(url)) return false;
+  const origin = URL.parse(remote.replace(/^git@([^:]+):/, "https://$1/"));
+  if (!origin || !["https:", "ssh:"].includes(origin.protocol) || origin.password ||
+      (origin.username && !(origin.protocol === "ssh:" && origin.username === "git")) ||
+      origin.search || origin.hash) return false;
+  const repo = origin.pathname.replace(/\/?$/, "").replace(/\.git$/, "");
+  const prefix = "https://" + origin.host + repo + "/";
+  return repo.length > 1 && url.startsWith(prefix) &&
+    /^(pull|pulls|-(?:\/merge_requests))\/[1-9]\d*$/.test(url.slice(prefix.length));
+}
+
+// Opening still uses the existing increment intent. A merge is a separate,
+// single-use claim on the confirmed PR, shared by every atomic member.
+export function standingAction(board, checkout, e) {
+  const opening = e.status === "intent";
+  const action = opening ? "open-pr" : "merge-pr";
+  const decision = authorizeDeliveryAction(board, { ...e, action, checkout });
+  check(decision.allowed, decision.reason);
+  const { policyKey, permissionKey, destination } = decision;
+  check(e.policyKey === policyKey && e.permissionKey === permissionKey &&
+    e.authority === action, "Confirm the current delivery policy and specific permission.");
+  const host = e.hostEvidence;
+  if (!opening) check(matchesPrDestination(e.prUrl, destination.remote),
+    "Verify the PR URL against the approved destination.");
+  check(host && host.branch === destination.branch && host.repository === destination.remote &&
+    host.base === checkout.head && host.base === e.expectedHead && host.head === e.prHead &&
+    host.pending !== true && host.reviewBlocked !== true && host.checksFailed !== true &&
+    host.mergeable !== false && host.prReviewed !== false && host.prChecksPassed !== false &&
+    host.conflict === false && host.protectedChecksSatisfied === true && stated(host.proof) &&
+    (opening ? host.existingPr === false : host.state === "open" && host.prUrl === e.prUrl &&
+      host.mergeable === true && host.reviewBlocked === false && host.checksFailed === false),
+    "Refresh host evidence for this destination and head. Reconcile any prior request or conflict.");
+  check(typeof checkout.verifyRemote === "function", "Verify live origin and the exact head.");
+  checkout.verifyRemote(destination, e.prHead, decision.members);
+  return { policyKey, permissionKey, destination };
 }

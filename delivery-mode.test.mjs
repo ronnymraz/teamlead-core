@@ -48,7 +48,7 @@ const catalog = {
 
 function fixture({ workflow = "pull-request", grouped = false, withReview = false, repository = "/fixture" } = {}) {
   let board = start({ ...binding, goal: "verify standing delivery policy" });
-  const checkout = { head: base, branch: "main", repository, dirty: false };
+  const checkout = { verifyRemote() {}, head: base, branch: "main", repository, dirty: false };
   const env = {
     catalog,
     verifyBase: () => {},
@@ -193,6 +193,7 @@ function fixture({ workflow = "pull-request", grouped = false, withReview = fals
   };
   const reviewAndEvalA = () => reviewAndEval("A");
   const openPr = (id, prHead, members) => {
+    const policy = board.deliveryPolicy;
     const intent = send("increment", {
       id,
       attempt: last(id).key,
@@ -202,6 +203,9 @@ function fixture({ workflow = "pull-request", grouped = false, withReview = fals
       status: "intent",
       authority: "open-pr",
       reason: "standing open-pr approved",
+      policyKey: policy.key, permissionKey: policy.permissions["open-pr"].key,
+      hostEvidence: { branch: "main", repository: policy.destination.remote, base, head: prHead,
+        conflict: false, protectedChecksSatisfied: true, existingPr: false, proof: "verified host" },
       proof: "preflight verified",
       expectedBranch: "main",
       expectedHead: base,
@@ -356,7 +360,7 @@ test("iterative-reviewed-pr-landing requires separate open/merge approvals, reus
     () =>
       deliveryPolicyRequest(f.board, {
         mode: "iterative-reviewed-pr-landing",
-        destination: { repository: "/fixture", branch: "main", remote: "origin" },
+        destination: { repository: "/fixture", branch: "main", remote: "https://forge.example.invalid/org/repo.git" },
         target: { scope: "subset", tasks: ["A"] },
       }),
     /cannot split atomic deliveryGroup/,
@@ -366,7 +370,7 @@ test("iterative-reviewed-pr-landing requires separate open/merge approvals, reus
   approvePolicy(f.board, {
     key: "pol-iter",
     mode: "iterative-reviewed-pr-landing",
-    destination: { repository: "/fixture", branch: "main", remote: "origin" },
+    destination: { repository: "/fixture", branch: "main", remote: "https://forge.example.invalid/org/repo.git" },
     target: { scope: "subset", groups: ["grp1"] },
   });
   approvePerm(f.board, { key: "perm-open", permission: "open-pr" });

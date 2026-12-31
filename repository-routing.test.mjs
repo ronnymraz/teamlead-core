@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clearCapacity } from "./simulated-capacity.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -105,7 +106,7 @@ function team(p, lead, tasks) {
         ...(s.history[0] && { session: s.history[0].at }),
         ...fields,
       };
-      const resources = { catalog, verifyBase: repositoryGuard(p, s, { routing }) };
+      const resources = { catalog, capacity: clearCapacity(catalog), verifyBase: repositoryGuard(p, s, { routing }) };
       const routes = new Map();
       if (op === "reserve") {
         if (reserve(s, e, store.peers, resources, p)) routes.set(e.key, routing);
@@ -149,7 +150,7 @@ function team(p, lead, tasks) {
       }),
     reason(id, routing) {
       const guard = repositoryGuard(p, read(), { routing });
-      const { blocked } = readiness(read(), projectBoards(p.root), { catalog }, guard, p);
+      const { blocked } = readiness(read(), projectBoards(p.root), { catalog, capacity: clearCapacity(catalog) }, guard, p);
       return blocked.find((row) => row.id === id)?.reason;
     },
     checkout: (id, threadId, checkout) =>
@@ -739,7 +740,7 @@ test("a file that is known by two spellings does not hide a hard link to another
   assert.throws(() => verify("sibling"), /The write path .* is a hard link/);
 });
 
-test("dependencies and tool folders in a worker checkout may link to installed programs", (t) => {
+test("whole-repository claims cover nested ignored dependencies and tool folders", (t) => {
   const { dir, checkouts, verify } = workers(t, ["."]);
   const program = external(dir, "program");
   // The first folder is ignored by the project. The second one ignores itself.
@@ -748,9 +749,11 @@ test("dependencies and tool folders in a worker checkout may link to installed p
     fs.symlinkSync(program, join(checkouts.own, name, "bin/run"));
     fs.linkSync(program, join(checkouts.own, name, "bin/copy"));
   }
-  assert.throws(() => verify("own"), /The write path .venv\/bin\//);
+  assert.throws(() => verify("own"), /The write path .*bin\//);
   fs.writeFileSync(join(checkouts.own, ".venv/.gitignore"), "*\n");
-  assert.equal(verify("own").atBase, true);
+  assert.throws(() => verify("own"), /The write path .*bin\//);
+  remove(join(checkouts.own, "state"));
+  assert.throws(() => verify("own"), /The write path .venv\/bin\//);
   // A folder that is itself a link is one shared place, whatever it is called.
   swap(join(checkouts.own, ".venv"), (at) => fs.symlinkSync(join(dir, "wt"), at));
   assert.throws(() => verify("own"), /The write path .venv in the child checkout leads to/);

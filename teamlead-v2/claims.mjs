@@ -594,27 +594,6 @@ export function overlaps(a, b) {
   );
 }
 
-// Files that Git ignores one by one, such as local settings, and folders that are ignored as
-// a whole, such as dependencies and build outputs. Git lists the files below a folder that
-// no rule names. Some tools create a folder with rules that ignore all of it.
-function ignoredFiles(repo) {
-  const args = ["--others", "--ignored", "--exclude-standard", "--directory", "-z"];
-  const list = git(repo, "ls-files", ...args).split("\0").filter(Boolean).sort();
-  const listed = new Set(list);
-  const files = [];
-  const folders = [];
-  let folder;
-  for (const [i, name] of list.entries()) {
-    if (folder && name.startsWith(folder)) continue;
-    if (!name.endsWith("/")) files.push(path.resolve(repo, name));
-    else if (listed.has(name + ".gitignore") || !list[i + 1]?.startsWith(name)) {
-      folder = name;
-      folders.push(path.resolve(repo, name));
-    }
-  }
-  return { files, folders };
-}
-
 // Follow the declared names in the checkout that a worker edits. Setup can add links there
 // that Git ignores, and a file can be replaced before it is staged or committed, so neither
 // the approved commit nor the status shows where a write lands. Every place must be one that
@@ -631,7 +610,6 @@ export function checkoutClaim(claim, checkout, writePaths, head) {
   const outside = new Map();
   const linked = new Map();
   const visited = new Set();
-  const ignored = new Map();
   const refuse = (name, reason) => {
     throw Error(
       "The write path " +
@@ -667,16 +645,10 @@ export function checkoutClaim(claim, checkout, writePaths, head) {
   function visit(dir) {
     if (visited.has(dir)) return;
     visited.add(dir);
-    let repo = dir;
-    while (repo !== checkout && !isCheckout(repo)) repo = path.dirname(repo);
-    if (!ignored.has(repo)) ignored.set(repo, ignoredFiles(repo));
-    const { files, folders } = ignored.get(repo);
-    // An ignored folder is only inspected if it was declared, and then completely.
-    const found = folders.some((folder) => inside(folder, dir))
-      ? readdirSync(dir)
-          .filter((name) => name !== ".git")
-          .map((name) => path.join(dir, name))
-      : [...listFiles(repo, dir), ...files.filter((file) => inside(dir, file))];
+    // A literal directory claim includes ignored descendants. Git intentionally
+    // hides those from status, including symlinks introduced by worker setup.
+    const found = readdirSync(dir).filter((name) => name !== ".git")
+      .map((name) => path.join(dir, name));
     for (const file of found) {
       check(!file.includes("\ufffd"), "Ambiguous local alias");
       const stat = lstatSync(file, { throwIfNoEntry: false, bigint: true });

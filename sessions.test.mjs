@@ -3,6 +3,7 @@ import { restore, restoreAt } from "./teamlead-v2/recovery.mjs";
 import { recoveryOptions } from "./teamlead-v2/supervision.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { clearCapacity } from "./simulated-capacity.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -72,6 +73,7 @@ function fixture(t) {
     key: "k" + rev,
     rev,
     op,
+    ...(["reserve", "launch"].includes(op) && { capacity: clearCapacity(catalog) }),
     ...extra,
   });
   const send = (binding, ...fields) =>
@@ -610,6 +612,8 @@ test("return after a lost wake keeps follow-ups, dependencies and suspended lead
   send(alpha, 6, "observe", { ...work, state: "running", followup });
   // Simulate a restart on an older, pre-index board without waiting on a clock.
   const saved = get(alpha, "show");
+  delete saved.runProtocol;
+  saved.cap = 10;
   const old = Date.now() - 24 * 60 * 60_000;
   const historical = new Date(old).toISOString();
   for (const [i, row] of saved.history.entries()) {
@@ -680,12 +684,15 @@ test("a linked host disconnect makes outstanding work unknown without releasing 
   })));
   init(alpha);
   const { epoch } = link(true, null);
-  send(alpha, 1, "propose", { catalog, tasks: [{ ...task, host }] });
+  execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid",
+    "commit", "-qm", "base", "--allow-empty"], { cwd: f.root });
+  const linkedBase = execFileSync("git", ["rev-parse", "HEAD"], { cwd: f.root, encoding: "utf8" }).trim();
+  send(alpha, 1, "propose", { catalog, tasks: [{ ...task, host, repository: "/linked/project", base: linkedBase }] });
   send(alpha, 2, "approve", { proposal: "k1", reason: "owner" });
   const remote = { ...catalog, environmentId: host };
   const resources = { byHost: { [host]: { catalog: remote } } };
   const { tickets } = JSON.parse(run(alpha, ["ready", "--stdin"], JSON.stringify(resources)));
-  send(alpha, 3, "reserve", { ...reserve, host, ticket: tickets.work, catalog: remote });
+  send(alpha, 3, "reserve", { ...reserve, base: linkedBase, host, ticket: tickets.work, catalog: remote });
   const { session } = get(alpha, "controls");
   const work = { session, id: "work", attempt: "k3" };
   const { clientRequestId } = send(alpha, 4, "launch", { ...work, proposal: "k1", catalog: remote });

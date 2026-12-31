@@ -1,4 +1,12 @@
+import { consentRequest, startGate } from "./admission.mjs";
+import { protocol, seatsOf, terminalRetry } from "./protocol.mjs";
+import { attemptEvidence } from "./progress.mjs";
+import { confirmInterruption, reassignReview } from "./rotation.mjs";
+import { applyDeferralDecision, recordUnattended, deferredReview } from "./deferral.mjs";
+import { applyDeliveryPolicy, applyDeliveryPermission, revokeDeliveryPolicy } from "./delivery-mode.mjs";
 import {
+  continuationGate, continuationPlan, continuationSubject, consumeContinuationDecision,
+  settleContinuationEvaluation, continuationAvailability, queueContinuationEvaluation, applyContinuationResolution,
   evaluationAvailability, evaluationCurrent, evaluationGate, evaluationReady,
   queueEvaluation, reserveEvaluation, settleEvaluation,
 } from "./evaluation.mjs";
@@ -19,7 +27,7 @@ import {
 } from "./controls.mjs";
 import { approvedReview, boundReview, checkStatus, integrationStatus, remainingCorrections } from "./integration.mjs";
 import {
-  checkRepeat,
+  plain, stated, checkRepeat,
   correctionNeeds,
   openQuestions,
   outstandingCarry,
@@ -92,7 +100,7 @@ export function start(e) {
     "Missing environment/project/lead/goal",
   );
   check(limit(e.limit ?? "unlimited"), "Invalid project limit");
-  check(Number.isInteger(e.cap ?? 10) && (e.cap ?? 10) > 0 && (e.cap ?? 10) <= 10, "Invalid cap");
+  check(e.cap === undefined || (Number.isSafeInteger(e.cap) && e.cap > 0), "Invalid cap");
   return {
     version: 2,
     environment: e.environment,
@@ -104,7 +112,8 @@ export function start(e) {
     evaluationPolicy: 1,
     teamLimit: null,
     external: 0,
-    cap: e.cap ?? 10,
+    runProtocol: 3,
+    cap: e.cap ?? "unlimited",
     revision: 0,
     tasks: [],
     history: [],
@@ -118,23 +127,93 @@ function charge(s, t, e, attempt) {
   check(!t.evaluation || t.evaluation.status === "complete", "Finish the queued evaluation first.");
   const review = t.assignment?.role === "review";
   const prior = t.remedies?.at(-1);
-  const retry = ["failed", "cancelled"].includes(t.state) && prior?.attempt === current(t).key;
+  const retry = terminalRetry(t) && prior?.attempt === current(t).key;
+  const needsDecision = protocol(s) && t.assignment.role !== "evaluation" && attemptEvidence(s, t).needed;
+  const consume = () => {
+    if (!needsDecision) return;
+    const plan = continuationPlan(s, t);
+    if (plan?.direction) check([e.strategy, e.correction?.remedy].some((v) => str(v) && plain(v) === plain(plan.direction)),
+      "Use the exact evaluated strategy or remedy. Re-evaluate a different direction.");
+    consumeContinuationDecision(s, t, e.key);
+  };
+  if (needsDecision) {
+    const reason = continuationGate(s, t);
+    check(!reason, reason);
+  }
   // A worker that reproduced nothing returns the same commit, so its rejection still applies.
   const open = t.state === "completed" && correctionNeeds(t, false);
   if (t.state !== "blocked" && !open?.needed && !open?.disputed?.length) {
     check(e.correction === undefined, "Supply correction only when a blocked task is corrected");
+    consume();
     if (retry) t.remedies.push({ ...prior, attempt });
     return;
   }
   check(remainingCorrections(s, t) !== 0, "Correction limit reached");
   if (!review) {
     const correction = validateCorrection(s, t, e.correction, checkStatus(t) === "failed");
+    consume();
     const carry = [...new Set([...outstandingCarry(t), ...(correction.pending ?? [])])];
     if (carry.length || t.carry) t.carry = carry;
     (t.remedies ??= []).push({ attempt, ...correction });
-  }
+  } else consume();
   t.corrections++;
 }
+// Keep the original verdict and the accepted result separate. Only an exact,
+// previously accepted result with every objection dispositioned can reopen.
+function reconsider(s, t) {
+  if (!protocol(s) || !t?.commit || t.assignment.role !== "implementation") return;
+  const rejections = t.reviews.filter((r) => r.commit === t.commit && r.reject && !t.resolved?.includes(r.key));
+  if (!rejections.length) return;
+  if (!rejections.every((r) => deferredReview(s, t, r))) {
+    if (t.state === "accepted") t.state = "blocked";
+    return;
+  }
+  const a = current(t);
+  if (t.state !== "blocked" || t.hold || t.assessment?.hold || !fresh(s, t) || evaluationGate(s, t) ||
+      checkStatus(t) !== "passed" || openQuestions(t).length ||
+      !t.decisions.some((d) => d.attempt === a.key && d.commit === t.commit && d.rev > a.resultRev) ||
+      rejections.some((r) => ["stop", "escalate"].includes(t.evaluations.find((q) => q.review === r.key)?.continuation?.decision))) return;
+  t.state = "accepted";
+  for (const r of rejections) {
+    const reviewer = s.tasks.find((item) => current(item)?.key === r.reviewerAttempt);
+    if (reviewer?.state === "stale" && fresh(s, reviewer) && current(reviewer).reviewedResult === a.resultRev)
+      reviewer.state = "completed";
+  }
+}
+
+function settle(s, t, e) {
+  if (t.assignment?.role !== "evaluation") return;
+  if (current(t).continuationFor) return settleContinuationEvaluation(s, t);
+  settleEvaluation(s, t);
+  const q = task(s, t.deps[0]).evaluation;
+  if (q?.status === "complete" && q.evaluatorAttempt === current(t).key) {
+    const worker = task(s, q.worker);
+    recordUnattended(s, worker, q, e);
+    reconsider(s, worker);
+  }
+}
+
+function reusableStrategy(s, t, e) {
+  if (!protocol(s)) return false;
+  const last = current(t);
+  const plan = continuationPlan(s, t);
+  if (plan && stated(plan.newEvidence) && plan.direction && plain(plan.direction) === plain(e.strategy)) return true;
+  if (t.assignment.role === "implementation") return false;
+  if (stated(e.newEvidence) && !t.attempts.some((a) => a.newEvidence && plain(a.newEvidence) === plain(e.newEvidence)))
+    return true;
+  if (t.assignment.role === "evaluation") {
+    const q = evaluationReady(s, t);
+    return !!last?.evidenceDigest && q.evidenceDigest !== last.evidenceDigest;
+  }
+  const upstream = t.deps.length === 1 && task(s, t.deps[0]);
+  return upstream?.state === "accepted" && Number.isSafeInteger(last?.reviewedResult) &&
+    last.reviewedResult !== current(upstream).resultRev &&
+    [...upstream.reviews, ...(upstream.clarifications ?? [])].some((r) =>
+      r.reviewerAttempt === last.key && r.commit === last.commit && r.reviewer ===
+      (last.childThreadId ?? last.remoteChild?.threadId) &&
+      upstream.evaluations?.some((q) => q.review === r.key && q.status === "complete"));
+}
+
 export function reservationRoute(catalog, request) {
   const target = route(catalog, request);
   const { driverKind } = catalog.providers.find(
@@ -143,14 +222,14 @@ export function reservationRoute(catalog, request) {
   check(str(driverKind), "Supply driverKind from the live provider catalog before reserving.");
   return { target, driverKind };
 }
-export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkflow, destination, audit } = {}) {
+export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkflow, destination, audit, capacity, verifyWorker, multiRoot } = {}) {
   check(str(e.key), "Supply a stable unique event key");
   const seen = s.history.find((h) => h.key === e.key);
   if (seen) {
     check(isDeepStrictEqual(JSON.parse(seen.payload), e), "Event key already used");
     check(
       e.op !== "launch" &&
-        !(e.op === "increment" && e.status === "intent") &&
+        !(e.op === "increment" && ["intent", "merge-intent"].includes(e.status)) &&
         !(e.op === "cancel" && e.status === "requested"),
       "Request already claimed. Reconcile with T3.",
     );
@@ -176,6 +255,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
   const matches = () => check(a && a.key === e.attempt, "Stale attempt");
   const evidence = () => {
     matches();
+    check(!a.checkoutFailure, a.checkoutFailure);
     check(sha(t.commit) && t.commit === e.commit && fresh(s, t) && !active(a), "Stale result");
   };
   switch (e.op) {
@@ -205,10 +285,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       break;
     case "budget":
       check(
-        Number.isInteger(e.external) && e.external >= 0 && e.external < s.cap,
+        Number.isInteger(e.external) && e.external >= 0 && e.external < seatsOf(s),
         "Invalid external count",
       );
-      check(occupancy(s) - s.external + e.external <= s.cap, "Existing reservations exceed budget");
+      check(occupancy(s) - s.external + e.external <= seatsOf(s), "Existing reservations exceed budget");
       s.external = e.external;
       break;
     case "permission":
@@ -271,7 +351,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
           ["planned", "blocked", "stale", "failed", "cancelled"].includes(t.state),
         "Cannot dispatch",
       );
-      check(occupancy(s) < s.cap, "Queue until a slot frees");
+      check(occupancy(s) < seatsOf(s), "Queue until a slot frees");
       if (t.assignment.role === "evaluation") evaluationReady(s, t);
       else check(t.deps.every((id) => task(s, id).state === "accepted"), "Dependency pending");
       check(
@@ -284,10 +364,11 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       );
       check(!t.hold, "Fresh Gemini assessment required");
       check(
-        !repeatsFailedStrategy(s, t, e),
+        !repeatsFailedStrategy(s, t, e) || reusableStrategy(s, t, e),
         "Change the failed strategy or document a changed condition",
       );
       assertLaunchBudget(s);
+      startGate(s, e);
       charge(s, t, e, e.key);
       t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
       t.attempts.push({
@@ -295,7 +376,13 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         ...(s.evaluationPolicy && t.assignment.role === "review" && t.deps.length && {
           reviewedResult: current(task(s, t.deps[0])).resultRev,
         }),
-        ...(t.assignment.role === "evaluation" && { evidenceDigest: reserveEvaluation(s, t, e.key) }),
+        ...(t.assignment.role === "evaluation" && {
+          evidenceDigest: reserveEvaluation(s, t, e.key),
+          ...(continuationSubject(s, t) && { continuationFor: continuationSubject(s, t).id }),
+        }),
+        ...(stated(e.newEvidence) && { newEvidence: e.newEvidence }),
+        ...(t.assignment.role === "implementation" && multiRoot?.() &&
+          t.assignment.host === s.environment && { requiresCheckout: true }),
         proposal: e.proposal,
         ...(s.budget && { limitsDigest: s.budget.limitsDigest }),
         clientRequestId: requestId(s, e.key),
@@ -323,17 +410,42 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         check(typeof verifyBase === "function", "Verify dispatch checkout");
         verifyBase(assignment);
         assertLaunchBudget(s, a);
+        startGate(s, e);
       });
       break;
     case "cancel":
       matches();
       cancel(s, a, e);
       break;
-    case "reconcile":
+    case "worker-check": {
       matches();
-      reconcile(s, t, a, e);
-      settleEvaluation(s, t);
+      check(s.phase === "open" && active(a) && t.assignment.role === "implementation" && !a.identityMismatch &&
+        a.state === "running" && e.setupComplete === true, "Verify the running worker after setup.");
+      const observed = verifyWorker(e);
+      check(!a.workerCheckout || a.workerCheckout.checkout === observed.checkout, "Worker checkout changed");
+      check(a.workerCheckout || observed.atBase, "Verify the approved base before any edits");
+      a.workerCheckout = observed;
       break;
+    }
+    case "reconcile": {
+      matches();
+      const waiting = !!t.question || a.state === "waiting";
+      if (a.requiresCheckout && e.native?.status === "completed") {
+        try {
+          const observed = verifyWorker({ id: t.id, attempt: a.key, threadId: a.childThreadId,
+            checkout: a.workerCheckout?.checkout });
+          check(observed.head === e.commit, "Verify the exact worker HEAD");
+          a.workerCheckout = observed;
+        } catch (error) {
+          // Never lose a real terminal observation. Block all use of its result.
+          a.checkoutFailure = error.message;
+        }
+      }
+      reconcile(s, t, a, e);
+      confirmInterruption(s, t, a, e, waiting);
+      settle(s, t, e);
+      break;
+    }
     case "observe":
       matches();
       if (a.clientRequestId && e.clientRequestId !== undefined)
@@ -425,7 +537,47 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       a.state = e.state;
       t.state = e.state;
       t.question = e.state === "waiting" ? (e.question ?? t.question) : null;
-      settleEvaluation(s, t);
+      settle(s, t, e);
+      break;
+    case "approve-start": {
+      const { key, authority, reason, ...request } = e;
+      check(authority === "owner" && stated(reason) && isDeepStrictEqual(request, consentRequest(s, e)),
+        "Require explicit owner consent to this exact start.");
+      const { op, ...pins } = request;
+      s.startConsent = { ...pins, approved: true, rev: e.rev + 1 };
+      break;
+    }
+    case "reassign-review":
+      reassignReview(s, e, { catalog, capacity });
+      break;
+    case "queue-continuation":
+      matches();
+      check(protocol(s) && s.phase === "open" && s.proposal.status === "approved" &&
+        !evaluationGate(s, t) && !active(a), "Reconcile and evaluate the current report first.");
+      queueContinuationEvaluation(s, t, e);
+      break;
+    case "continuation-unavailable":
+    case "retry-continuation":
+      continuationAvailability(s, t, e);
+      break;
+    case "resolve-continuation":
+      applyContinuationResolution(s, e);
+      break;
+    case "decide-deferral":
+      check(t?.assignment?.role === "implementation", "Name the implementation with the deferred finding.");
+      check(protocol(s) && !evaluationGate(s, t), "Verify the evaluation before deciding.");
+      applyDeferralDecision(s, e);
+      reconsider(s, t);
+      break;
+    case "approve-delivery-policy":
+      check(e.mode === "local" || str(e.destination?.remote), "Pin the exact origin URL for standing publication.");
+      applyDeliveryPolicy(s, e);
+      break;
+    case "approve-delivery-permission":
+      applyDeliveryPermission(s, e);
+      break;
+    case "revoke-delivery-policy":
+      revokeDeliveryPolicy(s, e);
       break;
     case "evaluation-unavailable":
     case "retry-evaluation":
@@ -460,6 +612,13 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
           catalog?.inheritedProviderInstanceId === a.target.providerInstanceId &&
           catalog.inheritedModel === a.target.model && reservationRoute(catalog, a.target).driverKind === a.driverKind,
           "Verify the approved lead integration and exact HEAD.");
+      }
+      check(!a.checkoutFailure, a.checkoutFailure);
+      if (a.requiresCheckout) {
+        const observed = verifyWorker({ id: t.id, attempt: a.key, threadId: a.childThreadId,
+          checkout: a.workerCheckout?.checkout });
+        check(observed.head === e.commit, "Verify the exact worker HEAD");
+        a.workerCheckout = observed;
       }
       charge(s, t, e, a.key);
       delete t.delivery;
@@ -567,6 +726,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
           .flatMap((r) => r.findings),
       );
       if (
+        !((protocol(s) || s.replayProtocol === 3) && e.rev >= (s.activatedAt ?? 0)) &&
         (confirmed.size > 3 || (!repeated && t.rejections === 4)) &&
         !t.assessed?.includes(e.commit)
       )
@@ -630,7 +790,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         "Missing checks, assessment or reason",
       );
       check(
-        !t.reviews.some((r) => r.commit === e.commit && r.reject && !t.resolved?.includes(r.key)),
+        !t.reviews.some((r) => r.commit === e.commit && r.reject && !t.resolved?.includes(r.key) && !deferredReview(s, t, r)),
         "Outstanding rejection",
       );
       check(

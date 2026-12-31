@@ -187,6 +187,8 @@ export function recordedAttempts(board) {
     const { key } = entry;
     const e = JSON.parse(entry.payload);
     if (e.op === "propose") proposals.set(key, e.tasks);
+    if (e.op === "reassign-review" && proposals.has(e.proposal))
+      proposals.get(e.proposal).push(...e.assignments);
     if (e.op === "reserve") {
       const approved = proposals.get(e.proposal)?.find((item) => item.id === e.id);
       const host = approved?.host ?? e.host ?? environment;

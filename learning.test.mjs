@@ -217,8 +217,12 @@ function reviewed(f, { lesson = "Keep the team column", review = true } = {}) {
 }
 
 test("a correction links its blocked baseline and control once without claiming coverage", (t) => {
-  const { p, complete, command, event, capture, file } = fixture(t);
+  const { p, complete, command, event, capture, file, board } = fixture(t);
   const evidence = complete();
+  // This pre-upgrade correction has no evaluator assignment.
+  const historical = board();
+  delete historical.runProtocol;
+  fs.writeFileSync(join(p.root, ".teamlead/v2/board.json"), JSON.stringify(historical));
   event("check", { ...evidence, pass: false, proof: "private-proof" });
   const change = event("change", {
     ...evidence,

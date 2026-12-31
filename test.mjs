@@ -72,6 +72,8 @@ function fixture(n = 1, remoteCount = 0, reviewed = []) {
   // Exercise legacy caps, two-provider reviews and owner extensions.
   const s = start({ ...bind, goal: "test", limit: 2 });
   delete s.evaluationPolicy;
+  delete s.runProtocol;
+  s.cap = 10;
   const event = (op, fields = {}) => ({
     ...bind,
     rev: s.revision,

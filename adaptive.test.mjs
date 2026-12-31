@@ -980,6 +980,8 @@ test("CLI reacceptance after a transient failure permits a replacement on the un
 function evaluationBoard({ unrelated = false } = {}) {
   const binding = { lead: "lead", project: "fixture", environment: "local" };
   const s = start({ ...binding, goal: plan.goal });
+  // Replay the original pre-upgrade policy contract.
+  delete s.runProtocol;
   const catalog = { providers: ["author", "reader", "evaluator"].map((driverKind) => ({
     driverKind, providerInstanceId: driverKind, canRunChildTask: true, models: [{ id: "fixture" }],
   })) };
@@ -1104,7 +1106,7 @@ test("review acceptance cannot substitute for a current evaluation report", () =
   const { review, reviewerAttempt, commit } = q;
   const pin = { id: "R", review, reviewerAttempt, commit, reason: "provider outage" };
   f.send("evaluation-unavailable", pin);
-  assert.equal(reason(), "dependency");
+  assert.equal(reason(), "blocker");
   f.send("retry-evaluation", pin);
   f.reserve("ER");
   assert.equal(reason(), "consent");
@@ -1133,7 +1135,7 @@ test("completed evaluations retain their verified report dependency until it cha
   f.get("W").reviews[0].proof = "changed";
   assert.equal(actionOwnership(f.s, task).reason, "dependency");
   const bad = evaluationTeam({ invalid: true });
-  assert.equal(actionOwnership(bad.s, bad.get("ER")).reason, "dependency");
+  assert.equal(actionOwnership(bad.s, bad.get("ER")).reason, "blocker");
 });
 
 test("failed evaluations hold retries on the same work but not unrelated implementations", () => {

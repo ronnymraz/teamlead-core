@@ -1,3 +1,5 @@
+import { protocol } from "./protocol.mjs";
+import { deferralSummary } from "./deferral.mjs";
 import { matchesModel } from "./model-identity.mjs";
 // One status contract for lead chat, dashboard fixtures and the read-only observer.
 //
@@ -175,6 +177,9 @@ const operations = new Set([
   "integration-result",
   "evaluation-unavailable",
   "retry-evaluation",
+  "approve-start", "worker-check", "reassign-review", "queue-continuation", "continuation-unavailable",
+  "retry-continuation", "resolve-continuation", "decide-deferral", "approve-delivery-policy",
+  "approve-delivery-permission", "revoke-delivery-policy", "increment",
   "note",
 ]);
 
@@ -497,7 +502,7 @@ function proposalBlocker(board, raw, action) {
   const state = action === "revalidate" ? "stale" : raw.state;
   try {
     authorizeReservation(
-      { ...board, phase: "open", tasks: [{ ...raw, state }] },
+      { ...board, phase: "open", tasks: board.tasks.map((t) => t.id === raw.id ? { ...raw, state } : t) },
       {
         id: raw.id,
         // Approved limits are bound to the session.
@@ -634,7 +639,7 @@ function describe(board, raw, t, approved, question) {
   const reserving = !uncertain && reservations.has(step);
   const uncovered =
     reserving && approved === "approved" ? proposalBlocker(board, raw, step) : null;
-  const exhausted = reserving && retriesExhausted(board, raw, step);
+  const exhausted = !(board.evaluationPolicy && board.runProtocol === 3) && reserving && retriesExhausted(board, raw, step);
   const accepted = t.state === "accepted" && !t.stale;
   const dependencies = t.deps.map((id) => {
     const upstream = board.tasks.find((item) => item.id === id);
@@ -642,7 +647,10 @@ function describe(board, raw, t, approved, question) {
       task: ref(id),
       state: oneOf(taskStates, upstream?.state),
       satisfied: !upstream ? UNKNOWN : t.assignment?.role === "evaluation"
-        ? upstream.evaluation?.task === t.id && ["pending", "complete"].includes(upstream.evaluation.status)
+        ? (upstream.evaluation?.task === t.id && ["pending", "complete"].includes(upstream.evaluation.status)) ||
+          board.tasks.some((item) => item.continuation?.task === t.id &&
+            ["pending", "complete"].includes(item.continuation.status) &&
+            (!item.continuation.evaluatorAttempt || item.continuation.evaluatorAttempt === a?.key))
         : upstream.state === "accepted" && !upstream.stale,
     };
   });
@@ -655,6 +663,8 @@ function describe(board, raw, t, approved, question) {
   block(a?.state === "stopping", "attempt-stopping");
   block(a?.state === "failed", "attempt-failed");
   block(a?.state === "cancelled", "attempt-cancelled");
+  block(a?.checkoutFailure, "checkout-verification");
+  block(a?.interruption && !a.reassigned, "review-interrupted");
   block(t.hold, "assessment-required");
   block(t.assessment?.hold && t.assessment.commit === t.commit, "assessment-held");
   block(checks === "failed", "check-failed");
@@ -670,6 +680,8 @@ function describe(board, raw, t, approved, question) {
   return {
     id: ref(t.id),
     role: known(["implementation", "review", "evaluation"].includes(t.assignment?.role), t.assignment?.role),
+    ...(t.continuation && { continuation: known(["pending", "complete", "unavailable"].includes(t.continuation.status),
+      t.continuation.status) }),
     ...(t.evaluation && { evaluation: known(["pending", "complete", "unavailable"].includes(t.evaluation.status), t.evaluation.status) }),
     ...(t.assignment?.role === "implementation" && { reviewWorkflow: workflowOf(t.assignment) }),
     state: oneOf(taskStates, t.state),
@@ -1130,8 +1142,8 @@ function replayReview({ board, task, recorded }, { key, event: e }, index) {
 // What each observation, reconcile and review left behind, by history index and for the changes
 // from a cursor onwards. Every step sees only the events before it. A replay that does not
 // end at the recorded state proves nothing.
-function replay({ environment, project, lead, history: [{ at }], tasks }, history, asking, from) {
-  const binding = { environment, project, lead, at };
+function replay({ environment, project, lead, evaluationPolicy, runProtocol, activatedAt, history: [{ at }], tasks }, history, asking, from) {
+  const binding = { environment, project, lead, at, replayProtocol: evaluationPolicy && runProtocol, activatedAt };
   const logged = new Set(history.map((h) => h.key));
   const followed = new Map();
   for (const { event: e } of history)
@@ -1346,7 +1358,7 @@ export function statusSnapshot(board, { now, ...request } = {}) {
   const session = known(timestamp(board.history?.[0]?.at), board.history?.[0]?.at);
   const state = {
     ...board,
-    history: [{ at: session }],
+    history: protocol(board) && session !== UNKNOWN ? board.history : [{ at: session }],
     tasks: board.tasks.map(normalize),
   };
   const history = records(board);
@@ -1373,13 +1385,22 @@ export function statusSnapshot(board, { now, ...request } = {}) {
   );
   const working = known(!seated.includes(UNKNOWN), seated.filter(Boolean).length);
   const external = known(count(board.external), board.external);
-  const cap = known(count(board.cap) && board.cap > 0, board.cap);
+  const cap = board.cap === "unlimited" ? "unlimited" : known(count(board.cap) && board.cap > 0, board.cap);
   const occupied = [external, working].includes(UNKNOWN) ? UNKNOWN : 1 + external + working;
   const age = now && latest ? Math.floor((Date.parse(now) - Date.parse(latest.at)) / 1000) : -1;
   const states = {};
   for (const t of tasks) states[t.state] = (states[t.state] ?? 0) + 1;
   const ceiling = board.teamLimit ?? null;
+  let pendingDeferrals = UNKNOWN;
+  if (protocol(board)) {
+    try { pendingDeferrals = deferralSummary(board).pending; }
+    catch { /* Incomplete historical evidence cannot establish an owner decision. */ }
+  }
   return {
+    ...(protocol(board) && { protocol: 3, unattended: board.unattended === true, pendingDeferrals,
+      mode: oneOf(new Set(["adaptive", "bounded", "supervised"]), board.policy?.mode ?? "adaptive"),
+      deliveryMode: known(["local", "pr-only", "iterative-reviewed-pr-landing"].includes(board.deliveryPolicy?.mode),
+        board.deliveryPolicy?.mode), pendingMerges: state.tasks.filter((t) => t.increment?.pr?.mergeClaim).length }),
     schema: STATUS_SCHEMA,
     version: STATUS_VERSION,
     session: {
@@ -1415,7 +1436,7 @@ export function statusSnapshot(board, { now, ...request } = {}) {
         occupied,
         working,
         external,
-        free: occupied === UNKNOWN || cap === UNKNOWN ? UNKNOWN : Math.max(0, cap - occupied),
+        free: occupied === UNKNOWN || cap === UNKNOWN || cap === "unlimited" ? UNKNOWN : Math.max(0, cap - occupied),
         // The shared project limit depends on other boards, which this one cannot see.
         projectFree: UNKNOWN,
       },

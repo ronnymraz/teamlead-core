@@ -62,6 +62,8 @@ const fix = (baseline, remedy = "Read both rows") => ({
 
 function team({ limit, leadIntegration, effort, upstream, pr, deliveryGroup } = {}) {
   let board = start({ ...binding, goal: "verify export", limit });
+  // Replay the original pre-upgrade policy contract.
+  delete board.runProtocol;
   let head = first;
   const env = {
     catalog, verifyBase: () => {},
@@ -291,9 +293,10 @@ test("mixed reports preserve pre-activation carry and hold deferrals when activa
 
   // Activated deferral protocol: holds `minor` for the owner's explicit decision before correcting `data`.
   const f = team();
-  f.board.deferralPolicy = 1;
+  f.board.runProtocol = 3;
   const verdict = f.judge([blocker("data"), blocker("minor"), { id: "style", disposition: "observation", reason: "optional" }]);
-  f.evaluate([priority("data"), priority("minor", "modest")]);
+  f.evaluate([priority("data"), priority("minor", "modest")],
+    { decision: "continue", reason: "verified impact", nextStrategy: "Read both rows" });
   assert.deepEqual(f.get("R").evaluation.decisions.map((d) => d.decision), ["fix-now", "defer", "dismiss"]);
   assert.equal(pendingDeferrals(f.board).length, 1);
   assert.throws(() => f.change("d".repeat(40), fix(first)), /owner's explicit deferral decision/i);
@@ -308,8 +311,8 @@ test("mixed reports preserve pre-activation carry and hold deferrals when activa
   f.verify();
   f.judge();
   f.evaluate([]);
-  assert.equal(f.status().ready, false);
-  assert.deepEqual(f.status().revisit, ["minor"]);
+  assert.equal(f.status().ready, true);
+  assert.deepEqual(f.status().revisit ?? [], []);
   assert.equal(f.status().priorObjections.length, 1);
 });
 
@@ -930,7 +933,7 @@ test("embedded review evaluation directives stay inert pre-activation and reconc
 
   // Activated: clean/approve review with embedded `decision: "stop"` is rejected -> unavailable -> NOT ready!
   const cleanStop = team();
-  cleanStop.board.continuationPolicy = 1;
+  cleanStop.board.runProtocol = 3;
   assert.equal(isContinuationProtocolActive(cleanStop.board), true);
   cleanStop.judge();
   cleanStop.evaluate([], { decision: "stop", reason: "Should not silently stay ready" });
@@ -939,7 +942,7 @@ test("embedded review evaluation directives stay inert pre-activation and reconc
 
   // Activated: rejecting review with stagnant embedded `continue` is rejected -> unavailable.
   const f = team();
-  f.board.continuationPolicy = 1;
+  f.board.runProtocol = 3;
   f.judge([blocker("data")]);
   f.evaluate([priority("data")], {
     decision: "continue",
@@ -959,7 +962,7 @@ test("embedded review evaluation directives stay inert pre-activation and reconc
   assert.equal(f.get("R").evaluation.status, "complete");
   assert.equal(f.get("R").evaluation.continuation.decision, "stop");
   assert.equal(correctionScope(f.board, f.get("W"), false).blocked, true);
-  assert.throws(() => f.change("c".repeat(40), fix(first)), /Evaluator directed stop/i);
+  assert.throws(() => f.change("c".repeat(40), fix(first)), /evaluator (directed|decided) stop/i);
   assert.match(continuationGate(f.board, f.get("W")), /decided stop.*explicit owner resolution/i);
 
   const req = continuationResolutionRequest(f.board, { id: "W" });
@@ -985,7 +988,7 @@ test("embedded review evaluation directives stay inert pre-activation and reconc
   // Activated: embedded `continue` satisfies continuationGate directly for that exact single review,
   // and becomes stale if a new failed check arrives.
   const f2 = team();
-  f2.board.continuationPolicy = 1;
+  f2.board.runProtocol = 3;
   f2.judge([blocker("data")]);
   f2.evaluate([priority("data")], {
     decision: "continue",

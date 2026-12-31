@@ -1,3 +1,6 @@
+import { protocol } from "./protocol.mjs";
+import { deferredReview, deferralGate } from "./deferral.mjs";
+import { continuationGate, continuationSubject } from "./evaluation.mjs";
 import { evaluationGate } from "./evaluation.mjs";
 import { workflowOf } from "./workflow.mjs";
 import { reviewIdentity } from "./grok.mjs";
@@ -163,7 +166,7 @@ export function approvedReview(board, e) {
 // It does not count while a required check of that review failed or could not run, or when an
 // evidence request was answered after it.
 export function independentReview(board, e) {
-  if (!approves(e) || !boundReview(board, e)) return false;
+  if ((!approves(e) && !deferredReview(board, find(board, e.id), e)) || !boundReview(board, e)) return false;
   const review = board.tasks.find((t) => last(t)?.key === e.reviewerAttempt);
   const answered = find(board, e.id).answers?.some((a) => a.commit === e.commit && a.rev > e.rev);
   return completed(review) && fresh(board, review) && !openCheck(review, e.commit) && !answered;
@@ -239,11 +242,14 @@ export function integrationStatus(board, id) {
     );
   if (a && !["completed", "failed", "cancelled"].includes(a.state))
     return result("reconcile", "Reconcile the live attempt before retrying.");
+  if (a?.checkoutFailure) return result("stop", "Worker checkout verification failed. Inspect the recorded paths and reassign safely.");
   if (evaluation) return result("evaluate", evaluation);
   if (t.evaluation && t.evaluation.status !== "complete")
     return result("evaluate", "Check the queued evaluation and reconcile its attempt before continuing.");
   if (t.assignment?.role === "evaluation") {
-    const q = find(board, t.deps[0])?.evaluation;
+    const q = continuationSubject(board, t)?.continuation ??
+      board.tasks.find((other) => other.continuation?.evaluatorAttempt === a?.key && a?.continuationFor)?.continuation ??
+      find(board, t.deps[0])?.evaluation;
     if (q?.task !== id) return result("await", "Await a verdict assigned to this evaluator.");
     if (q.status === "complete") return result("recorded", "Evaluation recorded separately from the verdict.");
     if (q.status === "unavailable") return result("unavailable", "Resolve evaluator availability and retry explicitly.");
@@ -254,6 +260,14 @@ export function integrationStatus(board, id) {
       "assess",
       "Obtain a fresh Gemini assessment of this result and all previous objections.",
     );
+  if (protocol(board)) {
+    if (a?.reassigned) return result("recorded", "Review reassigned. Inspect the replacement pair.");
+    const deferral = deferralGate(board, t);
+    if (deferral) return result("clarify", deferral);
+    const reason = continuationGate(board, t);
+    if (reason) return result(remaining === 0 && t.state === "blocked" ? "limit" : "evaluate", reason);
+    if (a?.interruption) return result("retry", "Use rotation-request with the live catalog and record reassign-review.");
+  }
   if (!a && t.assignment?.leadIntegration)
     return result("integration-result", "Record the approved lead integration at the exact clean HEAD.");
   if (!a)

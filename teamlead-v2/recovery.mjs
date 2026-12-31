@@ -1,3 +1,4 @@
+import { runSummary } from "./run-status.mjs";
 import { evaluationCounts } from "./evaluation.mjs";
 import fs from "node:fs";
 import { dirname, join, isAbsolute } from "node:path";
@@ -34,6 +35,7 @@ export function restore(s, thread, dir = here, options) {
   if (!validBoard(s))
     return "TeamLead V2 board cannot be verified. Suspend scheduling and report the recovery error.";
   const evaluations = evaluationCounts(s);
+  const run = runSummary(s);
   const view = recoveryView(s, undefined, options);
   const { pending, recovery } = view.report;
   const { overdue, stalled, waiting, unknown } = recovery.counts;
@@ -52,6 +54,7 @@ export function restore(s, thread, dir = here, options) {
       " startup before work. Use controls for unresolved native identities.",
     "Verify the current T3 environment, project and thread against the board. On any mismatch stop and report it.",
     "Reconcile saved reservations and native IDs with stock T3 first. Treat completion wakes as observations. Preserve the recorded proposal decision. Never redispatch an uncertain attempt or infer approval.",
+    ...(run.protocol ? [`Inspect morning for decisions and unchanged scope. Continuations: ${run.continuations.pending} pending, ${run.continuations.unavailable} unavailable. Owner deferrals pending: ${run.deferrals.pending}. Outstanding merge claims: ${run.mergeClaims.length}. Reconcile before any new host action.`] : []),
     ...(evaluations.pending || evaluations.unavailable
       ? [`Review evaluations: ${evaluations.pending} pending, ${evaluations.unavailable} unavailable. Inspect integration and ready before any retry.`]
       : []),

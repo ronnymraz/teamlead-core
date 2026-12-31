@@ -82,6 +82,8 @@ export function assessment(mode, area = "ui") {
   const evaluation = { ...core, role: "evaluation", id: "evaluate", deps: [reader.id], target: evaluator };
   const init = { ...binding, op: "init", key: "start", goal: "Assess findings" };
   const board = start(init);
+  // Reproduce the historical unguarded retry in the negative-control case.
+  if (mode !== "rejected") delete board.runProtocol;
   send(board, init);
   send(board, {
     op: "propose",
@@ -130,6 +132,7 @@ export function assessment(mode, area = "ui") {
         native: { ...result.native, taskId: "task-3", childThreadId: "third", childRunId: "run-3" },
         executedModel: evaluator.model,
         result: JSON.stringify({ review, reviewerAttempt, commit, evidenceDigest,
+          decision: "continue", nextStrategy: "Export all selected cases", reason: "The prior export stopped early.",
           proof: "A selected case is missing from the output.",
           priorities: [{ id: "omitted-case", exposure: "routine", severity: "material", recovery: "none",
             benefit: "substantial", approach: "distinct", reason: "Every multi-case export loses data." }],

@@ -1,3 +1,5 @@
+import { protocol } from "./protocol.mjs";
+import { verifySettings } from "./proposal.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check } from "./files.mjs";
 import { workflowOf } from "./workflow.mjs";
@@ -6,16 +8,12 @@ export const DEFERRAL_PROTOCOL_VERSION = 1;
 export const OWNER_DEFERRAL_DECISIONS = ["approve-defer", "fix-now", "investigate", "stop"];
 export const ALLOWED_NON_DEFER_DECISIONS = ["fix-now", "investigate", "dismiss"];
 
-// Explicit activation gate for the owner-deferral hold on mixed reports.
-// Pre-activation callers keep base carry behavior until the decision event and
-// recovery path are wired and explicitly enabled via board.deferralPolicy or options.
+// Only the saved run protocol activates live boards. Options support offline policy comparisons.
 export function isDeferralProtocolActive(board, options = {}) {
   if (!board?.evaluationPolicy) return false;
+  if (protocol(board)) return true;
   if (typeof options?.deferralProtocol === "boolean") return options.deferralProtocol;
-  return (
-    Number.isSafeInteger(board.deferralPolicy) &&
-    board.deferralPolicy >= DEFERRAL_PROTOCOL_VERSION
-  );
+  return false;
 }
 
 const text = (v) => typeof v === "string" && v.trim().length > 0;
@@ -92,7 +90,10 @@ function validRecordedDecision(board, task, review, finding, evaluation, record)
     record.executionDigest === evaluation.executionDigest &&
     record.reviewWorkflow === workflowOf(task.assignment) &&
     record.deferralDigest === expected &&
-    record.authority === "owner" &&
+    (record.authority === "owner" || (record.authority === "unattended" &&
+      record.decision === "approve-defer" && task.unattendedGrants?.some((grant) =>
+        grant.key === record.key && grant.digest === record.deferralDigest &&
+        board.history.some((h) => h.key === grant.decision && JSON.parse(h.payload).settingsDigest === grant.settingsDigest)))) &&
     OWNER_DEFERRAL_DECISIONS.includes(record.decision) &&
     stated(record.reason) &&
     (record.revisitWhen === undefined || stated(record.revisitWhen)) &&
@@ -398,4 +399,48 @@ export function deferralSummary(board) {
     }
   }
   return { pending, decided, items };
+}
+
+// Capture the grant at settlement. Later amendments cannot authorize an earlier
+// unanswered question or turn a saved preference into a decision.
+export function recordUnattended(s, task, q, event) {
+  if (!protocol(s) || !s.unattended || !verifySettings(s) || q.status !== "complete") return;
+  for (const item of q.decisions.filter((d) => d.decision === "defer")) {
+    const review = task.reviews.find((r) => r.key === q.review);
+    if (!review || !stated(item.reason) || !review.findings.includes(item.id)) continue;
+    const digest = deferralDigest(s, task, review, item.id, q);
+    const key = event.key + "/" + digest;
+    (task.unattendedGrants ??= []).push({ key, digest, decision: s.proposal.decisionKey,
+      settingsDigest: s.settingsDigest });
+    (task.deferrals ??= []).push(recordFromEvent({
+      key, rev: event.rev, id: task.id, attempt: q.attempt, commit: q.commit, resultRev: q.resultRev,
+      review: q.review, finding: item.id, evidenceDigest: q.evidenceDigest, executionDigest: q.executionDigest,
+      reviewWorkflow: workflowOf(task.assignment), deferralDigest: digest, decision: "approve-defer",
+      authority: "unattended", reason: item.reason,
+    }));
+  }
+}
+
+// A disposition leaves the original objection in the evidence ledger.
+export function deferredReview(board, task, review) {
+  if (!protocol(board) || !review?.reject || !review.findings?.length ||
+      review.attempt !== last(task)?.key || review.rev <= last(task)?.resultRev ||
+      task.resolved?.includes(review.key)) return false;
+  const order = task.evaluations?.find((q) => q.review === review.key)?.continuation;
+  if (["stop", "escalate"].includes(order?.decision) && !order.consumedBy) return false;
+  return review.findings.every((id) =>
+    resolvedDeferral(board, task, review.key, id)?.decision === "approve-defer");
+}
+
+export function deferralLedger(board) {
+  return board.tasks.flatMap((task) => (task.evaluations ?? []).flatMap((q) =>
+    q.decisions.filter((item) => item.decision === "defer").map((item) => {
+      const actions = task.deferrals?.filter((d) => d.review === q.review && d.finding === item.id) ?? [];
+      const last = actions.at(-1);
+      return { task: task.id, attempt: q.attempt, commit: q.commit, review: q.review, finding: item.id,
+        rationale: item.reason, disposition: last?.decision ?? (task.resolved?.includes(q.review)
+          ? "withdrawn" : "pending-owner-decision"), authority: last?.authority ?? null,
+        decisions: actions.map(({ decision, reason, revisitWhen, workaround }) =>
+          ({ decision, reason, revisitWhen, workaround })) };
+    })));
 }

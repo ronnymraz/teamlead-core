@@ -57,6 +57,9 @@ function send(s, op, fields) {
 
 function board(lead, items = [{}], settings = {}) {
   const s = start({ lead, environment: "local", project: "repo", goal: "test", ...settings });
+  // Replay the original pre-upgrade policy contract.
+  delete s.runProtocol;
+  s.cap = settings.cap ?? 10;
   // Older approvals with an assessment hold still obey their explicit ceiling.
   if (settings.limit === 0) delete s.evaluationPolicy;
   send(s, "init");

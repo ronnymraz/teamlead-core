@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clearCapacity } from "./simulated-capacity.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -103,7 +104,7 @@ function team(p, lead, tasks, binding = { environment, project }) {
           ...(s.history[0] && { session: s.history[0].at }),
           ...fields,
         };
-        const resources = { catalog: live, verifyBase: repositoryGuard(p, s, { routing }) };
+        const resources = { catalog: live, capacity: clearCapacity(live), verifyBase: repositoryGuard(p, s, { routing }) };
         if (op === "reserve") {
           if (reserve(s, e, store.peers, resources, p)) routes.set(e.key, routing);
         } else {
@@ -164,7 +165,7 @@ function team(p, lead, tasks, binding = { environment, project }) {
     readiness(
       read(),
       projectBoards(p.root),
-      { catalog },
+      { catalog, capacity: clearCapacity(catalog) },
       repositoryGuard(p, read(), { routing }),
       p,
     );
@@ -289,7 +290,8 @@ test("membership, another project and unverifiable observations cannot authorize
 });
 
 test("pins must be the canonical primary checkout and must declare write paths", (t) => {
-  const { b, dir, lead, routing } = fixture(t, { writePaths: undefined }, (a, b, dir) => {
+  assert.throws(() => fixture(t, { writePaths: undefined }), /Declare writePaths/);
+  const { b, dir, lead, routing } = fixture(t, {}, (a, b, dir) => {
     fs.symlinkSync(b.root, join(dir, "alias"), "junction");
     fs.mkdirSync(join(b.root, "sub"));
     return [
@@ -303,7 +305,7 @@ test("pins must be the canonical primary checkout and must declare write paths",
       work("relative", { ...b, root: "ui" }),
     ];
   });
-  assert.match(lead.reason("sibling", routing), /Declare writePaths/);
+  assert.equal(lead.reason("sibling", routing), undefined);
   assert.match(lead.reason("alias", routing), /Pin the canonical repository path/);
   assert.match(lead.reason("dots", routing), /Pin the canonical repository path/);
   for (const id of ["subfolder", "worktree", "own-worktree"])
@@ -1363,7 +1365,7 @@ test("a linked host is limited to this project for both roles, even when a sibli
   const live = { ...catalog, environmentId: host };
   const evidence = { ...routing, folders: [...routing.folders, join(dir, "listed"), join(dir, "listed-folder")] };
   const report = (guard) =>
-    readiness(lead.read(), projectBoards(a.root), { byHost: { [host]: { catalog: live } } }, guard, a);
+    readiness(lead.read(), projectBoards(a.root), { catalog, capacity: clearCapacity(catalog), byHost: { [host]: { catalog: live, capacity: clearCapacity(live) } } }, guard, a);
   const guarded = () => report(repositoryGuard(a, lead.read(), { routing: evidence }));
   const reserve = (id) => {
     const [op, fields] = lead.reservation(id);
@@ -1683,7 +1685,7 @@ function linkedTeam(p, lead, tasks, writePaths = ["file"]) {
   const link = { environmentId: host, status: "reachable", epoch };
   updateHost(p, { environment, host, epoch, connected: true, attempts: [], link });
   const report = (guard) =>
-    readiness(own.read(), projectBoards(p.root), { byHost: { [host]: { catalog: live } } }, guard, p);
+    readiness(own.read(), projectBoards(p.root), { catalog, capacity: clearCapacity(catalog), byHost: { [host]: { catalog: live, capacity: clearCapacity(live) } } }, guard, p);
   return {
     ...own,
     reserveLinked(options) {
@@ -1701,6 +1703,8 @@ function linkedTeam(p, lead, tasks, writePaths = ["file"]) {
 test("a linked writer and a sibling writer never hold the same repository, in either order", (t) => {
   const { a, b, lead, routing } = fixture(t);
   const own = linkedTeam(b, "b-lead", []);
+  // Exercise repeated cancellations of historic reservations without a progress evaluator.
+  for (const repo of [a, b]) edit(boardFile(repo), (s) => delete s.runProtocol);
   const cancel = (team, id) =>
     team.send("observe", {
       id,
@@ -2472,7 +2476,7 @@ test("boards from before moves were tracked keep both possible locations", (t) =
   ]) {
     edit(file, change);
     const board = JSON.parse(fs.readFileSync(file));
-    const { blocked } = readiness(peer.read(), [board, peer.read()], { catalog }, undefined, a);
+    const { blocked } = readiness(peer.read(), [board, peer.read()], { catalog, capacity: clearCapacity(catalog) }, undefined, a);
     assert.deepEqual(blocked, [{ id: "same", reason: "Overlapping write paths" }]);
     fs.writeFileSync(file, saved);
   }

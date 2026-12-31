@@ -1,3 +1,4 @@
+import { verifyDeliveryPolicy } from "./delivery-mode.mjs";
 import {
   closeSync,
   lstatSync,
@@ -30,6 +31,15 @@ export function landingRequest(board, input) {
       proposal.digest === hash(JSON.stringify(proposal.tasks)),
     "Need current approved proposal and session",
   );
+  check(!proposal.settings?.deliveryMode || proposal.settings.deliveryMode === "local",
+    "The approved mode requires PR delivery.");
+  if (board.deliveryPolicy) {
+    const policy = verifyDeliveryPolicy(board);
+    check(policy.valid && policy.policy.mode === "local" &&
+      policy.policy.destination.repository === integrationRepo && policy.policy.destination.branch === expectedBranch &&
+      (policy.policy.target.scope === "proposal" || policy.policy.target.tasks?.includes(id)),
+      "Confirm the active local delivery policy and exact destination.");
+  }
   const status = integrationStatus(board, id);
   check(status.ready, status.next);
   check(

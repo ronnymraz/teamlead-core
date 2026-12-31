@@ -61,9 +61,10 @@ const priority = (id, overrides = {}) => ({
   ...overrides,
 });
 
-function fixture({ reviewWorkflow = "teamlead", deferralPolicy = 1 } = {}) {
+function fixture({ reviewWorkflow = "teamlead", legacy = false } = {}) {
   let board = start({ ...binding, goal: "verify deferrals" });
-  if (deferralPolicy != null) board.deferralPolicy = deferralPolicy;
+  // Replay the original pre-upgrade policy contract.
+  if (legacy) delete board.runProtocol;
   const env = {
     catalog,
     verifyBase: () => {},
@@ -189,6 +190,8 @@ function fixture({ reviewWorkflow = "teamlead", deferralPolicy = 1 } = {}) {
         commit: q.commit,
         evidenceDigest: q.evidenceDigest,
         proof: "independently verified",
+        ...(findings.length && !legacy && { decision: "continue", reason: "verified edge case",
+          nextStrategy: findings.includes("data") ? "fix loop bound" : "handle empty input" }),
         priorities,
       }),
     );
@@ -317,7 +320,7 @@ test("every evaluated DEFER holds for the owner's explicit decision when activat
     /Outstanding rejection/,
   );
 
-  // Now fixing `data` proceeds while `minor` stays explicitly carried into the next review.
+  // Now fixing `data` proceeds while the approved deferral remains in the ledger.
   f.send("change", {
     ...f.exact(),
     commit: second,
@@ -331,12 +334,13 @@ test("every evaluated DEFER holds for the owner's explicit decision when activat
       control: "single row works",
     },
   });
-  assert.deepEqual(f.get("W").carry, ["minor"]);
+  assert.deepEqual(f.get("W").carry ?? [], []);
+  assert.equal(f.get("W").deferrals.at(-1).finding, "minor");
   assert.equal(integrationStatus(f.board, "W").priorObjections.length, 1);
 });
 
 test("pre-activation boards keep base mixed-report carry without granting silent deferral, and public messages stay neutral", () => {
-  const f = fixture({ deferralPolicy: null });
+  const f = fixture({ legacy: true });
   assert.equal(isDeferralProtocolActive(f.board), false);
   f.judgeAndEvaluate(
     [blocker("data"), blocker("minor")],

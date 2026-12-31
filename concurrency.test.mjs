@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clearCapacity } from "./simulated-capacity.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
@@ -132,6 +133,7 @@ async function cycle(t, reverse) {
       session,
       rev,
       key: op + rev,
+      ...(["reserve", "launch"].includes(op) && { capacity: clearCapacity(catalog) }),
       op,
       ...data,
     });
@@ -140,7 +142,7 @@ async function cycle(t, reverse) {
       revision = result.revision;
       return result;
     }
-    const ready = () => run(["ready", "--stdin"], { catalog, capacity: { freeSlots: 1 } });
+    const ready = () => run(["ready", "--stdin"], { catalog, capacity: { ...clearCapacity(catalog), freeSlots: 1 } });
     const common = {
       repository: project,
       branch: "main",

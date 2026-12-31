@@ -1,16 +1,18 @@
+import { capacityGate, startGate } from "./admission.mjs";
+import { protocol, seatsOf } from "./protocol.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { assertLaunchBudget, budgetSummary } from "./budget.mjs";
 import { hostEpoch, overlaps, writeClaim } from "./claims.mjs";
 import { hash, requireThat as check } from "./files.mjs";
-import { evaluationGate, evaluationReady } from "./evaluation.mjs";
+import { continuationGate, evaluationGate, evaluationReady } from "./evaluation.mjs";
 import { correctionScope } from "./review-policy.mjs";
 import { checkStatus, remainingCorrections } from "./integration.mjs";
 import { active, apply, current, occupancy, reservationRoute } from "./policy.mjs";
-import { authorizeReservation } from "./proposal.mjs";
+import { approvedAssignments, authorizeReservation } from "./proposal.mjs";
 import { assertAvailable, assertCapacity } from "./selection.mjs";
 import { bindingId, projectBoards } from "./sessions.mjs";
 
-const PROJECT_LIMIT = 10;
+const projectLimit = (s) => protocol(s) ? Infinity : 10;
 const FAILURE_RETRIES = 2;
 
 // boards is the full set from this project lock. Replace the on-disk copy of the
@@ -47,9 +49,10 @@ function projectState(s, boards) {
   }
   const local = s.phase === "closed" ? 0 : occupancy(s);
   const free =
-    s.phase === "open" ? Math.max(0, Math.min(PROJECT_LIMIT - occupied, s.cap - local)) : 0;
+    s.phase === "open" ? Math.max(0, Math.min(projectLimit(s) - occupied, seatsOf(s) - local)) : 0;
   return {
-    seats: { occupied, limit: PROJECT_LIMIT, local, cap: s.cap, free },
+    teams: [...teams.values()],
+    seats: { occupied, limit: protocol(s) ? null : 10, local, cap: s.cap, free: Number.isFinite(free) ? free : null },
     writers,
     aliases: new Map(),
     stamp: hash(JSON.stringify(revisions.sort())),
@@ -88,9 +91,13 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
     check(!correctionScope(s, t, checkStatus(t) === "failed").blocked,
       "Resolve disputed or deferred objections before another correction.");
   }
+  if (protocol(s) && t.assignment.role !== "evaluation") {
+    const reason = continuationGate(s, t);
+    check(!reason, reason);
+  }
   const recent = t.attempts.slice(-1 - FAILURE_RETRIES);
   check(
-    recent.length <= FAILURE_RETRIES ||
+    protocol(s) || recent.length <= FAILURE_RETRIES ||
       !recent.every((a) => a.state === "failed" || a.state === "cancelled"),
     "Failure retry limit reached. Propose a new assignment.",
   );
@@ -100,8 +107,8 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
     check(driver === t.assignment.driverKind, "Provider driver changed. Request approval.");
   if (last && driver)
     check(driver === last.driverKind, "Provider driver changed. Request approval.");
-  check(project.seats.local < s.cap, "Queue until a slot frees on this team");
-  check(project.seats.occupied < PROJECT_LIMIT, "Queue until a project slot frees");
+  check(project.seats.local < seatsOf(s), "Queue until a slot frees on this team");
+  check(project.seats.occupied < Math.min(projectLimit(s), capacity?.projectLimit ?? Infinity), "Queue until a project slot frees");
   const claim = writeClaim(s, t.assignment, p, project.aliases);
   if (claim) {
     for (const writer of project.writers) {
@@ -117,6 +124,9 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
       );
     }
   }
+  assertLaunchBudget(s);
+  startGate(s, { ...event, op: "reserve" });
+  capacityGate(s, t, project, { catalog, capacity }, "reserve", p, !!event.key);
   const ticket = hash(
     JSON.stringify([
       project.stamp,
@@ -136,6 +146,11 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
 // Each candidate is evaluated independently. Recheck under the writer lock after each reserve.
 export function readiness(s, boards, { catalog, capacity, byHost = {} } = {}, verifyBase, p) {
   const project = projectState(s, boards);
+  if (capacity?.projectLimit != null) {
+    project.seats.limit = capacity.projectLimit;
+    project.seats.free = Math.max(0, Math.min(project.seats.free ?? Infinity,
+      capacity.projectLimit - project.seats.occupied));
+  }
   const tickets = new Map();
   const ready = [],
     blocked = [];
@@ -237,11 +252,12 @@ export function assertDispatch(
     "Stale or unresolved dispatch. The launch may be already claimed.",
   );
   const { assignment } = t;
+  check(a.clientRequestId && a.proposal, "Uncertain legacy launch. Reconcile the attempt.");
   check(
     s.proposal?.status === "approved" &&
       same(
         assignment,
-        s.proposal.tasks.find((item) => item.id === id),
+        approvedAssignments(s).find((item) => item.id === id),
       ) &&
       same(assignment.target, a.target) &&
       assignment.base === a.base &&
@@ -265,8 +281,8 @@ export function assertDispatch(
     "Provider driver changed",
   );
   const project = projectState(s, boards);
-  check(project.seats.occupied <= PROJECT_LIMIT, "Project seat limit exceeded");
-  check(project.seats.local <= s.cap, "Team seat limit exceeded");
+  check(project.seats.occupied <= Math.min(projectLimit(s), capacity?.projectLimit ?? Infinity), "Project seat limit exceeded");
+  check(project.seats.local <= seatsOf(s), "Team seat limit exceeded");
   const claim = writeClaim(s, assignment, p, project.aliases);
   check(same(claim, a.claim), "Write path changed. Reconcile before dispatch.");
   if (claim)
@@ -280,6 +296,8 @@ export function assertDispatch(
     }
   verifyBase?.(assignment);
   assertLaunchBudget(s, a);
+  startGate(s, { op: "launch", proposal: a.proposal, id, attempt, rev, session });
+  capacityGate(s, t, project, { catalog, capacity }, "launch", p, true);
 }
 
 // Only increases need admission. A project already above its limit must be able to drain.
@@ -288,7 +306,7 @@ export function assertBudget(s, event, boards) {
   if (event.external <= s.external || s.history.some((h) => h.key === event.key)) return;
   const { seats } = projectState(s, boards);
   check(
-    seats.occupied + event.external - s.external <= PROJECT_LIMIT,
+    seats.occupied + event.external - s.external <= projectLimit(s),
     "External budget exceeds project limit",
   );
 }
