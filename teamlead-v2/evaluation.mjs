@@ -1,3 +1,4 @@
+import { matchesModel } from "./model-identity.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check } from "./files.mjs";
 import { approvedTask, distinctProviders } from "./proposal.mjs";
@@ -39,10 +40,13 @@ export function queueEvaluation(s, worker, e) {
 }
 
 function report(s, r, q) {
+  // A dependency can move while the evaluator is queued or running. Its
+  // report still belongs to the exact old attempt. Completing that report
+  // unlocks revalidation only. Integration independently requires fresh pins.
   const w = find(s, q.worker);
   const e = w && verdicts(w).find((item) => item.key === q.review);
   check(e && e.attempt === q.attempt && last(w)?.key === q.attempt &&
-    q.resultRev === last(w).resultRev && !w.stale &&
+    q.resultRev === last(w).resultRev &&
     q.commit === w.commit && q.commit === r.commit && q.commit === e.commit &&
     r.pins[w.id] === q.commit && last(r)?.key === q.reviewerAttempt &&
     last(r).resultRev === q.reviewerRev && last(r).state === "completed" &&
@@ -97,7 +101,7 @@ function evaluated(s, t, r, q, a, w, e) {
     a?.state === "completed" && a.launch && a.outcome?.status === "completed" &&
     !a.identityMismatch && same(a.target, t.assignment.target) && a.driverKind === t.assignment.driverKind &&
     a.commit === q.commit && a.key === q.evaluatorAttempt && a.evidenceDigest === q.evidenceDigest &&
-    a.resultRev > e.rev && a.executedModel === t.assignment.target.model &&
+    a.resultRev > e.rev && matchesModel(a) &&
     (!Object.keys(a.target.options).length || a.actualOptions != null) &&
     text(a.taskId) && text(thread(a)) && ![s.lead, thread(b), thread(author)].includes(thread(a)) &&
     ![b.taskId, author.taskId].includes(a.taskId) &&

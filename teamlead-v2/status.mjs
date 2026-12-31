@@ -1,3 +1,4 @@
+import { matchesModel } from "./model-identity.mjs";
 // One status contract for lead chat, dashboard fixtures and the read-only observer.
 //
 //   statusSnapshot(board, { now, since, changeLimit, after, taskLimit })
@@ -408,7 +409,7 @@ function model(t, a) {
       : UNKNOWN,
     confirmed: a ? { model: label(ran), ...options(a.actualOptions) } : null,
     // Compares model IDs only. A missing report is never treated as a match.
-    matches: a ? known(comparable, ran === target?.model) : null,
+    matches: a ? known(comparable, matchesModel(a)) : null,
   };
 }
 

@@ -645,6 +645,17 @@ export function verifyTransfer(worker, integration, { base, expectedHead, kind =
     ...(groupHead ? { groupHead } : {}) };
 }
 
+// Ancestry alone would also accept edits made while resolving conflicts.
+// Require the exact reviewed PR head and the independently computed merge tree.
+export function cleanPrMerge(integration, base, head) {
+  const { repo, commit } = integration;
+  const parents = git(repo, ["rev-list", "--parents", "-n", "1", commit]).split(" ");
+  if (parents.length !== 3 || parents[2] !== head ||
+      git(repo, ["rev-parse", "--is-shallow-repository"]) !== "false") return false;
+  const { tree } = simulate(repo, repo, base, head, parents[1], false);
+  return tree === git(repo, ["rev-parse", commit + "^{tree}"]);
+}
+
 // Only explicitly supplied paths are opened. The board and previous deliveries are data.
 export function preflight(
   board,

@@ -1,3 +1,4 @@
+import { matchesModel } from "./model-identity.mjs";
 import { reviewIdentity } from "./grok.mjs";
 import { validateWorkflow } from "./workflow.mjs";
 import { hash } from "./files.mjs";
@@ -374,7 +375,7 @@ export function approvedTask(board, task) {
       assignment.host === attempt.host &&
       (!assignment.driverKind || assignment.driverKind === attempt.driverKind) &&
       same(assignment.target, attempt.target) &&
-      (attempt.executedModel == null || attempt.executedModel === assignment.target.model) &&
+      (attempt.executedModel == null || matchesModel(attempt)) &&
       matchesOptions(attempt.actualOptions, assignment.target.options),
     "Result differs from the approved assignment",
   );

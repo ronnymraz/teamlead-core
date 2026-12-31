@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanPrMerge } from "./teamlead-v2/integration.mjs";
 import { hash } from "./teamlead-v2/files.mjs";
 import {
   captureDelivery,
@@ -488,4 +489,21 @@ test("a shared-history squash must match the simulated tree on the exact destina
   assert.throws(() => capture({ transfer: { base, expectedHead } }), /separate transfer/);
   assert.throws(() => capture({ transfer: { ...transfer, expectedHead: base } }), /parent/);
   assert.throws(() => capture({ transfer: { ...transfer, base: commit } }), /assigned base/);
+});
+
+test("a published two-parent PR merge must exactly reproduce the reviewed tree", (t) => {
+  const repo = fixture(t)("merge");
+  const base = record(repo, "base");
+  git(repo, "switch", "-qc", "feature");
+  const head = record(repo, "feature");
+  git(repo, "switch", "-q", "main");
+  const parent = record(repo, "other");
+  git(repo, "merge", "-q", "--no-ff", "-m", "merged", head);
+  const commit = git(repo, "rev-parse", "HEAD");
+  const later = record(repo, "later");
+  assert.equal(cleanPrMerge({ repo, commit }, base, head), true);
+  assert.equal(cleanPrMerge({ repo, commit }, base, parent), false);
+  assert.equal(cleanPrMerge({ repo, commit: later }, base, head), false);
+  const altered = git(repo, "commit-tree", later + "^{tree}", "-p", parent, "-p", head, "-m", "altered");
+  assert.equal(cleanPrMerge({ repo, commit: altered }, base, head), false);
 });

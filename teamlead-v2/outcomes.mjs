@@ -1,3 +1,4 @@
+import { EFFORT_KEYS, matchesModel } from "./model-identity.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { hash } from "./files.mjs";
 import { attemptIndex, cluster, pathLike, runsOf, summary as sanitized } from "./incidents.mjs";
@@ -8,16 +9,7 @@ import { integrationStatus, lastCheck } from "./integration.mjs";
 // delivery cannot vote twice, and conflicting deliveries need human resolution.
 // costUsd is optional. An unreported cost is unknown and is never counted as zero.
 export const MIN_SAMPLES = 3;
-export const EFFORT_KEYS = [
-  "reasoningEffort",
-  "effort",
-  "reasoning",
-  "variant",
-  "reasoning_effort",
-  "thinking_level",
-  "thought_level",
-  "thinking",
-];
+export { EFFORT_KEYS };
 const text = (v) => typeof v === "string" && v.trim() !== "";
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const price = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
@@ -307,7 +299,8 @@ function executions(task, events) {
         return null;
       for (const model of models)
         for (const option of options) {
-          const entry = [a.target.providerInstanceId, model, option];
+          const catalogModel = matchesModel(a, model, option) ? a.target.model : model;
+          const entry = [a.target.providerInstanceId, catalogModel, option];
           found.set(key(...entry.slice(0, 2), Object.entries(option).sort()), entry);
         }
     }

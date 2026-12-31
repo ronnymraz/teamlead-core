@@ -1,3 +1,4 @@
+import { matchesModel } from "./model-identity.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check } from "./files.mjs";
 
@@ -816,7 +817,7 @@ export function recordRouteMismatch(a, ...observations) {
   if (observations.some((v) => v && (
     (v.providerInstanceId != null && v.providerInstanceId !== a.target.providerInstanceId) ||
     (v.driverKind != null && v.driverKind !== a.driverKind) ||
-    (v.executedModel != null && v.executedModel !== a.target.model) ||
+    (v.executedModel != null && !matchesModel(a, v.executedModel, v.actualOptions)) ||
     (v.model != null && v.model !== a.target.model)
   ))) a.identityMismatch = true;
 }
