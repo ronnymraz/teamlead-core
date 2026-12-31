@@ -561,3 +561,157 @@ test("caller component edges propagate incomplete evidence through cycles once p
   );
   assert.deepEqual(classifyRisk({ tasks, dependencies: dependencies.toReversed() }), result);
 });
+
+test("member guards respect the exact path and its declaring scope", () => {
+  const pair = (file, target, read, init = "authenticate(req)", replacement = "") => {
+    const wrap = (s) => `async function f(req,u,res){${target}=await ${init};${s}remove()}`;
+    return [file, wrap(`if(!${read})return;`), wrap(replacement)];
+  };
+  checkPairs(
+    "sensitive-operation",
+    [
+      pair("member.js", "req.user", "req.user", "authenticate(req)", "if(req.user)return;"),
+      pair("nested.js", "res.locals.user", "res.locals.user"),
+      pair("receiver.js", "this.session", "this.session"),
+      pair("flag.js", "u.ok", "u.ok", "authorize(u)"),
+      pair("optional.js", "req.user", "req?.user"),
+    ],
+    [
+      pair("plain.js", "req.user", "req.user", "lookup(req)"),
+      pair("sibling.js", "req.user", "req.data"),
+      pair("owner.js", "req.user", "u.user"),
+      ...["function g(req){if(!req.user)return;}", "{let req={};if(!req.user)return;}"].map(
+        (s, i) => {
+          const before = `async function f(req){req.user=await authenticate(req);${s}}`;
+          return [`shadow${i}.js`, before, before.replace("if(!req.user)return;", "")];
+        },
+      ),
+    ],
+  );
+});
+
+test("only callback results propagate to the stored decision", () => {
+  const pair = (file, setup, check = "!ok") => {
+    const before = `async function f(u){${setup};if(${check})return;remove()}`;
+    return [file, before, before.replace(`if(${check})return;`, "")];
+  };
+  const batch = "const ok=await Promise.all(u.items.map(i=>authorize(u,i)))";
+  const block = "const ok=u.items.every(i=>{log(1);return hasRole(u,i)})";
+  checkPairs(
+    "sensitive-operation",
+    [
+      pair("batch.js", batch, "ok.includes(false)"),
+      pair("every.js", "const ok=u.items.every(i=>hasRole(u,i))"),
+      pair("block.js", block),
+      pair("alias.js", "const ok=u.items.every(i=>{const yes=hasRole(u,i);return yes})"),
+      pair("property.js", "u.ok=u.items.every(i=>hasRole(u,i))", "!u.ok"),
+    ],
+    [
+      pair("plain.js", "const ok=u.items.every(i=>lookup(i))"),
+      pair("side.js", "const ok=u.items.every(i=>{authorize(u,i);return i.ready})"),
+      pair(
+        "nested.js",
+        "const ok=u.items.every(i=>{function g(){return hasRole(u,i)}return i.ready})",
+      ),
+      pair("different.js", batch, "!u.ready"),
+      ["inside.js", block, block.replace("log(1)", "log(2)")],
+    ],
+  );
+});
+
+test("module assignments protect earlier and later reads without leaking across scopes", () => {
+  const pair = (file, init, earlier = false, params = "") => {
+    const read = `function remove(${params}){if(!session)return;run()}`;
+    const write = `async function login(){${init}}`;
+    const before = "let session;" + (earlier ? write + read : read + write);
+    return [file, before, before.replace("if(!session)return;", "")];
+  };
+  checkPairs(
+    "sensitive-operation",
+    [pair("later.js", "session=await auth()"), pair("earlier.js", "session=await auth()", true)],
+    [
+      pair("lookup.js", "session=await lookup()"),
+      pair("param.js", "session=await auth()", false, "session"),
+      pair("local.js", "const session=await auth()"),
+    ],
+  );
+});
+
+test("repeated calls crossing a guard are counted by position", () => {
+  const before = "const id=u.id;db.query('sel');requireRole(u);db.query('del',id)";
+  const after = "db.query('sel');db.query('del',u.id);requireRole(u)";
+  checkPairs(
+    "sensitive-operation",
+    [
+      ["repeat.js", before, after],
+      ["reverse.js", after, before],
+    ],
+    [
+      ["args.js", before, before.replace("id)", "u.id)")],
+      ["extra.js", before, before + ";db.query('other')"],
+    ],
+  );
+});
+
+test("reachable type declarations include cycles, export lists and runtime headers", () => {
+  const cases = [
+    "interface Base {a:string}\nexport interface P extends Base {}",
+    "type Base={a:string};export type P=Base & {b:boolean}",
+    "type V={a:string};interface Link{v:V;next?:Link} export interface P {item:Link}",
+    "export {type P as Options};type P=V|null;interface V{a:string}",
+    "type V={a:string};export function parse(v:V){return v}",
+    "type V={a:string};export const parse=(v:V)=>v",
+    "type V={a:string};function parse(v:V){} export {parse}",
+    "type V={a:string};export class C {run(v:V){}}",
+    "class C {run(v:string){}} export interface P {c:C}",
+    "declare const config:{a:string}; export type P=typeof config",
+    "function f(v:string){} export type P=typeof f",
+    "export type P=import('./x').Q<string>",
+    "export namespace N {export function f(v:string){return 1}}",
+  ];
+  const controls = [
+    "type V={a:string};export function f(){let x:V}",
+    "type V={a:string};export const f=()=>{let x:V}",
+    "type V={a:string};export interface P{b:boolean}",
+    "type V={a:string};export interface P{V:boolean}",
+    "export namespace N {export function f(){let x:string}}",
+    "export type P=import('./x').Q\ntype Local={a:string}",
+  ];
+  const pairs = (name, list) =>
+    list.flatMap((code, i) =>
+      ["", "enum Other{A} "].map((prefix, j) => [
+        `${name}${i}-${j}.ts`,
+        prefix + code,
+        prefix + code.replace("string", "number"),
+      ]),
+    );
+  checkPairs(
+    "export-contract",
+    [
+      ...pairs("used", cases),
+      ["enum.ts", "export const enum E {A,B}", "export const enum E {B,A}"],
+      ["import.ts", "export type T=import('./x').A", "export type T=import('./x').B"],
+      ["typeof.ts", "export type T=typeof import('./x')", "export type T=typeof import('./y')"],
+    ],
+    pairs("unused", controls),
+  );
+});
+
+test("a TypeScript postfix assertion before division is not a regexp opener", () => {
+  checkPairs(
+    "export-contract",
+    [],
+    [
+      [
+        "width.ts",
+        "export function f(a:any){return a.w! / 2}",
+        "export function f(a:any){return a.w! / 3}",
+      ],
+      [
+        "regex.ts",
+        "function f(a:string){return ! /x/.test(a)}",
+        "function f(a:string){return ! /y/.test(a)}",
+      ],
+    ],
+  );
+});

@@ -522,3 +522,173 @@ test("nonliteral component imports and requires leave a Git context gap", (t) =>
     ["src/Display.vue", "src/Widget.jsx", "src/auth/login.tsx"],
   );
 });
+
+test("pinned guard removals include members, callback results and later assignments", (t) => {
+  const { commit, risk } = fixture(t);
+  const remove = (body) => `export async function remove(req,u,db){${body}await db.remove()}`;
+  const checks = {
+    "member.js": ["req.user=await authenticate(req);", "!req.user"],
+    "flag.js": ["u.ok=await authorize(u);", "!u.ok"],
+    "batch.js": ["const r=await Promise.all(u.items.map(i=>authorize(u,i)));", "r.includes(false)"],
+    "every.js": ["const ok=u.items.every(i=>hasRole(u,i));", "!ok"],
+  };
+  const side = (drop) => ({
+    ...Object.fromEntries(
+      Object.entries(checks).map(([path, [init, condition]]) => [
+        path,
+        remove(init + (drop ? "" : `if(${condition})return 403;`)),
+      ]),
+    ),
+    "later.js":
+      "let session;" +
+      remove(drop ? "" : "if(!session)return;") +
+      "export async function login(){session=await auth()}",
+    "repeat.js": remove(
+      drop
+        ? "await db.query('sel');await db.query('del',u.id);await requireRole(u);"
+        : "const id=u.id;await db.query('sel');await requireRole(u);await db.query('del',id);",
+    ),
+  });
+  const base = commit({
+    ...side(false),
+    "plain.js": remove("req.user=await lookup(req);if(!req.user)return;"),
+    "other.js": remove("u.ok=await authorize(u);if(!u.ok)return;log(1);"),
+  });
+  const head = commit(side(true));
+  const control = commit({
+    "plain.js": remove("req.user=await lookup(req);"),
+    "other.js": remove("u.ok=await authorize(u);if(!u.ok)return;log(2);"),
+  });
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: control },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[1].tier, 2);
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.signal === "sensitive-operation" && r.tier === 3)
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(side(true)).sort(),
+  );
+});
+
+test("pinned library declarations include transitive and transformed public types", (t) => {
+  const { commit, risk } = fixture(t);
+  const files = {
+    "base.ts": "interface Base {a:string}\nexport interface P extends Base {}",
+    "intersection.ts": "type Common={a:string};export type P=Common & {b:boolean}",
+    "field.ts": "type Mode={a:string};interface Opt {mode:Mode} export interface P {opt:Opt}",
+    "parse.ts": "interface Opt {a:string} export function parse(o:Opt){return o}",
+    "choice.ts": "export const enum E {A,B}",
+    "import.ts": "export type Options=import('./types.js').A;",
+    "module.ts": "export type Mod=typeof import('./a.js')",
+    "space.ts": "export namespace N {export const f=(a:string)=>a;}",
+  };
+  const rewrite = (s) =>
+    s
+      .replace("string", "number")
+      .replace("A,B", "A,C")
+      .replace(").A", ").B")
+      .replace("./a.js", "./b.js");
+  const base = commit({
+    ...files,
+    "package.json": '{"main":"./dist/index.js","types":"./dist/index.d.ts"}',
+    "index.ts": Object.keys(files)
+      .map((p) => `export * from './${p.replace(".ts", ".js")}'`)
+      .join("\n"),
+    "private.ts": "type Local={a:string};export function f(){let x:string}",
+  });
+  const head = commit(Object.fromEntries(Object.entries(files).map(([p, s]) => [p, rewrite(s)])));
+  const control = commit({
+    "private.ts": "type Local={a:number};export function f(){let x:number}",
+  });
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: control },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[1].tier, 2);
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.signal === "export-contract" && r.tier === 3)
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(files).sort(),
+  );
+});
+
+test("component text cannot hide later imports or create edges from quoted examples", (t) => {
+  const { commit, risk } = fixture(t);
+  const base = commit({
+    "Page.tsx": "const a=<p>Don't</p>;const X=lazy(()=>import('./view'))",
+    "Code.jsx": "const a=<code>src/*.ts</code>;const X=import('./code');const b=<p>*/</p>",
+    "Panel.vue": "<template>image/*</template><script>import './panel'; /* end */</script>",
+    "Tick.vue": "<template>`</template><script>import './tick';const s=`example`</script>",
+    "Example.jsx": "const s=\"import('./other')\"; // import './other'",
+    "view.js": "run(1)",
+    "code.js": "run(1)",
+    "panel.js": "run(1)",
+    "tick.js": "run(1)",
+    "other.js": "run(1)",
+  });
+  const head = commit({
+    "view.js": "run(2)",
+    "code.js": "run(2)",
+    "panel.js": "run(2)",
+    "tick.js": "run(2)",
+  });
+  const other = commit({ "other.js": "run(2)" });
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: other },
+  ]);
+  assert.deepEqual(
+    result.tasks.map((r) => [r.tier, r.complete]),
+    [
+      [3, false],
+      [2, true],
+    ],
+  );
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.reason === "unparsed-consumer")
+      .map((r) => r.path)
+      .sort(),
+    ["Code.jsx", "Page.tsx", "Panel.vue", "Tick.vue"],
+  );
+});
+
+test("pinned edits to non-null division and many guarded handlers keep sibling evidence complete", (t) => {
+  const { commit, risk } = fixture(t);
+  const handlers = (n) =>
+    "export const routes={" +
+    Array.from(
+      { length: 100 },
+      (_, i) =>
+        `r${i}:{method:"GET",url:"/item/${i}",handler:async(q,s)=>{await requireRole(q.user);const x=await db.get(${n});return s.json(x)}}`,
+    ).join(",") +
+    "}";
+  const base = commit({
+    "handlers.js": handlers(1),
+    "width.ts": "export function f(a:any){return a.w! / 2}",
+    "other.js": "run(1)",
+  });
+  const head = commit({ "handlers.js": handlers(2) });
+  const next = commit({ "width.ts": "export function f(a:any){return a.w! / 3}" });
+  const last = commit({ "other.js": "run(2)" });
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: next },
+    { id: "c", base: next, head: last },
+  ]);
+  assert.deepEqual(
+    result.tasks.map((r) => [r.tier, r.complete]),
+    [
+      [2, true],
+      [2, true],
+      [2, true],
+    ],
+  );
+});
