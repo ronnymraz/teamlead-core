@@ -1,4 +1,40 @@
 import { isDeepStrictEqual as same } from "node:util";
+import { isDeferralProtocolActive, resolvedDeferral } from "./deferral.mjs";
+import { hash } from "./files.mjs";
+
+export const CONTINUATION_PROTOCOL_VERSION = 1;
+export const OWNER_CONTINUATION_DECISIONS = ["continue", "redirect", "stop"];
+
+export function isContinuationProtocolActive(board, options = {}) {
+  if (!board?.evaluationPolicy) return false;
+  if (typeof options?.continuationProtocol === "boolean") return options.continuationProtocol;
+  return (
+    Number.isSafeInteger(board.continuationPolicy) &&
+    board.continuationPolicy >= CONTINUATION_PROTOCOL_VERSION
+  );
+}
+
+export function continuationResolutionIntegrity(rec) {
+  return hash(
+    JSON.stringify([
+      rec.key,
+      rec.rev,
+      rec.taskId,
+      rec.attempt,
+      rec.commit ?? null,
+      rec.evidenceDigest,
+      rec.source,
+      rec.review ?? null,
+      rec.evaluatorDecision,
+      rec.executionDigest,
+      rec.resolutionDigest,
+      rec.decision,
+      rec.authority,
+      rec.reason,
+      rec.direction ?? null,
+    ]),
+  );
+}
 
 const text = (v) => typeof v === "string" && v.trim().length > 0;
 const texts = (v) => Array.isArray(v) && v.length > 0 && [...v].every(text);
@@ -9,7 +45,7 @@ const line = (v) => v.trim().replace(/\s+/g, " ");
 // its punctuation, because src/order-items.js and src/order/items.js are different files. Case is
 // ignored there too, as it is for write claims. Meaning stays with the lead.
 const FILE = /[\\/_]|^\.[\p{L}\p{N}]|[^.]\.[^.]/u;
-const plain = (v) =>
+export const plain = (v) =>
   v
     .normalize("NFKC")
     .toLowerCase()
@@ -297,21 +333,121 @@ export function correctionNeeds(t, checkFailed) {
   };
 }
 
-// A priority cannot withdraw a verdict. On a mixed report only spend a
-// correction on findings independently supported by every objecting review.
-export function correctionScope(board, t, checkFailed) {
+function embeddedOwnerAllows(board, t, review, evaluation) {
+  const cont = evaluation?.continuation;
+  const res = cont?.ownerResolution;
+  const a = t.attempts.at(-1);
+  if (!res || typeof res !== "object" || cont.consumedBy) return false;
+  if (res.authority !== "owner" || !["continue", "redirect"].includes(res.decision)) return false;
+  if (!stated(res.reason) || !stated(res.direction)) return false;
+  if (
+    !text(res.key) ||
+    !Number.isSafeInteger(res.rev) ||
+    res.rev < 0 ||
+    res.taskId !== t.id ||
+    res.attempt !== a?.key ||
+    res.commit !== t.commit ||
+    res.source !== "review-evaluation" ||
+    res.review !== review.key ||
+    res.evaluatorDecision !== cont.decision ||
+    res.executionDigest !== evaluation.executionDigest ||
+    !text(res.evidenceDigest) ||
+    !text(res.resolutionDigest)
+  )
+    return false;
+  const expectedResolution = hash(
+    JSON.stringify([
+      board.environment,
+      board.project,
+      board.lead,
+      board.history?.[0]?.at ?? null,
+      t.id,
+      a?.key ?? null,
+      t.commit ?? null,
+      res.evidenceDigest,
+      "review-evaluation",
+      review.key,
+      cont.decision,
+      evaluation.executionDigest,
+    ]),
+  );
+  return (
+    res.resolutionDigest === expectedResolution &&
+    res.integrityDigest === continuationResolutionIntegrity(res)
+  );
+}
+
+// A priority cannot withdraw a verdict. Pre-activation keeps the base carry
+// behavior on mixed reports while preserving all unresolved objections. When
+// explicitly activated (board.deferralPolicy / options.deferralProtocol), every
+// evaluated defer holds for the owner's explicit decision and is never silently
+// deferred. When continuation protocol is activated, embedded stop/escalate
+// directives also block until explicitly resolved by the owner.
+export function correctionScope(board, t, checkFailed, options = {}) {
   const needs = correctionNeeds(t, checkFailed);
   if (!board.evaluationPolicy || t.assignment?.role !== "implementation") return needs;
+  const deferralActive = isDeferralProtocolActive(board, options);
+  const continuationActive = isContinuationProtocolActive(board, options);
   const held = new Set();
+  const unapprovedDeferrals = new Set();
+  const approvedDeferrals = new Set();
+  const ownerFixNow = new Set();
+  const embeddedDirectives = [];
+  let ownerStopped = false;
+  let embeddedStopped = false;
   for (const r of unresolved(t)) {
     const evaluation = t.evaluations?.find((q) => q.review === r.key);
-    for (const id of r.findings)
-      if (evaluation?.decisions.find((item) => item.id === id)?.decision !== "fix-now") held.add(id);
+    if (continuationActive && evaluation?.continuation) {
+      const d = evaluation.continuation.decision;
+      if ((d === "stop" || d === "escalate") && !embeddedOwnerAllows(board, t, r, evaluation)) {
+        embeddedStopped = true;
+        embeddedDirectives.push({
+          review: r.key,
+          decision: d,
+          reason: evaluation.continuation.reason,
+        });
+      }
+    }
+    for (const id of r.findings) {
+      const decision = evaluation?.decisions.find((item) => item.id === id)?.decision;
+      if (decision === "fix-now") continue;
+      if (decision === "defer" && deferralActive) {
+        const owner = resolvedDeferral(board, t, r.key, id);
+        if (!owner) {
+          unapprovedDeferrals.add(id);
+          held.add(id);
+        } else if (owner.decision === "fix-now") {
+          ownerFixNow.add(id);
+        } else if (owner.decision === "approve-defer") {
+          approvedDeferrals.add(id);
+          held.add(id);
+        } else {
+          if (owner.decision === "stop") ownerStopped = true;
+          held.add(id);
+        }
+        continue;
+      }
+      held.add(id);
+    }
   }
   const findings = needs.findings.filter((id) => !held.has(id));
   const pending = [...held, ...openQuestions(t).map((q) => q.id)];
-  const blocked = needs.disputed.length || (held.size && !findings.length && !checkFailed);
-  return { ...needs, findings, pending, blocked: !!blocked };
+  const blocked =
+    needs.disputed.length ||
+    unapprovedDeferrals.size ||
+    ownerStopped ||
+    embeddedStopped ||
+    (held.size && !findings.length && !checkFailed);
+  return {
+    ...needs,
+    findings,
+    pending,
+    blocked: !!blocked,
+    ...(unapprovedDeferrals.size && { unapprovedDeferrals: [...unapprovedDeferrals] }),
+    ...(approvedDeferrals.size && { approvedDeferrals: [...approvedDeferrals] }),
+    ...(ownerFixNow.size && { ownerFixNow: [...ownerFixNow] }),
+    ...(embeddedDirectives.length && { embeddedDirectives }),
+  };
 }
 
 // Items deliberately left out of a correction must be addressed explicitly
@@ -403,11 +539,36 @@ function failedRemedies(board, t) {
   });
 }
 
-export function validateCorrection(board, t, correction, checkFailed) {
+export function validateCorrection(board, t, correction, checkFailed, options = {}) {
   const need = (ok, reason) => {
     if (!ok) throw Error(reason);
   };
-  const { needed, findings, disputed: contested, pending, blocked } = correctionScope(board, t, checkFailed);
+  const {
+    needed,
+    findings,
+    disputed: contested,
+    pending,
+    blocked,
+    unapprovedDeferrals,
+    ownerFixNow,
+    embeddedDirectives,
+  } = correctionScope(board, t, checkFailed, options);
+  need(
+    !embeddedDirectives?.length,
+    "Evaluator directed " +
+      embeddedDirectives?.[0]?.decision +
+      " for " +
+      t.id +
+      " (" +
+      embeddedDirectives?.[0]?.reason +
+      "). Obtain explicit owner resolution before correcting.",
+  );
+  need(
+    !unapprovedDeferrals?.length,
+    "Hold for the owner's explicit deferral decision before correcting: " +
+      unapprovedDeferrals?.join(", ") +
+      " (never silently defer; obtain explicit owner approval or fix-now direction).",
+  );
   need(!blocked, "Resolve disputed findings or obtain evidence supporting a fix-now correction first.");
   need(
     needed,
@@ -432,8 +593,10 @@ export function validateCorrection(board, t, correction, checkFailed) {
       (findings.join(", ") || "none"),
   );
   const { priorities = [] } = correction;
-  for (const { id, decision, next } of evaluatePriorities(findings, priorities))
-    need(decision === "fix-now", id + ": " + decision + ". " + next);
+  for (const { id, decision, next } of evaluatePriorities(findings, priorities)) {
+    const ownerDirected = decision === "defer" && ownerFixNow?.includes(id);
+    need(decision === "fix-now" || ownerDirected, id + ": " + decision + ". " + next);
+  }
   const failed = failedRemedies(board, t);
   const repeat = failed.find(
     (r) =>

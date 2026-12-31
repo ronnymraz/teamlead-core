@@ -4,7 +4,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateReviewEvidence } from "./teamlead-v2/review-policy.mjs";
+import { validateReviewEvidence, correctionScope } from "./teamlead-v2/review-policy.mjs";
+import { applyDeferralDecision, deferralRequest, isDeferralProtocolActive } from "./teamlead-v2/deferral.mjs";
 import { apply, occupancy, start } from "./teamlead-v2/policy.mjs";
 import { integrationStatus } from "./teamlead-v2/integration.mjs";
 
@@ -1339,4 +1340,301 @@ test("the packaged skill takes an unchanged result from an answered request to a
   assert.equal(next().action, "preflight");
   assert.equal(cli(["landing-request"], target).op, "approve-landing");
   assert.equal(head(), base);
+});
+
+test("DEFER activation preserves base mixed-report carry before activation and enforces explicit owner decisions when activated", () => {
+  const s = start({ ...bind, goal: "defer hold check" });
+  const env = { catalog, verifyBase: () => {} };
+  const send = (op, fields = {}) => {
+    const e = { ...bind, rev: s.revision, key: "k" + s.revision, op, ...(s.revision && { session: s.history[0].at }), ...fields };
+    apply(s, e, env);
+    return e;
+  };
+  const get = (id) => s.tasks.find((t) => t.id === id);
+  const last = (id) => get(id).attempts.at(-1);
+  send("init");
+  const tasks = [
+    { id: "W", title: "W", role: "implementation", deps: [], scope: "code", checks: "test", base: sha, repository: "/repo", branch: "main", why: "w", target: targetOf(0), reviewWorkflow: "pull-request" },
+    { id: "R", title: "R", role: "review", deps: ["W"], scope: "code", checks: "test", base: sha, repository: "/repo", branch: "main", why: "r", target: targetOf(1) },
+    { id: "E", title: "E", role: "evaluation", deps: ["R"], scope: "code", checks: "test", base: sha, repository: "/repo", branch: "main", why: "e", target: targetOf(2) },
+  ];
+  const proposal = send("propose", { tasks }).key;
+  send("approve", { proposal, reason: "owner" });
+  const run = (id, commit, result = "done") => {
+    const k = send("reserve", { id, proposal, base: sha, target: get(id).assignment.target, strategy: "s" + s.revision, why: "fit", ...(last(id) && { attempt: last(id).key }) }).key;
+    send("launch", { id, proposal, attempt: k });
+    send("reconcile", {
+      id, attempt: k, commit, result, executedModel: "m", source: "wake", clientRequestId: last(id).clientRequestId,
+      native: { taskId: k + "-t", childThreadId: k + "-th", status: "completed", workState: "result_available", hasPendingChildRuns: false },
+    });
+  };
+  run("W", sha);
+  const work = () => ({ id: "W", attempt: last("W").key, commit: get("W").commit });
+  send("check", { ...work(), pass: true, proof: "ok" });
+  send("accept", { ...work(), reason: "ok" });
+  run("R", sha);
+  const rev = send("review", {
+    ...work(), reviewer: last("R").childThreadId, reviewerAttempt: last("R").key, proof: "probe",
+    ...verdict(blocker("a"), blocker("b"), observation("c")),
+  });
+  const q = get("R").evaluation;
+  run("E", sha, JSON.stringify({
+    review: q.review, reviewerAttempt: q.reviewerAttempt, commit: sha, evidenceDigest: q.evidenceDigest,
+    proof: "checked",
+    priorities: [
+      { id: "a", exposure: "routine", severity: "material", recovery: "difficult", benefit: "substantial", approach: "distinct", reason: "Material defect." },
+      { id: "b", exposure: "exceptional", severity: "minor", recovery: "practical", benefit: "modest", approach: "distinct", reason: "Rare minor defect." },
+    ],
+  }));
+
+  // Pre-activation: base mixed-report behavior proceeds on fix-now `a` and carries `b`.
+  assert.equal(isDeferralProtocolActive(s), false);
+  const preScope = correctionScope(s, get("W"), false);
+  assert.equal(preScope.blocked, false);
+  assert.deepEqual(preScope.findings, ["a"]);
+  assert.deepEqual(preScope.pending, ["b"]);
+
+  // Explicit activation via options or board.deferralPolicy holds unapproved DEFER `b` even with a failed check.
+  assert.equal(correctionScope(s, get("W"), true, { deferralProtocol: true }).blocked, true);
+  s.deferralPolicy = 1;
+  assert.equal(isDeferralProtocolActive(s), true);
+  assert.equal(correctionScope(s, get("W"), true).blocked, true);
+  assert.deepEqual(correctionScope(s, get("W"), true).unapprovedDeferrals, ["b"]);
+
+  // Owner explicitly directs fix-now on `b` -> both `a` and `b` proceed while workflow stays pull-request.
+  const { allowedDecisions: _u, ...req } = deferralRequest(s, { id: "W", review: rev.key, finding: "b" });
+  applyDeferralDecision(s, { ...req, key: "owner-fix-b", decision: "fix-now", authority: "owner", reason: "Fix b too" });
+  const scope = correctionScope(s, get("W"), false);
+  assert.equal(scope.blocked, false);
+  assert.deepEqual(scope.findings.sort(), ["a", "b"]);
+  assert.equal(get("W").assignment.reviewWorkflow, "pull-request");
+});
+
+test("real CLI verifies both pre-activation and activated mixed-report protocol states across restart, reserve, change and clean recheck", (t) => {
+  const tlPath = join(process.cwd(), "teamlead-v2", "tl.mjs");
+  const runScenario = (mode) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "tl-defer-cli-")));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    const env = {
+      PATH: process.env.PATH,
+      HOME: home,
+      T3CODE_THREAD_ID: "lead",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@example.invalid",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@example.invalid",
+    };
+    execFileSync("mkdir", ["-p", home, repo]);
+    const git = (...a) => execFileSync("git", a, { cwd: repo, env, encoding: "utf8" }).trim();
+    git("init", "-qb", "main");
+    writeFileSync(join(repo, ".gitignore"), ".teamlead/\n");
+    git("add", ".gitignore");
+    git("commit", "-qm", "init");
+    const baseSha = git("rev-parse", "HEAD");
+    const tl = (args, input) => {
+      const r = spawnSync(process.execPath, [tlPath, ...args], { cwd: repo, env, input, encoding: "utf8" });
+      return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+    };
+    const boardPath = () => {
+      const baseDir = join(repo, ".teamlead", "v2");
+      const files = execFileSync("find", [baseDir, "-name", "board.json"], { encoding: "utf8" }).trim().split("\n");
+      return files[0];
+    };
+    const loadBoard = () => JSON.parse(readFileSync(boardPath(), "utf8"));
+    const saveBoard = (b) => writeFileSync(boardPath(), JSON.stringify(b, null, 2));
+    const cat = {
+      environmentId: "local",
+      inheritedProviderInstanceId: "codex",
+      inheritedModel: "model",
+      providers: ["codex", "claude", "antigravity"].map((id) => ({
+        providerInstanceId: id,
+        driverKind: id,
+        enabled: true,
+        canRunChildTask: true,
+        models: [{ id: "model" }],
+      })),
+    };
+    const T = (p) => ({ providerInstanceId: p, model: "model", options: {} });
+    let rev = 0;
+    let n = 0;
+    let session;
+    const baseEv = { lead: "lead", environment: "local", project: repo };
+    const send = (op, d = {}, must = true) => {
+      const e = {
+        ...baseEv,
+        op,
+        key: op + "-" + ++n,
+        rev,
+        ...(session && { session }),
+        ...d,
+        ...(["propose", "reserve", "launch"].includes(op) && { catalog: cat }),
+      };
+      const r = tl(["event"], JSON.stringify(e));
+      if (r.code) {
+        if (must) throw Error(op + ": " + r.err);
+        return { op, exit: r.code, err: r.err };
+      }
+      rev = JSON.parse(r.out).revision;
+      if (!session) session = loadBoard().history[0].at;
+      return { op, exit: 0, key: e.key };
+    };
+    const get = (id) => loadBoard().tasks.find((task) => task.id === id);
+    const last = (id) => get(id).attempts.at(-1);
+    const mk = (id, role, p, deps = []) => ({
+      id, role, deps, title: id, scope: "export", checks: "compare", repository: repo,
+      base: baseSha, branch: "main", target: T(p), why: "w", host: "local",
+      ...(role === "implementation" && { reviewWorkflow: "teamlead", writePaths: ["src"] }),
+    });
+    send("init", { goal: "cli deferral test" });
+    const proposal = send("propose", {
+      tasks: [mk("W", "implementation", "codex"), mk("R", "review", "claude", ["W"]), mk("E", "evaluation", "antigravity", ["R"])],
+    }).key;
+    send("approve", { proposal, reason: "ok" });
+    const run = (id, commit, result = "done", extra = {}) => {
+      const k = send("reserve", {
+        id, proposal, base: baseSha, target: T(get(id).assignment.target.providerInstanceId),
+        strategy: "s" + n, why: "w", host: "local", ...(last(id) && { attempt: last(id).key }), ...extra,
+      }).key;
+      send("launch", { id, proposal, attempt: k });
+      send("reconcile", {
+        id, attempt: k, commit, result, executedModel: "model", source: "wake",
+        clientRequestId: last(id).clientRequestId,
+        native: { taskId: k + "t", childThreadId: k + "c", childRunId: k + "r", status: "completed", workState: "result_available", hasPendingChildRuns: false },
+      });
+    };
+    const c1 = "b".repeat(40);
+    const c2 = "c".repeat(40);
+    const ex = () => ({ id: "W", attempt: last("W").key, commit: get("W").commit });
+    run("W", c1);
+    send("check", { ...ex(), pass: true, proof: "ok" });
+    send("accept", { ...ex(), reason: "ok" });
+    run("R", c1);
+    const ids = mode === "defer-only" ? ["minor"] : ["data", "minor"];
+    const reviewKey = send("review", {
+      ...ex(), reviewer: last("R").childThreadId, reviewerAttempt: last("R").key, proof: "trace",
+      reject: true, findings: ids,
+      reviewEvidence: { version: 1, verdict: "block", items: ids.map((id) => blocker(id)), checksNotRun: [] },
+    }).key;
+    const pr = (id, benefit = "substantial") => ({
+      id, exposure: "routine", severity: "material", recovery: "difficult", benefit, approach: "distinct", reason: "defect",
+    });
+    const q = get("R").evaluation;
+    run("E", c1, JSON.stringify({
+      review: q.review, reviewerAttempt: q.reviewerAttempt, commit: q.commit, evidenceDigest: q.evidenceDigest,
+      proof: "checked", priorities: ids.map((id) => pr(id, id === "minor" ? "modest" : "substantial")),
+    }));
+    const fix = (f) => ({
+      baseline: c1, findings: f, priorities: f.map((id) => pr(id)),
+      cause: "off by one", remedy: "read both", reproduction: "second row missing", control: "one row works",
+    });
+    const ready = () => JSON.parse(tl(["ready", "--stdin"], JSON.stringify({ catalog: cat })).out);
+    const integ = () => JSON.parse(tl(["integration", "W"]).out);
+    return { tl, send, get, last, run, ex, fix, ready, integ, loadBoard, saveBoard, reviewKey, c1, c2 };
+  };
+
+  // 1. Pre-activation standalone CLI: mixed report advances via reserve or change, carries minor across restart, blocks generic clean recheck.
+  for (const pathMode of ["change", "reserve"]) {
+    const cli = runScenario("mixed");
+    assert.equal(cli.integ().action, "correct");
+    assert.deepEqual(cli.ready().ready, ["W"]);
+    if (pathMode === "change") {
+      assert.equal(cli.send("change", { ...cli.ex(), commit: cli.c2, correction: cli.fix(["data"]) }).exit, 0);
+    } else {
+      cli.run("W", cli.c2, "fixed data", { correction: cli.fix(["data"]) });
+    }
+    assert.equal(cli.get("W").commit, cli.c2);
+    assert.deepEqual(cli.get("W").carry, ["minor"]);
+    // After restart (each CLI call reloads board.json), generic clean recheck cannot erase carried `minor`.
+    cli.send("check", { ...cli.ex(), pass: true, proof: "rechecked" });
+    cli.send("accept", { ...cli.ex(), reason: "ok" });
+    cli.run("R", cli.c2);
+    cli.send("review", {
+      ...cli.ex(), reviewer: cli.last("R").childThreadId, reviewerAttempt: cli.last("R").key,
+      proof: "generic clean", reject: false, findings: [],
+      reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
+    });
+    const q2 = cli.get("R").evaluation;
+    cli.run("E", cli.c2, JSON.stringify({
+      review: q2.review, reviewerAttempt: q2.reviewerAttempt, commit: q2.commit,
+      evidenceDigest: q2.evidenceDigest, proof: "checked", priorities: [],
+    }));
+    assert.equal(cli.integ().ready, false);
+    assert.equal(cli.integ().action, "review");
+    assert.deepEqual(cli.integ().revisit, ["minor"]);
+    // Explicitly addressing `minor` on the new result clears carry and unlocks readiness.
+    cli.send("review", {
+      ...cli.ex(), reviewer: cli.last("R").childThreadId, reviewerAttempt: cli.last("R").key,
+      proof: "explicitly checked minor", reject: false, findings: [],
+      reviewEvidence: {
+        version: 1, verdict: "approve",
+        items: [{ id: "minor", disposition: "observation", reason: "Verified minor stays acceptable on new result" }],
+        checksNotRun: [],
+      },
+    });
+    const q3 = cli.get("R").evaluation;
+    cli.run("E", cli.c2, JSON.stringify({
+      review: q3.review, reviewerAttempt: q3.reviewerAttempt, commit: q3.commit,
+      evidenceDigest: q3.evidenceDigest, proof: "checked", priorities: [],
+    }));
+    assert.equal(cli.integ().ready, true);
+    assert.deepEqual(cli.integ().revisit, []);
+  }
+
+  // 2. Contrasting control: pre-activation defer-only report NEVER silently defers or advances.
+  {
+    const cli = runScenario("defer-only");
+    assert.equal(cli.integ().action, "clarify");
+    assert.deepEqual(cli.ready().ready, []);
+    assert.equal(cli.send("change", { ...cli.ex(), commit: cli.c2, correction: cli.fix(["minor"]) }, false).exit, 1);
+  }
+
+  // 3. Activated protocol state (board.deferralPolicy = 1) verified through real CLI across restart, reserve/change, and clean recheck.
+  {
+    const cli = runScenario("mixed");
+    const b = cli.loadBoard();
+    b.deferralPolicy = 1;
+    cli.saveBoard(b);
+
+    assert.equal(cli.integ().action, "clarify");
+    assert.deepEqual(cli.ready().ready, []);
+    const blockedChange = cli.send("change", { ...cli.ex(), commit: cli.c2, correction: cli.fix(["data"]) }, false);
+    assert.equal(blockedChange.exit, 1);
+    assert.match(blockedChange.err, /owner's explicit deferral decision.*minor/i);
+    assert.ok(!/ronny/i.test(blockedChange.err));
+
+    // Persist explicit owner approve-defer decision (as Integrator I's decide-deferral event will).
+    const b2 = cli.loadBoard();
+    const { allowedDecisions: _u, ...req } = deferralRequest(b2, { id: "W", review: cli.reviewKey, finding: "minor" });
+    applyDeferralDecision(b2, {
+      ...req, key: "owner-defer-cli-1", decision: "approve-defer", authority: "owner",
+      reason: "Owner defers minor while fixing data loss",
+    });
+    cli.saveBoard(b2);
+
+    // Survives restart via fresh CLI calls; correction proceeds, minor stays carried, objection stays unresolved.
+    assert.equal(cli.integ().action, "correct");
+    assert.deepEqual(cli.ready().ready, ["W"]);
+    assert.equal(cli.send("change", { ...cli.ex(), commit: cli.c2, correction: cli.fix(["data"]) }).exit, 0);
+    assert.equal(cli.get("W").commit, cli.c2);
+    assert.deepEqual(cli.get("W").carry, ["minor"]);
+    assert.equal(cli.get("W").resolved, undefined);
+    // Clean recheck still requires revisiting carried minor.
+    cli.send("check", { ...cli.ex(), pass: true, proof: "rechecked" });
+    cli.send("accept", { ...cli.ex(), reason: "ok" });
+    cli.run("R", cli.c2);
+    cli.send("review", {
+      ...cli.ex(), reviewer: cli.last("R").childThreadId, reviewerAttempt: cli.last("R").key,
+      proof: "generic clean", reject: false, findings: [],
+      reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
+    });
+    const q2 = cli.get("R").evaluation;
+    cli.run("E", cli.c2, JSON.stringify({
+      review: q2.review, reviewerAttempt: q2.reviewerAttempt, commit: q2.commit,
+      evidenceDigest: q2.evidenceDigest, proof: "checked", priorities: [],
+    }));
+    assert.equal(cli.integ().ready, false);
+    assert.deepEqual(cli.integ().revisit, ["minor"]);
+  }
 });
