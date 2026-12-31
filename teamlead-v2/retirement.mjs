@@ -330,7 +330,7 @@ export function retirement(
       stage = "Cannot verify every path, registration and surviving branch";
       let outcome;
       try {
-        const observed = inspectWorkspace(checkouts);
+        const observed = inspectWorkspace(checkouts, { afterClaim: true });
         outcome =
           observed === null
             ? result("removed", "All paths and registrations gone, branches preserved")
