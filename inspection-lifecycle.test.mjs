@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { attemptEvidence } from "./teamlead-v2/progress.mjs";
+import { apply } from "./teamlead-v2/policy.mjs";
 
 const cli = resolve("teamlead-v2/tl.mjs");
 // The same lifecycle applies with and without task boundaries. A Core that has them also
@@ -13,8 +14,11 @@ const boundaries = fs.existsSync("teamlead-v2/decomposition.mjs");
 const target = (id) => ({ providerInstanceId: id, model: "model", options: {} });
 const catalog = {
   environmentId: "local",
-  providers: ["author", "reviewer", "judge"].map((id) => ({
-    providerInstanceId: id, driverKind: id, canRunChildTask: true, models: [{ id: "model" }],
+  inheritedProviderInstanceId: "author",
+  inheritedModel: "model",
+  providers: ["author", "reviewer", "judge", "antigravity"].map((id) => ({
+    providerInstanceId: id, driverKind: id, canRunChildTask: true,
+    models: [{ id: "model", options: [{ id: "effort", values: ["low", "high"] }] }],
   })),
 };
 
@@ -52,7 +56,7 @@ function fixture(t, init = {}) {
   const last = (id) => get(id).attempts.at(-1);
   const send = (op, data = {}, refusal) => {
     const event = { environment: "local", project: "fixture", lead: "lead", op, session, rev, key: "k" + ++key,
-      ...(["propose", "reserve", "launch"].includes(op) && { catalog }), ...data };
+      ...(["propose", "reserve", "launch", "integration-result"].includes(op) && { catalog }), ...data };
     const response = call(["event"], event, refusal);
     if (response?.revision) rev = response.revision;
     return event.key;
@@ -70,8 +74,12 @@ function fixture(t, init = {}) {
     send(op, { proposal, proposalDigest: digest, settingsDigest, limitsDigest, reason: "decided exact version" });
   };
   const approve = (tasks) => { propose(tasks); decide(); };
-  const reserve = (id, refusal) => send("reserve", { id, proposal, target: get(id).assignment.target, base,
-    attempt: get(id).attempts.at(-1)?.key, why: "checked", strategy: "work on " + id + " " + key }, refusal);
+  const reservation = (id) => ({ id, proposal, target: get(id).assignment.target, base,
+    attempt: get(id).attempts.at(-1)?.key, why: "checked", strategy: "work on " + id + " " + key });
+  const reserve = (id, refusal) => send("reserve", reservation(id), refusal);
+  // Core's reducer on a copy of the saved board, without the scheduler in front of it.
+  const reduce = (op, data, resources) => apply(show(), { environment: "local", project: "fixture", lead: "lead", op,
+    session, rev, key: "direct", ...data }, { catalog, ...resources });
   const settle = (id, status, data = {}) => {
     const { key: attempt, clientRequestId } = last(id);
     send("reconcile", { id, attempt, source: "wake", clientRequestId, executedModel: "model", ...data,
@@ -79,7 +87,10 @@ function fixture(t, init = {}) {
         workState: "result_available", hasPendingChildRuns: false } });
   };
   const launch = (id) => { reserve(id); send("launch", { id, proposal, attempt: last(id).key }); };
-  const run = (id, commit, output = "verified") => { launch(id); settle(id, "completed", { commit, result: output }); };
+  const run = (id, commit, output = "verified", ran = {}) => {
+    launch(id);
+    settle(id, "completed", { commit, result: output, ...ran });
+  };
   const fail = (id, status = "failed", data) => { launch(id); settle(id, status, data); };
   const exact = (id) => ({ id, attempt: last(id).key, commit: get(id).commit });
   const verify = (id, pass = true) => send("check", { ...exact(id), pass, proof: "inspected " + pass });
@@ -106,7 +117,10 @@ function fixture(t, init = {}) {
     change(board);
     fs.writeFileSync(file, JSON.stringify(board));
   };
+  const landing = (id, refusal) => call(["landing-request"], { ...exact(id), workerRepo: join(tmp, "worker"),
+    integrationRepo: repo, expectedHead: base, expectedBranch: "main" }, refusal);
   return { base, result, call, show, get, last, send, spec, work, propose, decide, approve, reserve, settle, launch,
+    reservation, reduce, landing,
     run, fail, exact, verify, accept, guidance, recover, overview, ready, blocked, edit };
 }
 
@@ -388,4 +402,235 @@ test("an older board settles inspections and keeps its in-place retry", (t) => {
   f.fail("S");
   assert.equal(f.call(["integration", "S"]).action, "retry");
   assert.deepEqual(f.ready(), ["S", "W"]);
+});
+
+// Each case changes one part of an otherwise matching run. Effort is only visible in the options.
+const high = { effort: "high" };
+const approved = { executedModel: "model", actualOptions: [{ id: "effort", value: "high" }] };
+const mismatches = {
+  model: { executedModel: "other-model" },
+  provider: { providerInstanceId: "judge" },
+  driver: { driverKind: "judge" },
+  effort: { actualOptions: [{ id: "effort", value: "low" }] },
+  "option list": { actualOptions: [] },
+};
+const routed = (f, id = "D", provider = "reviewer", deps = []) =>
+  f.spec(id, "review", provider, deps, { target: { ...target(provider), options: high } });
+const misrun = /different provider, driver, model or option.*replacement inspection.* new task ID/s;
+
+for (const [part, ran] of Object.entries(mismatches))
+  test(`an inspection that ran on the wrong ${part} cannot be accepted and needs a replacement`, (t) => {
+    const f = fixture(t);
+    f.approve([routed(f), f.work("W", "D")]);
+    f.run("D", f.base, "verified", { ...approved, ...ran });
+    const refused = (blockers) => {
+      const now = f.guidance("D");
+      assert.deepEqual([now.action, now.status, now.owner, now.reason], ["propose", "propose", "team", "blocker"]);
+      assert.deepEqual(now.blockers, blockers);
+      assert.match(now.next, misrun);
+      assert.match(now.next, /\bdeps\b.*\bW\b/);
+      assert.match(f.blocked("D"), misrun);
+      assert.equal(f.blocked("W"), "Dependency pending: D");
+    };
+    refused(["assignment-mismatch"]);
+
+    // A passing check says nothing about the route, and a failed one gains nothing from a rerun.
+    f.verify("D");
+    refused(["assignment-mismatch"]);
+    f.send("accept", { ...f.exact("D"), reason: "ignore the route" }, misrun);
+    f.send("queue-continuation", { id: "D", attempt: f.last("D").key }, misrun);
+    f.send("change", { ...f.exact("D"), commit: f.result, strategy: "another commit" }, misrun);
+    f.reserve("D", misrun);
+    f.reserve("W", /Dependency pending: D/);
+    assert.throws(() => f.reduce("reserve", f.reservation("W")), /Dependency pending/);
+    f.verify("D", false);
+    refused(["check-failed", "assignment-mismatch"]);
+    assert.match(f.overview(), /different provider, driver, model or option/);
+    const { attempts, checks } = f.get("D");
+
+    f.approve([routed(f, "D2", "judge"), f.work("W", "D2")]);
+    const old = f.guidance("D");
+    assert.deepEqual([old.action, old.status, old.owner, old.blockers], ["recorded", "recorded", "superseded", []]);
+    assert.deepEqual([f.get("D").attempts, f.get("D").checks], [attempts, checks]);
+    assert.deepEqual(f.ready(), ["D2"]);
+    f.run("D2", f.base, "verified", approved);
+    f.accept("D2");
+    assert.deepEqual(f.ready(), ["W"]);
+  });
+
+for (const [name, provider, ran] of [
+  ["the approved route", "reviewer", approved],
+  ["additional provider defaults", "reviewer", { actualOptions: { effort: "high", fast: false } }],
+  ["no report of its options", "reviewer", {}],
+  ["an Antigravity model alias", "antigravity", { ...approved, executedModel: "model-high" }],
+])
+  test(`an inspection with ${name} is accepted and releases its dependent work`, (t) => {
+    const f = fixture(t);
+    f.approve([routed(f, "D", provider), f.work("W", "D", { reviewWorkflow: "project" })]);
+    f.run("D", f.base, "verified", ran);
+    assert.equal(f.guidance("D").action, "check");
+    f.accept("D");
+    const now = f.guidance("D");
+    assert.deepEqual([now.action, now.owner, now.reason, now.blockers], ["recorded", "finished", "verified", []]);
+    assert.deepEqual(f.ready(), ["W"]);
+    assert.equal(f.reduce("reserve", f.reservation("W")), true);
+    f.run("W", f.result);
+    f.accept("W");
+    assert.equal(f.landing("W").op, "approve-landing");
+  });
+
+test("an Antigravity alias for another effort does not match the approved inspection", (t) => {
+  const f = fixture(t);
+  f.approve([routed(f, "D", "antigravity"), f.work("W", "D")]);
+  f.run("D", f.base, "verified", { executedModel: "model-low", actualOptions: { effort: "low" } });
+  f.verify("D");
+  f.send("accept", { ...f.exact("D"), reason: "ignore the route" }, misrun);
+});
+
+// An earlier version accepted these inspections. Its board already holds the acceptance.
+const saved = (f, id, ran) => f.edit((board) => Object.assign(board.tasks.find((t) => t.id === id).attempts.at(-1), ran));
+const recorded = {
+  model: { executedModel: "other-model", identityMismatch: true },
+  provider: { identityMismatch: true },
+  effort: { actualOptions: [{ id: "effort", value: "low" }] },
+};
+
+for (const [part, ran] of Object.entries(recorded)) {
+  test(`a saved acceptance on the wrong ${part} releases no work and is not reported as verified`, (t) => {
+    const f = fixture(t);
+    f.approve([routed(f), f.work("W", "D"), routed(f, "F", "judge", ["D"]), f.work("X", "F")]);
+    f.run("D", f.base, "verified", approved);
+    f.accept("D");
+    f.run("F", f.base, "verified", approved);
+    f.accept("F");
+    assert.deepEqual(f.ready(), ["W", "X"]);
+    saved(f, "D", ran);
+
+    // X depends on D only through F. Reading the board must already show both as waiting.
+    assert.deepEqual(f.ready(), []);
+    for (const id of ["W", "X"]) {
+      assert.match(f.blocked(id), /Dependency pending/);
+      f.reserve(id, /Dependency pending/);
+      assert.throws(() => f.reduce("reserve", f.reservation(id)), /Dependency pending/);
+      assert.ok(f.guidance(id).blockers.includes("dependency"));
+      assert.equal(f.guidance(id).reason, "dependency");
+    }
+    let now = f.guidance("D");
+    assert.deepEqual([now.action, now.owner, now.reason, now.blockers],
+      ["propose", "team", "blocker", ["assignment-mismatch"]]);
+    assert.equal(now.row.evidence.accepted, false);
+    assert.match(now.next, misrun);
+    assert.match(f.blocked("D"), misrun);
+
+    const { attempts, decisions } = f.get("D");
+    f.approve([routed(f, "D2"), f.work("W", "D2")]);
+    now = f.guidance("D");
+    assert.deepEqual([now.action, now.owner, now.blockers], ["recorded", "superseded", []]);
+    assert.deepEqual([f.get("D").attempts, f.get("D").decisions], [attempts, decisions]);
+    assert.deepEqual(f.ready(), ["D2"]);
+    f.run("D2", f.base, "verified", approved);
+    f.accept("D2");
+    assert.deepEqual(f.ready(), ["W"]);
+  });
+
+  test(`work accepted after an inspection on the wrong ${part} cannot land`, (t) => {
+    const f = fixture(t);
+    f.approve([routed(f), f.work("W", "D", { reviewWorkflow: "project" })]);
+    f.run("D", f.base, "verified", approved);
+    f.accept("D");
+    f.run("W", f.result);
+    f.accept("W");
+    f.landing("W");
+    saved(f, "D", ran);
+    f.landing("W", /Revalidate upstream results/);
+    const now = f.guidance("W");
+    assert.deepEqual([now.action, now.ready, now.reason], ["revalidate", false, "dependency"]);
+    assert.deepEqual(now.blockers, ["dependency"]);
+    assert.match(f.guidance("D").next, /W has already started/);
+
+    f.approve([routed(f, "D2"), f.work("W2", "D2", { reviewWorkflow: "project" })]);
+    assert.deepEqual([f.guidance("D").action, f.guidance("D").owner], ["recorded", "superseded"]);
+    f.landing("W", /Revalidate upstream results/);
+    assert.deepEqual(f.ready(), ["D2"]);
+    f.run("D2", f.base, "verified", approved);
+    f.accept("D2");
+    f.run("W2", f.result);
+    f.accept("W2");
+    assert.equal(f.landing("W2").id, "W2");
+  });
+}
+
+test("work reserved after a saved mismatched acceptance is not launched", (t) => {
+  const f = fixture(t);
+  f.approve([routed(f), f.work("W", "D")]);
+  f.run("D", f.base, "verified", approved);
+  f.accept("D");
+  f.reserve("W");
+  const launch = { id: "W", proposal: f.show().proposal.key, attempt: f.last("W").key };
+  assert.equal(f.reduce("launch", launch, { verifyBase() {} }), true);
+  saved(f, "D", recorded.effort);
+  f.send("launch", launch, /Dependency changed/);
+  assert.equal(f.last("W").launch, undefined);
+});
+
+test("a stale inspection that ran on the wrong model is replaced, not run again in place", (t) => {
+  for (const [ran, action] of [[mismatches.model, "propose"], [{}, "revalidate"]]) {
+    const f = fixture(t);
+    f.approve([routed(f), routed(f, "F", "judge", ["D"]), f.work("W", "F")]);
+    f.run("D", f.base, "verified", approved);
+    f.accept("D");
+    f.run("F", f.base, "verified", { ...approved, ...ran });
+    f.verify("D", false);
+    f.accept("D");
+    assert.equal(f.get("F").state, "stale");
+    assert.equal(f.guidance("F").action, action);
+    if (action === "revalidate") assert.equal(f.reduce("reserve", f.reservation("F")), true);
+    else {
+      f.reserve("F", misrun);
+      assert.throws(() => f.reduce("reserve", f.reservation("F")), misrun);
+    }
+  }
+});
+
+test("a lead integration waits for an inspection that ran on its approved route", (t) => {
+  const f = fixture(t);
+  f.approve([routed(f), f.work("W", "D", { reviewWorkflow: "teamlead", leadIntegration: true }),
+    inspect(f, "R", "reviewer", ["W"]), f.spec("E", "evaluation", "judge", ["R"])]);
+  f.run("D", f.base, "verified", approved);
+  f.accept("D");
+  const record = (refusal) => f.send("integration-result", { id: "W", proposal: f.show().proposal.key,
+    commit: f.base, result: "integrated" }, refusal);
+  f.edit((board) => { board.tasks[0].attempts[0].actualOptions = { effort: "low" }; });
+  record(/dependencies/);
+  f.edit((board) => { board.tasks[0].attempts[0].actualOptions = { effort: "high" }; });
+  record();
+  assert.equal(f.get("W").state, "completed");
+});
+
+test("a formal review on the wrong model still gives no verdict and keeps its own guidance", (t) => {
+  const f = fixture(t);
+  f.approve([f.spec("W", "implementation", "author", [], { writePaths: ["src"], reviewWorkflow: "teamlead" }),
+    routed(f, "R", "reviewer", ["W"]), f.spec("E", "evaluation", "judge", ["R"])]);
+  f.run("W", f.result);
+  f.accept("W");
+  f.run("R", f.result, "verified", { ...approved, executedModel: "other-model" });
+  const now = f.guidance("R");
+  assert.equal(now.action, "record");
+  assert.ok(!now.blockers.includes("assignment-mismatch"));
+  const { key, childThreadId } = f.last("R");
+  f.send("review", { ...f.exact("W"), ...clean, reviewer: childThreadId, reviewerAttempt: key },
+    /fresh independent review/);
+});
+
+test("an older board accepts inspections without comparing their route", (t) => {
+  const f = fixture(t);
+  f.approve([routed(f), f.work("W", "D", { reviewWorkflow: "project" })]);
+  f.edit((board) => {
+    delete board.evaluationPolicy;
+    delete board.runProtocol;
+  });
+  f.run("D", f.base, "verified", { ...approved, ...mismatches.model, ...mismatches.effort });
+  f.accept("D");
+  assert.equal(f.call(["integration", "D"]).action, "recorded");
+  assert.deepEqual(f.ready(), ["W"]);
 });
