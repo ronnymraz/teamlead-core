@@ -225,7 +225,12 @@ test("confirmed interrupted review rotates once, retaining scope, identity and d
   request(catalog, /continuation/);
   const q = f.judge("R", { decision: "redirect", direction: "use independent provider" });
   assert.equal(q.status, "complete", q.reason);
-  request({ ...catalog, providers: catalog.providers.slice(0, 3) }, /No eligible/);
+  const exhausted = { ...catalog, providers: catalog.providers.slice(0, 3) };
+  request(exhausted, /No eligible/);
+  const blocked = f.call(["ready", "--stdin"], { catalog: exhausted }).blocked;
+  assert.match(blocked.find((row) => row.id === "R").reason, /No eligible/);
+  f.call(["rotation-request"], { id: "R", catalog, capacity: { providers: { alternate: { available: false } } } },
+    /No eligible/);
   const r = request(catalog);
   const [reviewer, evaluator] = r.assignments;
   assert.deepEqual(new Set([reviewer.driverKind, evaluator.driverKind]), new Set(["alternate", "judge"]));
@@ -310,8 +315,11 @@ test("owner limits, deadlines and revision-bound supervised launches survive pro
   assert.equal(f.call(["morning"]).usage.launchesUsed, 1);
 });
 
-for (const mode of ["local", "pr-only", "iterative-reviewed-pr-landing"])
-  test("standing " + mode + " enforces permissions and reconciles one-use host claims", (t) => {
+for (const [mode, confirm] of [
+  ["local"], ["pr-only"], ["iterative-reviewed-pr-landing"], ["iterative-reviewed-pr-landing", true],
+]) {
+  const scenario = confirm ? " confirms only the claimed merge" : " enforces permissions and reconciles one-use host claims";
+  test("standing " + mode + scenario, (t) => {
     const f = fixture(t);
     const root = join(f.tmp, "topic");
     f.git(f.repo, "worktree", "add", "-q", "--detach", root);
@@ -374,6 +382,24 @@ for (const mode of ["local", "pr-only", "iterative-reviewed-pr-landing"])
     f.call(["event"], claimed, /claimed/);
     f.send("increment", merge, /claimed/);
     assert.deepEqual(f.call(["morning"]).mergeClaims, ["W"]);
+    if (confirm) {
+      const bare = join(f.tmp, "destination.git");
+      f.git(f.tmp, "init", "-qb", "main", "--bare", "--template=", bare);
+      f.git(f.repo, "merge", "-q", "--no-ff", "-m", "PR 8", head);
+      const integrationCommit = f.git(f.repo, "rev-parse", "HEAD");
+      fs.cpSync(join(f.repo, ".git/objects"), join(bare, "objects"), { recursive: true });
+      f.git(bare, "update-ref", "refs/heads/main", integrationCommit);
+      f.send("delivery", { ...f.exact(), workerRepo: root, integrationRepo: f.repo,
+        destinationRepo: bare, destinationBranch: "main" });
+      const done = { ...observed, status: "merged", integrationCommit };
+      f.send("increment", done, /already claimed/);
+      f.send("increment", { ...done, mergeKey: opened.key }, /already claimed/);
+      const receipt = f.send("increment", { ...done, mergeKey: claimed.key });
+      f.call(["event"], receipt);
+      assert.equal(f.get("W").increment.pr.mergedBy, claimed.key);
+      assert.deepEqual(f.call(["morning"]).mergeClaims, []);
+      return;
+    }
     const absent = { ...observed, status: "merge-absent", mergeKey: claimed.key, hostEvidence: {
       ...merge.hostEvidence, mergeKey: claimed.key, pending: false, definitiveFailure: true } };
     f.send("increment", { ...absent, hostEvidence: { ...absent.hostEvidence, pending: true } }, /definitive/);
@@ -385,6 +411,7 @@ for (const mode of ["local", "pr-only", "iterative-reviewed-pr-landing"])
     f.send("increment", merge, /revoked/);
     assert.equal(f.call(["delivery-mode"]).permissions.mergePr, "revoked");
   });
+}
 
 test("charged retry remains eligible after upstream moves at a correction limit of one", (t) => {
   const f = fixture(t, { limit: 1 });
@@ -554,4 +581,208 @@ test("attended defer-only result waits across restart and resumes on the exact o
   assert.ok(w.reviews[0].reject);
   assert.equal(w.resolved, undefined);
   assert.equal(f.call(["morning"]).ledger[0].authority, "owner");
+});
+
+for (const previous of [false, true])
+  test("cleared check retires an unclaimed queue with " + (previous ? "used" : "new") + " evaluator", (t) => {
+    const f = fixture(t);
+    f.approve();
+    f.run("W", f.base);
+    if (previous) { f.accept(); f.review([]); }
+    f.send("check", { ...f.exact(), pass: false, proof: "port occupied" });
+    f.send("queue-continuation", { id: "W", attempt: f.last("W").key });
+    assert.deepEqual(f.ready(), ["E"]);
+    f.accept();
+    assert.equal(f.call(["morning"]).continuations.pending, 0);
+    f.run("R", f.base, "verified", { strategy: "recheck after freeing port" });
+    const a = f.last("R");
+    f.send("review", { ...f.exact(), reviewer: a.childThreadId, reviewerAttempt: a.key, proof: "verified",
+      reject: false, findings: [], reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] } });
+    assert.deepEqual(f.ready(), ["E"]);
+    assert.equal(f.get("R").evaluation.status, "pending");
+  });
+
+test("cleared check leaves a claimed evaluator to reconcile against its original evidence", (t) => {
+  const f = fixture(t);
+  f.approve(); f.run("W", f.base);
+  f.send("check", { ...f.exact(), pass: false, proof: "port occupied" });
+  f.send("queue-continuation", { id: "W", attempt: f.last("W").key });
+  f.reserve("E"); f.launch("E");
+  f.accept();
+  assert.equal(f.get("W").continuation.evaluatorAttempt, f.last("E").key);
+  f.finish("E", f.base, "{}");
+  assert.equal(f.get("W").continuation.status, "unavailable");
+  f.review([]);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+});
+
+for (const withdraw of [true, false])
+  test("cleared objection retires unclaimed progress work on " + (withdraw ? "withdrawal" : "deferral"), (t) => {
+    const f = fixture(t);
+    f.approve(); f.run("W", f.base); f.accept();
+    const review = f.review([priority("rows", withdraw ? "substantial" : "modest")]);
+    f.send("queue-continuation", { id: "W", attempt: f.last("W").key });
+    if (withdraw) {
+      f.send("resolve", { ...f.exact(), review, reviewer: f.last("R").childThreadId,
+        reason: "wrong fixture", proof: "original reviewer verified both rows" });
+      f.accept();
+    } else {
+      const req = f.call(["deferral-request"], { id: "W", review, finding: "rows" });
+      f.send(req.op, { ...req, decision: "approve-defer", authority: "owner", reason: "follow up later" });
+      assert.equal(f.call(["integration", "W"]).ready, true);
+    }
+    assert.equal(f.call(["morning"]).continuations.pending, 0);
+    assert.equal(f.get("W").reviews[0].key, review);
+  });
+
+const outage = { kind: "outage", verdict: false, safeToReassign: true, proof: "outage before any verdict" };
+for (const scenario of ["amend while running", "amend after interruption", "corrected result"])
+  test("review rotation pins the current accepted result - " + scenario, (t) => {
+    const f = fixture(t);
+    const amend = () => f.approve([...f.team, f.spec("extra")], { unattended: true });
+    f.approve(f.team, { unattended: true }); f.run("W", f.base); f.accept();
+    f.reserve("R"); f.launch("R");
+    if (scenario === "amend while running") amend();
+    f.finish("R", null, null, "failed", { interruption: outage });
+    if (scenario === "amend after interruption") amend();
+    f.judge("R", { decision: "redirect", direction: "use an independent provider" });
+    const request = (refusal) => f.call(["rotation-request"], { id: "R", catalog }, refusal);
+    if (scenario === "corrected result") {
+      const old = request();
+      f.send("check", { ...f.exact(), pass: false, proof: "late regression" });
+      request(/No eligible/);
+      f.judge("W", { decision: "redirect", direction: "read both rows" });
+      f.send("change", { ...f.exact(), commit: "b".repeat(40), correction: fix(f.base, []) });
+      request(/No eligible/);
+      f.accept();
+      f.send(old.op, { ...old, rev: f.show().revision }, /replacement/);
+      assert.match(f.call(["morning"]).tasks.find((t) => t.id === "R").next, /fresh/i);
+    }
+    const reason = f.call(["ready"]).blocked.find((row) => row.id === "R").reason;
+    assert.equal(reason, f.call(["morning"]).tasks.find((row) => row.id === "R").next);
+    f.reserve("R", { strategy: "use an independent provider" }, /reassign/);
+    const result = request();
+    assert.equal(result.commit, f.exact().commit);
+    assert.equal(result.proposal, f.show().proposal.key);
+    const [r, e] = result.assignments;
+    assert.deepEqual(new Set([r.driverKind, e.driverKind]), new Set(["alternate", "judge"]));
+    f.send(result.op, result);
+    assert.ok(f.ready().includes(r.id));
+    f.review([], {}, r.id, e.id);
+    assert.equal(f.last(r.id).reviewedResult, f.last("W").resultRev);
+    assert.equal(f.call(["integration", "W"]).ready, true);
+  });
+
+test("rotation rejects a stale worker pin independently of the result revision and approval", (t) => {
+  const f = fixture(t);
+  f.approve(); f.run("W", f.base); f.accept();
+  f.reserve("R"); f.launch("R"); f.finish("R", null, null, "failed", { interruption: outage });
+  f.judge("R", { decision: "redirect", direction: "use an independent provider" });
+  const request = (error) => f.call(["rotation-request"], { id: "R", catalog }, error);
+  assert.equal(request().commit, f.base);
+  const path = join(f.repo, ".teamlead/v2/board.json");
+  const board = f.show();
+  board.tasks.find((v) => v.id === "R").pins.W = "c".repeat(40);
+  fs.writeFileSync(path, JSON.stringify(board));
+  request(/No eligible/);
+});
+
+function release(f, refusal) {
+  f.send("observe", { id: "W", attempt: f.last("W").key, state: "cancelled", reason: "unused" }, refusal);
+}
+
+for (const owner of [true, false])
+  test("unused retry returns the exact " + (owner ? "owner" : "evaluator") + " direction only", (t) => {
+    const f = fixture(t);
+    f.approve([{ ...f.spec("W"), reviewWorkflow: "pull-request" }, f.spec("E", "evaluation", "judge", ["W"])]);
+    f.reserve("W"); f.launch("W"); f.finish("W", null, null, "failed");
+    const direction = "stream rows only";
+    f.judge("W", owner ? { decision: "stop" } : { decision: "redirect", direction });
+    if (owner) {
+      const req = f.call(["continuation-request"], { id: "W" });
+      f.send(req.op, { ...req, authority: "owner", decision: "continue", direction, reason: "one narrow try" });
+    }
+    const wrong = () => f.reserve("W", { strategy: "delete and rebuild the index" }, /exact evaluated/);
+    wrong();
+    const approved = { strategy: direction };
+    for (let i = 0; i < 2; i++) {
+      f.reserve("W", approved);
+      assert.equal(f.get("W").continuation.consumedBy, f.last("W").key);
+      release(f);
+      assert.deepEqual(f.ready(), ["W"]);
+      wrong();
+      assert.equal(f.call(["morning"]).tasks.find((v) => v.id === "W").plan.direction, direction);
+    }
+    f.reserve("W", approved); f.launch("W");
+    release(f, /Reconcile/);
+    const launched = f.last("W").key;
+    f.finish("W", null, null, "failed");
+    assert.equal(f.get("W").continuation.consumedBy, launched);
+    f.reserve("W", { strategy: "another approach" }, /continuation/);
+  });
+
+test("unused correction retains full obligations and charges exactly once at the limit", (t) => {
+  const f = fixture(t, { limit: 1 });
+  f.approve(); f.run("W", f.base); f.accept();
+  f.review([priority("rows")], { decision: "continue", nextStrategy: "read both rows", reason: "confirmed" });
+  const retry = { strategy: "read both rows", correction: fix(f.base, ["rows"]) };
+  f.reserve("W", retry); release(f);
+  assert.deepEqual(f.ready(), ["W"]);
+  f.reserve("W", { strategy: retry.strategy }, /Supply correction/);
+  f.reserve("W", { ...retry, correction: fix(f.base, []) }, /correction.findings/);
+  f.reserve("W", { ...retry, strategy: "rewrite index" }, /exact evaluated/);
+  f.reserve("W", { strategy: "rewrite index", correction: fix(f.base, ["rows"], "rewrite index") }, /exact evaluated/);
+  f.run("W", "b".repeat(40), "corrected", retry);
+  const w = f.get("W");
+  assert.equal(w.corrections, 1);
+  assert.deepEqual(w.remedies.map((r) => r.attempt), [f.last("W").key]);
+  assert.equal(w.evaluations[0].continuation.consumedBy, f.last("W").key);
+  f.accept(); f.review([]);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+});
+
+test("protocol upgrade refuses an active native attempt until settlement", (t) => {
+  const f = fixture(t);
+  const prior = f.show();
+  delete prior.runProtocol;
+  prior.cap = 7;
+  fs.writeFileSync(join(f.repo, ".teamlead/v2/board.json"), JSON.stringify(prior));
+  f.approve(); f.reserve("W"); f.launch("W");
+  const proposal = f.send("propose", { tasks: f.team, upgrade: true }).key;
+  const { digest: proposalDigest, settingsDigest } = f.show().proposal;
+  const decision = { proposal, proposalDigest, settingsDigest, reason: "upgrade" };
+  f.send("approve", decision, /Reconcile active/);
+  f.finish("W", f.base);
+  f.send("approve", decision);
+  assert.equal(f.show().runProtocol, 3);
+});
+
+test("an amendment omitting the interrupted pair cannot authorize its rotation", (t) => {
+  const f = fixture(t);
+  f.approve(); f.run("W", f.base); f.accept();
+  f.reserve("R"); f.launch("R"); f.finish("R", null, null, "failed", { interruption: outage });
+  f.judge("R", { decision: "redirect", direction: "use an independent provider" });
+  f.approve([f.spec("R2", "review", "alternate", ["W"]), f.spec("E2", "evaluation", "judge", ["R2"])]);
+  f.call(["rotation-request"], { id: "R", catalog }, /No eligible/);
+  assert.doesNotMatch(f.call(["morning"]).tasks.find((v) => v.id === "R").next, /rotation-request/);
+  assert.deepEqual(f.ready(), ["R2"]);
+});
+
+test("released correction after a failed check revalidates the baseline and peer evidence", (t) => {
+  const f = fixture(t, { limit: 1 });
+  f.approve([...f.team, f.spec("peer")]);
+  f.run("W", f.base);
+  f.send("check", { ...f.exact(), pass: false, proof: "export missing a row" });
+  const direction = "read both rows";
+  const retry = { strategy: direction, correction: fix(f.base, []) };
+  f.judge("W", { decision: "redirect", direction });
+  f.reserve("W", retry); release(f);
+  f.reserve("W", { ...retry, correction: fix("a".repeat(40), []) }, /baseline/);
+  f.reserve("peer", { strategy: "separate export" }); f.launch("peer"); f.finish("peer", null, null, "failed");
+  f.reserve("W", retry, /continuation/);
+  const fresh = f.judge("W", { decision: "redirect", direction: "batch rows" });
+  assert.equal(fresh.status, "complete", fresh.reason);
+  f.reserve("W", retry, /exact evaluated/);
+  f.reserve("W", { strategy: "batch rows", correction: fix(f.base, [], "batch rows") });
+  assert.equal(f.get("W").corrections, 1);
 });

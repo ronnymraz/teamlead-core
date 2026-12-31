@@ -1,4 +1,4 @@
-import { protocol } from "./protocol.mjs";
+import { protocol, retrySubject } from "./protocol.mjs";
 import { active } from "./controls.mjs";
 import { matchesModel } from "./model-identity.mjs";
 import { isDeepStrictEqual as same } from "node:util";
@@ -422,6 +422,17 @@ function checkEvaluatorIdle(s, target, subject) {
     "Reconcile the in-flight evaluator before replacing evidence or dispatching another evaluation.");
 }
 
+// A queued failure can disappear without a retry. Once reserved, the original
+// evaluator alone settles its claim, even when its report will be stale.
+export function retireClearedQueues(s) {
+  if (!protocol(s)) return;
+  for (const t of s.tasks) {
+    const q = t.continuation;
+    if (q?.status === "pending" && !q.evaluatorAttempt && !attemptEvidence(s, t).needed)
+      delete t.continuation;
+  }
+}
+
 export function continuationSubject(s, evaluatorTask) {
   return s.tasks.find(
     (t) => t.continuation?.task === evaluatorTask.id && t.continuation.status === "pending",
@@ -712,6 +723,7 @@ function validOwnerContinuationResolution(s, subject, evidence, target, res) {
 // and evidence: either a dedicated continuation evaluation or an embedded directive
 // on the single active rejecting review evaluation (when continuation protocol is active).
 function resolveActiveDirective(s, subject, evidence, options = {}) {
+  subject = retrySubject(subject);
   // An additional check or a dedicated continue cannot displace an
   // unresolved stop. Resolve each outstanding order against today's evidence.
   const stops = (subject.evaluations ?? []).filter((q) =>
@@ -1013,6 +1025,7 @@ export function continuationGate(s, subject, { now = Date.now(), continuationPro
   const evidence = attemptEvidence(s, subject);
   if (!evidence.needed) return undefined;
 
+  subject = retrySubject(subject);
   const limits = checkOwnerLimits(s, subject, now);
   if (!limits.allowed) return limits.reason;
 
@@ -1126,6 +1139,21 @@ export function consumeContinuationDecision(s, subject, nextAttemptKey, options 
     evaluatorDecision: active.decision,
     consumedBy: nextAttemptKey,
   };
+}
+
+// Consumption is mirrored on the subject and the reviewer. Only return
+// decisions taken by this exact reservation, including resolved stops.
+export function releaseContinuationDecision(s, subject, key) {
+  const release = (order) => {
+    if (order?.consumedBy === key) order.consumedBy = null;
+  };
+  release(subject.continuation);
+  for (const q of subject.continuations ?? []) release(q);
+  for (const q of subject.evaluations ?? []) {
+    if (q.continuation?.consumedBy !== key) continue;
+    release(q.continuation);
+    release(s.tasks.find((t) => t.evaluation?.review === q.review)?.evaluation.continuation);
+  }
 }
 
 export function continuationCounts(s) {

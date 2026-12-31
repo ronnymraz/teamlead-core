@@ -1,12 +1,13 @@
 import { consentRequest, startGate } from "./admission.mjs";
-import { protocol, seatsOf, terminalRetry } from "./protocol.mjs";
+import { protocol, retrySubject, seatsOf, terminalRetry, unusedReservation } from "./protocol.mjs";
 import { attemptEvidence } from "./progress.mjs";
 import { confirmInterruption, reassignReview } from "./rotation.mjs";
 import { applyDeferralDecision, recordUnattended, deferredReview } from "./deferral.mjs";
 import { applyDeliveryPolicy, applyDeliveryPermission, revokeDeliveryPolicy } from "./delivery-mode.mjs";
 import {
   continuationGate, continuationPlan, continuationSubject, consumeContinuationDecision,
-  settleContinuationEvaluation, continuationAvailability, queueContinuationEvaluation, applyContinuationResolution,
+  releaseContinuationDecision, retireClearedQueues, settleContinuationEvaluation,
+  continuationAvailability, queueContinuationEvaluation, applyContinuationResolution,
   evaluationAvailability, evaluationCurrent, evaluationGate, evaluationReady,
   queueEvaluation, reserveEvaluation, settleEvaluation,
 } from "./evaluation.mjs";
@@ -132,7 +133,7 @@ function charge(s, t, e, attempt) {
   const consume = () => {
     if (!needsDecision) return;
     const plan = continuationPlan(s, t);
-    if (plan?.direction) check([e.strategy, e.correction?.remedy].some((v) => str(v) && plain(v) === plain(plan.direction)),
+    if (plan?.direction) check((e.op === "reserve" ? e.strategy : e.correction?.remedy) === plan.direction,
       "Use the exact evaluated strategy or remedy. Re-evaluate a different direction.");
     consumeContinuationDecision(s, t, e.key);
   };
@@ -158,6 +159,31 @@ function charge(s, t, e, attempt) {
   } else consume();
   t.corrections++;
 }
+// A reservation holds its decision and correction allowance until launch.
+// Retain only the fields needed to undo a confirmed unused hold.
+function reserveCharge(s, t, e) {
+  const subject = retrySubject(t);
+  const retry = protocol(s) && attemptEvidence(s, subject).needed
+    ? { state: subject.state, corrections: t.corrections, carry: t.carry } : undefined;
+  if (subject === t) charge(s, t, e, e.key);
+  else {
+    const board = { ...s, tasks: s.tasks.map((other) => other === t ? subject : other) };
+    charge(board, subject, e, e.key);
+    t.corrections = subject.corrections;
+    t.remedies = subject.remedies;
+    t.carry = subject.carry;
+  }
+  return retry;
+}
+
+function releaseCharge(s, t, a) {
+  if (!unusedReservation(a) || !a.retry) return;
+  releaseContinuationDecision(s, t, a.key);
+  t.corrections = a.retry.corrections;
+  t.carry = a.retry.carry;
+  if (t.remedies?.at(-1)?.attempt === a.key) t.remedies.pop();
+}
+
 // Keep the original verdict and the accepted result separate. Only an exact,
 // previously accepted result with every objection dispositioned can reopen.
 function reconsider(s, t) {
@@ -249,6 +275,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
   );
   if (["reserve", "launch"].includes(e.op) && e.limitsDigest !== undefined)
     check(e.limitsDigest === s.budget?.limitsDigest, "Stale limits digest");
+  // Also recover queues cleared before this version was loaded.
+  retireClearedQueues(s);
   if (e.op === "reserve") authorizeReservation(s, e);
   const t = e.id ? task(s, e.id) : null,
     a = t && current(t);
@@ -369,10 +397,11 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       );
       assertLaunchBudget(s);
       startGate(s, e);
-      charge(s, t, e, e.key);
+      const retry = reserveCharge(s, t, e);
       t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
       t.attempts.push({
         key: e.key,
+        ...(retry && { retry }),
         ...(s.evaluationPolicy && t.assignment.role === "review" && t.deps.length && {
           reviewedResult: current(task(s, t.deps[0])).resultRev,
         }),
@@ -403,6 +432,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
     case "launch":
       matches();
       check(fresh(s, t), "Dependency changed");
+      if (t.replaces) check(a.reviewedResult === current(task(s, t.deps[0])).resultRev,
+        "Replacement review evidence changed.");
       if (t.assignment.role === "evaluation") evaluationReady(s, t, a.key);
       // Git checks can take time. Sample the clock immediately before the
       // one-use claim, still inside the same locked event transaction.
@@ -535,6 +566,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       for (const k of ["executedModel", "actualOptions", "branch", "result", "metrics", "question"])
         if (e[k] != null) a[k] = e[k];
       a.state = e.state;
+      releaseCharge(s, t, a);
       t.state = e.state;
       t.question = e.state === "waiting" ? (e.question ?? t.question) : null;
       settle(s, t, e);
@@ -819,6 +851,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
     default:
       throw Error("Unknown event");
   }
+  retireClearedQueues(s);
   invalidate(s);
   s.history.push({ key: e.key, at: new Date().toISOString(), payload: JSON.stringify(e) });
   if (e.op === "observe") syncObservedAttempt(s, t);

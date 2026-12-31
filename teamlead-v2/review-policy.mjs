@@ -1,4 +1,4 @@
-import { protocol } from "./protocol.mjs";
+import { protocol, unusedReservation } from "./protocol.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { isDeferralProtocolActive, resolvedDeferral } from "./deferral.mjs";
 import { hash } from "./files.mjs";
@@ -636,7 +636,7 @@ export function validateCorrection(board, t, correction, checkFailed, options = 
 export function repeatsFailedStrategy(board, t, { base, strategy }) {
   const scope = (task) => plain([task.assignment?.scope ?? []].flat().join(" "));
   const tried = (other) => {
-    if (other === t) return other.attempts;
+    if (other === t) return other.attempts.filter((a) => !protocol(board) || !unusedReservation(a));
     const replaces =
       other.assignment?.role === "implementation" &&
       t.assignment?.role === "implementation" &&

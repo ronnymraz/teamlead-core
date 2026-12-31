@@ -1,4 +1,5 @@
-import { protocol } from "./protocol.mjs";
+import { rotationContext, rotationGuidance } from "./rotation.mjs";
+import { protocol, unusedReservation } from "./protocol.mjs";
 import { deferredReview, deferralGate } from "./deferral.mjs";
 import { continuationGate, continuationSubject } from "./evaluation.mjs";
 import { evaluationGate } from "./evaluation.mjs";
@@ -266,7 +267,12 @@ export function integrationStatus(board, id) {
     if (deferral) return result("clarify", deferral);
     const reason = continuationGate(board, t);
     if (reason) return result(remaining === 0 && t.state === "blocked" ? "limit" : "evaluate", reason);
-    if (a?.interruption) return result("retry", "Use rotation-request with the live catalog and record reassign-review.");
+    if (a?.interruption) {
+      const context = rotationContext(board, t);
+      return result(context ? "retry" : "revalidate", rotationGuidance(context));
+    }
+    if (unusedReservation(a) && a.retry)
+      return result("retry", "Reserve the evaluated direction again with any required correction evidence.");
   }
   if (!a && t.assignment?.leadIntegration)
     return result("integration-result", "Record the approved lead integration at the exact clean HEAD.");

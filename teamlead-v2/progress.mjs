@@ -1,4 +1,4 @@
-import { terminalRetry } from "./protocol.mjs";
+import { retrySubject, terminalRetry, unusedReservation } from "./protocol.mjs";
 import { deferredReview } from "./deferral.mjs";
 import { budgetFields } from "./budget.mjs";
 import { hash, requireThat as check } from "./files.mjs";
@@ -64,7 +64,7 @@ function attemptCheckStatus(task, attempt) {
 }
 
 function attemptFailed(task, attempt) {
-  if (!attempt) return false;
+  if (!attempt || unusedReservation(attempt)) return false;
   if (TERMINAL_FAILURE.has(attempt.state)) return true;
   if (attempt.state !== "completed") return false;
   const commit = sha(attempt.commit) ? attempt.commit : null;
@@ -80,6 +80,7 @@ function attemptFailed(task, attempt) {
 // and bare attempt failures/cancellations without any commit or report.
 export function attemptEvidence(board, task) {
   check(board && task, "Supply a board and task for progress evidence.");
+  task = retrySubject(task);
   const role = task.assignment?.role ?? null;
   const a = last(task);
   const session = board.history?.[0]?.at ?? null;
@@ -126,7 +127,7 @@ export function attemptEvidence(board, task) {
 
   const triggers = [];
   if (a && !ACTIVE_STATES.has(a.state)) {
-    if (TERMINAL_FAILURE.has(a.state) && !(a.state === "cancelled" && a.clientRequestId && !a.launch)) {
+    if (TERMINAL_FAILURE.has(a.state) && !unusedReservation(a)) {
       triggers.push("failure");
     } else if (a.state === "completed") {
       if (activeReviews.length) triggers.push("review");
@@ -262,7 +263,7 @@ function collectFailedHistory(board, task) {
 // whether a proposed next step offers a credible new approach grounded in evidence.
 export function assessProgress(board, task, candidate = {}) {
   check(board && task, "Supply a board and task to assess progress.");
-  const attempts = (task.attempts ?? []).filter((a) => !ACTIVE_STATES.has(a.state));
+  const attempts = (task.attempts ?? []).filter((a) => !ACTIVE_STATES.has(a.state) && !unusedReservation(a));
   const currentAttempt = attempts.at(-1) ?? null;
   const previousAttempt = attempts.length > 1 ? attempts.at(-2) : null;
 
@@ -417,7 +418,7 @@ export function assessProgress(board, task, candidate = {}) {
 }
 
 function linkedParties(board, task) {
-  const parties = [task];
+  const parties = [retrySubject(task)];
   if (task.assignment?.role === "implementation") {
     for (const other of board?.tasks ?? []) {
       if (other.assignment?.role === "review" && other.deps?.includes(task.id)) parties.push(other);

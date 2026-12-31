@@ -1,5 +1,6 @@
 import { capacityGate, startGate } from "./admission.mjs";
-import { protocol, seatsOf } from "./protocol.mjs";
+import { rotationContext, rotationGuidance, rotationRequest } from "./rotation.mjs";
+import { protocol, retrySubject, seatsOf } from "./protocol.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { assertLaunchBudget, budgetSummary } from "./budget.mjs";
 import { hostEpoch, overlaps, writeClaim } from "./claims.mjs";
@@ -77,8 +78,18 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
   check(!active(last), "Unresolved attempt: " + last?.state);
   check(!t.hold, "Fresh Gemini assessment required");
   check(!["accepted", "completed"].includes(t.state), "Already " + t.state);
+  if (last?.interruption && !last.reassigned) {
+    const context = rotationContext(s, t);
+    if (context) {
+      const reason = continuationGate(s, t);
+      check(!reason, "Before reassign-review: " + reason);
+      if (catalog) rotationRequest(s, { id: t.id, catalog, capacity });
+    }
+    throw Error(rotationGuidance(context));
+  }
   authorizeReservation(s, event);
-  const gate = evaluationGate(s, t);
+  const subject = retrySubject(t);
+  const gate = evaluationGate(s, subject);
   check(!gate, gate);
   check(!t.evaluation || t.evaluation.status === "complete", "Finish the queued evaluation first.");
   if (t.assignment.role === "evaluation") evaluationReady(s, t);
@@ -86,9 +97,9 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
     for (const id of t.deps)
       check(s.tasks.find((other) => other.id === id)?.state === "accepted", "Dependency pending: " + id);
   }
-  if (t.state === "blocked") {
+  if (subject.state === "blocked") {
     check(remainingCorrections(s, t) !== 0, "Correction limit reached");
-    check(!correctionScope(s, t, checkStatus(t) === "failed").blocked,
+    check(!correctionScope(s, subject, checkStatus(subject) === "failed").blocked,
       "Resolve disputed or deferred objections before another correction.");
   }
   if (protocol(s) && t.assignment.role !== "evaluation") {

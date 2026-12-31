@@ -2,7 +2,7 @@ import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check } from "./files.mjs";
 import { selectModel } from "./selection.mjs";
 import { reviewIdentity } from "./grok.mjs";
-import { approvedAssignments, distinctProviders, verifySettings } from "./proposal.mjs";
+import { approvedAssignments, approvedTask, distinctProviders, verifySettings } from "./proposal.mjs";
 import { continuationGate, consumeContinuationDecision, queueContinuationEvaluation } from "./evaluation.mjs";
 import { stated } from "./review-policy.mjs";
 import { protocol } from "./protocol.mjs";
@@ -37,25 +37,59 @@ export function confirmInterruption(s, t, a, e, waiting) {
   }
 }
 
+// Revalidate the roles against today's approval. A newer accepted result
+// needs its own pair and pins, never a replay of the old replacement.
+export function rotationContext(s, r) {
+  const a = r && last(r);
+  if (!protocol(s) || s.phase !== "open" || !verifySettings(s) || !a?.interruption || a.reassigned ||
+      !["failed", "cancelled"].includes(a.state) || r.assignment.role !== "review" ||
+      r.deps.length !== 1 || a.result || a.identityMismatch || a.question || a.cancellation) return;
+  const worker = s.tasks.find((t) => t.id === r.deps[0]);
+  const evaluator = s.tasks.find((t) => t.assignment.role === "evaluation" && t.deps[0] === r.id &&
+    approvedAssignments(s).some((v) => same(v, t.assignment)));
+  if (!evaluator || r.assignment.host !== evaluator.assignment.host || worker?.state !== "accepted" ||
+      worker.assignment.role !== "implementation" || worker.stale || worker.hold ||
+      [...worker.reviews, ...(worker.clarifications ?? [])].some((v) => v.reviewerAttempt === a.key) ||
+      !distinctProviders(worker.assignment, r.assignment, evaluator.assignment)) return;
+  try {
+    approvedTask(s, r);
+    approvedTask(s, worker);
+  } catch { return; }
+  const result = last(worker);
+  if (result?.state !== "completed" || result.commit !== worker.commit || result.identityMismatch ||
+      !Number.isSafeInteger(a.reviewedResult) || !Number.isSafeInteger(result.resultRev) ||
+      !worker.decisions.some((d) => d.attempt === result.key && d.commit === worker.commit &&
+        d.rev > result.resultRev)) return;
+  const unchanged = worker.commit === r.pins[worker.id] && result.resultRev === a.reviewedResult && !r.stale;
+  const superseding = result.resultRev > a.reviewedResult &&
+    worker.decisions.some((d) => d.commit === r.pins[worker.id] && d.rev > a.reviewedResult && d.rev < result.resultRev);
+  if (unchanged || superseding) return { worker, evaluator, superseding };
+}
+
+export function rotationGuidance(context) {
+  if (!context) return "Verify the approved review pair and accepted worker result before reassignment.";
+  return context.superseding
+    ? "Use rotation-request and reassign-review for a fresh review of the current accepted result."
+    : "Use rotation-request and reassign-review for this confirmed provider interruption.";
+}
+
 export function rotationRequest(s, { id, catalog, capacity }) {
   const r = s.tasks.find((t) => t.id === id);
-  const a = r && last(r);
-  const worker = s.tasks.find((t) => t.id === r?.deps[0]);
-  const evaluator = s.tasks.find((t) => t.assignment.role === "evaluation" && t.deps.includes(id) &&
-    approvedAssignments(s).some((v) => same(v, t.assignment)));
-  check(protocol(s) && s.phase === "open" && verifySettings(s) && a?.interruption && !a.reassigned &&
-    evaluator && !r.stale && ["failed", "cancelled"].includes(a.state) && worker?.state === "accepted" &&
-    worker.commit === r.pins[worker.id] && last(worker).resultRev === a.reviewedResult &&
-    a.proposal === s.proposal.key && r.assignment.host === evaluator.assignment.host &&
+  const context = rotationContext(s, r);
+  check(context &&
     Array.isArray(catalog?.providers) && (catalog.environmentId === r.assignment.host ||
       (r.assignment.host === s.environment && catalog.environmentId === undefined)),
     "No eligible confirmed review interruption on this approved result.");
+  const { worker, evaluator, superseding } = context;
+  const a = last(r);
   const blocked = continuationGate(s, r);
   check(!blocked, blocked);
   const original = r.replaces?.original ?? id;
-  const tried = s.tasks.filter((t) => t.id === original || t.replaces?.original === original)
-    .flatMap((t) => t.attempts.filter((v) => v.interruption).map((v) => reviewIdentity(v.driverKind)));
+  const interrupted = s.tasks.filter((t) => t.id === original || t.replaces?.original === original)
+    .flatMap((t) => t.attempts.filter((v) => v.interruption));
+  const tried = interrupted.map((v) => reviewIdentity(v.driverKind));
   const exclude = { ...s.exclude, providers: [...(s.exclude?.providers ?? []),
+    ...interrupted.map((v) => v.target.providerInstanceId),
     ...catalog.providers.filter((p) => tried.includes(reviewIdentity(p.driverKind)) ||
       capacity?.providers?.[p.providerInstanceId]?.pressure === "severe").map((p) => p.providerInstanceId)] };
   const inputs = { catalog, capacity, exclude, complexity: "high",
@@ -74,7 +108,8 @@ export function rotationRequest(s, { id, catalog, capacity }) {
   const evaluation = { ...evaluator.assignment, ...judge, id: "evaluation_" + suffix, deps: [replacement.id] };
   return { op: "reassign-review", id, attempt: a.key, proposal: s.proposal.key,
     session: s.history[0].at, project: s.project, lead: s.lead, environment: s.environment,
-    rev: s.revision, original, commit: worker.commit, assignments: [replacement, evaluation] };
+    rev: s.revision, original, commit: worker.commit, ...(superseding && { resultRev: last(worker).resultRev }),
+    assignments: [replacement, evaluation] };
 }
 
 export function reassignReview(s, { key, ...e }, resources) {
@@ -90,6 +125,6 @@ export function reassignReview(s, { key, ...e }, resources) {
     s.tasks.push({ id, title, deps, assignment, state: "planned", attempts: [], reviews: [],
       checks: [], decisions: [], pins: {}, corrections: 0, rejections: 0,
       ...(assignment.role === "review" && { replaces: { original: e.original, id: e.id, attempt: e.attempt,
-        commit: e.commit, key } }) });
+        commit: e.commit, ...(e.resultRev !== undefined && { resultRev: e.resultRev }), key } }) });
   }
 }

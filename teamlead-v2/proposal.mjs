@@ -406,11 +406,11 @@ export function authorizeReservation(s, e) {
   const last = t.attempts.at(-1);
   check(!last?.interruption, last?.reassigned ? "Review already reassigned." :
     "Use reassign-review for this confirmed provider interruption.");
-  if (t.replaces && !last) {
+  if (t.replaces && !t.attempts.some((v) => v.launch)) {
     const prior = s.tasks.find((v) => v.id === t.replaces.id)?.attempts.at(-1);
     const worker = s.tasks.find((v) => v.id === t.deps[0]);
     check(prior?.key === t.replaces.attempt && prior.reassigned === t.replaces.key &&
-      worker?.commit === t.replaces.commit && worker.attempts.at(-1)?.resultRev === prior.reviewedResult,
+      worker?.commit === t.replaces.commit && worker.attempts.at(-1)?.resultRev === (t.replaces.resultRev ?? prior.reviewedResult),
       "Replacement review evidence changed.");
   }
   if (!last) {
