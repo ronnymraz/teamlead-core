@@ -130,6 +130,10 @@ Use `node install.mjs /absolute/path/to/project` if you want a local skill witho
 
 ## Pick up a session
 
+Start with `tlv2 startup` in the lead thread. The command reports the checkout, session, approval state, limits and counts of unresolved runs. The recovery hook keeps private notes and task descriptions out of its prompt. The lead loads the operating procedure for the next step with `tlv2 guide TOPIC`. For example, `tlv2 guide plan` covers preparing a proposal. These examples use `tlv2` as shorthand for `node "$HOME/.agents/skills/teamlead-v2/tl.mjs"`.
+
+To inspect one decision or assignment, use `tlv2 show proposal` or `tlv2 show task ID`. For outstanding work use `tlv2 controls` and reconcile the identities with T3 before scheduling. Read a short piece of a long note with `tlv2 memory excerpt PATH`. Pass the returned offset as the last argument for the next piece and check the revision before combining them. Full board history and whole notes remain available through `tlv2 show` and `tlv2 memory read PATH`.
+
 Ask the lead for a handoff or a memory health check. You can also inspect both from the primary checkout without launching a worker.
 
     node "$HOME/.agents/skills/teamlead-v2/tl.mjs" handoff

@@ -44,7 +44,7 @@ export function globalInstall(source, mode) {
           ? text
               .replace(
                 "Resolve tl.mjs and EVENTS.md beside this SKILL.md. For a project Claude install replace .agents with .claude.",
-                "Use the absolute global helper below. Read EVENTS.md beside this skill.",
+                "Use the absolute global helper below. Load procedures with tlv2 guide as needed.",
               )
               .replace(
                 "node .agents/skills/teamlead-v2/tl.mjs",

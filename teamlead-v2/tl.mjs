@@ -1,3 +1,4 @@
+import { excerpt, guide, inspect, startup } from "./startup.mjs";
 import { configuredWorkflow } from "./workflow.mjs";
 import { budgetFields } from "./budget.mjs";
 import { land, landingRequest } from "./landing.mjs";
@@ -198,7 +199,16 @@ function run() {
     check(args.length === 2 && (sub === "review" || sub === "worker"), "Use brief review or brief worker");
     return sub === "review" ? reviewBrief() : workerBrief();
   }
+  if (cmd === "guide") {
+    check(args.length === 2, "Use guide TOPIC");
+    return guide(sub);
+  }
   const p = project();
+  if (cmd === "startup") {
+    check(args.length === 1, "Use startup [--session ID]");
+    check(thread || id, "Use sessions to verify the lead and specify --session ID outside T3.");
+    return startup(p, selectBoard(p.root, thread, id));
+  }
   if (cmd === "workflow") return configuredWorkflow(p.root);
   const verifyBase = (state) => {
     let git;
@@ -231,6 +241,10 @@ function run() {
     return retention(p, sub, input, thread);
   }
   if (cmd === "memory") {
+    if (sub === "excerpt") {
+      check(path && args.length <= 4, "Use memory excerpt PATH [OFFSET]");
+      return excerpt(memory(p, "read", path), expected);
+    }
     if (sub === "incident")
       return memoryCommand(p, path, JSON.parse(stdin() || "{}"), refreshSupervision);
     if (["brief", "lesson", "retire"].includes(sub))
@@ -297,10 +311,10 @@ function run() {
       const { snapshot, resources } = JSON.parse(stdin());
       return sessionReport(p, state, thread, undefined, { snapshot, resources });
     }
-    if (cmd === "show") return state ?? { root: p.root, revision: 0 };
+    if (cmd === "show") return inspect(state, args.slice(1)) ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
-      "Use workflow, sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
+      "Use startup, guide, workflow, sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
     );
   }
   const data = JSON.parse(sub ?? stdin());

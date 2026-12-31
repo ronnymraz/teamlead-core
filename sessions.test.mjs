@@ -1482,3 +1482,26 @@ test("CLI upgrade respects the old writer's cleared question without clearing a 
   assert.equal(get(alpha, "handoff").unfinished[0].question, "private question two");
   assert.equal(get(alpha, "controls").recovery.counts.waiting, 1);
 });
+
+test("startup flags unresolved claims without loading native IDs or other sessions", (t) => {
+  const { init, approve, send, get } = fixture(t);
+  init(alpha);
+  init(beta);
+  approve(alpha);
+  send(alpha, 3, "reserve", reserve);
+  const { clientRequestId } = send(alpha, 4, "launch", {
+    session: get(alpha, "startup").board.session, id: "work", attempt: "k3", proposal: "k1", catalog,
+  });
+  const before = get(alpha, "show");
+  const snapshot = get(alpha, "startup");
+  assert.equal(snapshot.unresolved, 1);
+  assert.equal(snapshot.recovery.unknown, 1);
+  assert.equal(snapshot.occupied, 2);
+  assert.equal(snapshot.proposal.status, "approved");
+  assert.match(snapshot.inspect, /controls/);
+  assert.ok(!JSON.stringify(snapshot).includes(clientRequestId));
+  assert.equal(get(beta, "startup").unresolved, 0);
+  assert.deepEqual(get(alpha, "show", "proposal").proposal, before.proposal);
+  assert.deepEqual(get(alpha, "show", "task", "work").task, before.tasks[0]);
+  assert.deepEqual(get(alpha, "show"), before);
+});

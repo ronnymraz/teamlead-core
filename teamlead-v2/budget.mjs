@@ -45,6 +45,7 @@ export function limitsDigest(s, { key, digest, limits }) {
 }
 
 export function occupancy(s) {
+  if (s.phase === "closed") return 0;
   return 1 + s.external + s.tasks.filter((t) => active(t.attempts.at(-1))).length;
 }
 

@@ -47,7 +47,7 @@ export function restore(s, thread, dir = here, options) {
       quote(join(dir, "SKILL.md")) +
       " and run node " +
       quote(join(dir, "tl.mjs")) +
-      " show and handoff before work.",
+      " startup before work. Use controls for unresolved native identities.",
     "Verify the current T3 environment, project and thread against the board. On any mismatch stop and report it.",
     "Reconcile saved reservations and native IDs with stock T3 first. Treat completion wakes as observations. Preserve the recorded proposal decision. Never redispatch an uncertain attempt or infer approval.",
     ...(pending.length
