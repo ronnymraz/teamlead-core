@@ -145,6 +145,15 @@ function sameAutomaticLesson(entry, item) {
     rule.value === item.value && same(rule.scope, item.scope) && same(rule.caseIds, item.caseIds);
 }
 
+// A proof withheld by the brief cannot suppress its replacement in the review queue.
+function currentProof(rule, proofs) {
+  return proofs.some((item) =>
+    item.id === rule.candidateId && !item.disputedBy.length &&
+    item.key === rule.key && item.value === rule.value && item.evidence === rule.evidence &&
+    same(item.scope, rule.scope) && same(item.caseIds, rule.caseIds),
+  );
+}
+
 function candidates(p, input, rows, refresh = false) {
   fields(input, ["projectCaseIds"]);
   const notes = lessonNotes(p);
@@ -161,15 +170,22 @@ function candidates(p, input, rows, refresh = false) {
       return false;
     }
   });
+  const replacements = new Map();
   const open = derived.filter((item) => {
     // The same words under another key are a different rule. They answer neither this
     // candidate nor one that contradicts it.
     const states = (rule) =>
       rule.key === item.key && rule.value === item.value && covers(rule, item);
-    const published = verified.some((entry) =>
-      states(entry.rule) && !(refresh && sameAutomaticLesson(entry, item) &&
-        entry.rule.candidateId !== item.id),
-    );
+    const published = verified.some((entry) => {
+      const { rule, path, line } = entry;
+      if (!states(rule)) return false;
+      if (!rule.candidateId || currentProof(rule, derived)) return true;
+      // A new case or a narrower path needs human confirmation. Keep automatic
+      // refresh limited to the original scope and checks, never a related rule.
+      const related = item.incidents.some((id) => evidenceFor(id) === rule.evidence);
+      if (related && path === automaticTopic) replacements.set(item.id, { path, line });
+      return refresh && (!related || !sameAutomaticLesson(entry, item));
+    });
     // Only an occurrence recorded after the retired evidence can reopen a rule. One
     // published from another source has no recorded order, so it stays retired. A missing
     // or unrelated incident leaves the order unknown, so the candidate returns for review.
@@ -201,7 +217,11 @@ function candidates(p, input, rows, refresh = false) {
         .map(({ path, line }) => ({ path, line })),
       ...disputedBy.map((incident) => ({ incident })),
     ];
-    return { ...item, status: conflicts.length ? "conflicting" : "needs-review", conflicts };
+    const replaces = replacements.get(item.id);
+    return {
+      ...item, status: conflicts.length ? "conflicting" : "needs-review", conflicts,
+      ...(replaces && { replaces }),
+    };
   });
   return {
     advisoryOnly: true,
@@ -220,6 +240,8 @@ function promote(p, input) {
   check(item, "Unknown or changed candidate. List candidates and review again.");
   check(!item.conflicts.length, "Conflicting candidate. Review the incidents or the prior lesson.");
   const { key, value, scope, evidence, caseIds } = item;
+  if (item.replaces)
+    check(input.path === item.replaces.path, "Review and refresh the original automatic topic");
   return publish(p, "lesson", {
     path: input.path,
     revision: input.revision,
@@ -229,7 +251,7 @@ function promote(p, input) {
     evidence,
     caseIds,
     verifiedBy: input.reviewer,
-  });
+  }, item.replaces ? item.id : undefined, item.replaces);
 }
 
 // Caller holds the project lock. Only a reviewed, resolved incident with an explicit
@@ -384,7 +406,7 @@ function sameDirectory(path, root) {
 }
 
 const marker = (rule) => "<!-- tl:lesson " + JSON.stringify(rule) + " -->";
-function publish(p, action, { path, revision, ...data }, candidateId) {
+function publish(p, action, { path, revision, ...data }, candidateId, replaces) {
   check(
     (action === "retire" && path === "MEMORY.md") ||
       (typeof path === "string" && /^topics\/[\w. -]+\.md$/.test(path)),
@@ -436,7 +458,10 @@ function publish(p, action, { path, revision, ...data }, candidateId) {
     ),
     "Conflicting lesson. Review the prior rule or narrow the scope.",
   );
-  const previous = candidateId && active.find((entry) => sameAutomaticLesson(entry, rule));
+  const previous = candidateId && active.find((entry) => replaces
+    ? entry.path === path && entry.line === replaces.line && entry.rule.candidateId
+    : sameAutomaticLesson(entry, rule));
+  if (replaces) check(previous, "Re-read the current automatic lesson");
   let next;
   if (previous) {
     const lines = current.split("\n");
@@ -510,18 +535,7 @@ function brief(p, { projectCaseIds, ...query }, rows) {
       // Never silently continue advising an automatic rule after contradictory
       // evidence, a reopened case, or a change to the reviewed record.
       proofs ??= lessonCandidates(rows, attemptResolver(p)).candidates;
-      if (
-        !proofs.some(
-          (item) =>
-            item.id === rule.candidateId &&
-            !item.disputedBy.length &&
-            item.key === rule.key &&
-            item.value === rule.value &&
-            item.evidence === rule.evidence &&
-            same(item.scope, rule.scope) &&
-            same(item.caseIds, rule.caseIds),
-        )
-      ) {
+      if (!currentProof(rule, proofs)) {
         withheld.push({ id: path + "#" + line, reason: "changed evidence", caseIds: rule.caseIds });
         continue;
       }
