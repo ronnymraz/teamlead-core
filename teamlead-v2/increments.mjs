@@ -20,22 +20,32 @@ const binding = (t) => ({
 export function verifiedPrResult(board, task, snapshot) {
   const pr = task.increment?.pr;
   const { integration, destination, transfer } = snapshot;
-  if (!["pr-open", "merged"].includes(pr?.status) ||
-      destination?.containsIntegration !== true || destination.branch !== task.assignment.branch ||
-      (pr.status === "merged" && (pr.integrationCommit !== integration.commit ||
-        pr.destinationRepo !== destination.repo))) return false;
+  if (destination?.containsIntegration !== true || destination.branch !== task.assignment.branch)
+    return false;
   const members = units(board).find((group) => group.includes(task));
-  if (!members || !same(members.map(binding), pr.members) ||
-      !members.every((member) => same(member.increment?.pr, pr) &&
-        integrationStatus(board, member.id).ready)) return false;
+  if (!members) return false;
+  if (pr) {
+    if (!["pr-open", "merged"].includes(pr.status) ||
+        !same(members.map(binding), pr.members) ||
+        (pr.status === "merged" && (pr.integrationCommit !== integration.commit ||
+          pr.destinationRepo !== destination.repo))) return false;
+  } else {
+    // An owner merge needs a published capture before adopt-merged can record
+    // host proof. Without a recorded PR only the single worker head is known.
+    if (task.assignment.deliveryGroup || members.length !== 1 ||
+        workflowOf(task.assignment) !== "pull-request") return false;
+  }
+  if (!members.every((member) => same(member.increment?.pr, pr) &&
+      integrationStatus(board, member.id).ready)) return false;
   // A synthetic group head may have extra edits. It still needs its own review.
-  const head = members.find((member) => member.commit === pr.prHead);
+  const prHead = pr ? pr.prHead : task.commit;
+  const head = members.find((member) => member.commit === prHead);
   if (!head || !integrationStatus(board, head.id).review) return false;
   if (transfer) return ["squash", "rebase"].includes(transfer.kind) &&
     transfer.matches === true && transfer.commit === integration.commit &&
-    transfer.base === task.assignment.base && (transfer.groupHead ?? task.commit) === pr.prHead;
+    transfer.base === task.assignment.base && (transfer.groupHead ?? task.commit) === prHead;
   return integration.containsWorker === true &&
-    cleanPrMerge(integration, task.assignment.base, pr.prHead);
+    cleanPrMerge(integration, task.assignment.base, prHead);
 }
 
 function approvedProposal(board) {

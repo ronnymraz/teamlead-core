@@ -41,7 +41,7 @@ const fix = (baseline, remedy = "Read both rows") => ({
   reproduction: "second row missing", control: "one row works",
 });
 
-function team({ limit, leadIntegration, effort, upstream, pr } = {}) {
+function team({ limit, leadIntegration, effort, upstream, pr, deliveryGroup } = {}) {
   let board = start({ ...binding, goal: "verify export", limit });
   let head = first;
   const env = {
@@ -64,6 +64,7 @@ function team({ limit, leadIntegration, effort, upstream, pr } = {}) {
   const assignments = structuredClone([leadIntegration ? { ...author, leadIntegration } : author, review, evaluation]);
   if (pr) {
     assignments[0].reviewWorkflow = "pull-request";
+    if (deliveryGroup) assignments[0].deliveryGroup = deliveryGroup;
     assignments[0].writePaths = ["export"];
     env.destination = () => ({ head: base, branch: "main" });
   }
@@ -412,4 +413,49 @@ test("only a verified transfer of the reviewed head on the published PR can skip
   ]) assert.throws(() => capture({ ...snapshot, ...patch }), /lead integration/);
   capture(snapshot);
   assert.equal(f.get("W").delivery.snapshot.integration.commit, commit);
+});
+
+test("a reviewed owner merge can be observed before adoption without giving PR authority", () => {
+  const commit = "c".repeat(40);
+  const head = "d".repeat(40);
+  const snapshot = {
+    commit: first, capturedAt: new Date().toISOString(),
+    worker: { repo: "/worker", commit: first, head: first },
+    integration: { repo: "/fixture", branch: "main", commit, head },
+    destination: { repo: "/published", branch: "main", head, containsIntegration: true },
+    transfer: { kind: "squash", base, commit, expectedHead: base, tree: first, actualTree: first, matches: true },
+  };
+  const capture = (f, patch = {}) => {
+    f.env.captureDelivery = () => ({ ...snapshot, ...patch });
+    f.send("delivery", f.exact());
+  };
+  for (const options of [{}, { pr: true, deliveryGroup: "group" }]) {
+    const f = team(options);
+    f.judge();
+    f.evaluate([]);
+    assert.throws(() => capture(f), /lead integration/);
+  }
+  const f = team({ pr: true });
+  f.judge();
+  assert.throws(() => capture(f), /evaluat/i);
+  f.evaluate([]);
+  f.env.destination = () => ({ head, branch: "main" });
+  for (const patch of [
+    { destination: null },
+    { destination: { ...snapshot.destination, branch: "other" } },
+    { destination: { ...snapshot.destination, containsIntegration: false } },
+    { transfer: { ...snapshot.transfer, base: head } },
+    { transfer: { ...snapshot.transfer, matches: false, actualTree: head } },
+    { transfer: { ...snapshot.transfer, groupHead: base } },
+  ]) assert.throws(() => capture(f, patch), /lead integration/);
+  capture(f);
+  assert.equal(f.get("W").increment?.pr, undefined);
+  const adopt = (prHead) => f.send("increment", {
+    ...f.exact(), proposal: f.board.proposal.key, proposalDigest: f.board.proposal.digest,
+    status: "adopt-merged", expectedBranch: "main", expectedHead: head, integrationCommit: commit,
+    prHead, prUrl: "https://forge.example.invalid/test/pull/1", proof: "verified host merge",
+  });
+  assert.throws(() => adopt(base), /existing merged PR/);
+  adopt(first);
+  assert.equal(f.get("W").increment.pr.status, "merged");
 });
