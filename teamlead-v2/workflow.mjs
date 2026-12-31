@@ -28,3 +28,13 @@ export function workflowOf(assignment) {
   const mode = assignment?.reviewWorkflow;
   return workflows.includes(mode) ? mode : "teamlead";
 }
+
+export function reviewPlan(assignment) {
+  const workflow = workflowOf(assignment);
+  const next = {
+    project: "Project reviewers and checks at the project's required stage",
+    "pull-request": "Project reviewers on the authorized PR before merge",
+    teamlead: "Independent reviewer after local acceptance, then third-provider evaluation before integration",
+  };
+  return { workflow, source: assignment.reviewSource ?? "historical approval", next: next[workflow] };
+}

@@ -3,7 +3,7 @@ import { captureLearning, startupMemory } from "./learning.mjs";
 import { planIncrements, refreshIncrements } from "./increments.mjs";
 import { retirementRequest, runRetirement } from "./retire-command.mjs";
 import { excerpt, guide, inspect, startup } from "./startup.mjs";
-import { configuredWorkflow } from "./workflow.mjs";
+import { configuredWorkflow, reviewPlan } from "./workflow.mjs";
 import { budgetFields } from "./budget.mjs";
 import { land, landingRequest } from "./landing.mjs";
 import { refreshSupervision, incidentSession, recoveryOptions } from "./supervision.mjs";
@@ -16,7 +16,7 @@ import { isDeepStrictEqual } from "node:util";
 import { git as localGit, independentReview, integrationStatus, preflight } from "./integration.mjs";
 import { controlStatus, recoveryPlan } from "./controls.mjs";
 import { hostStatus, updateHost } from "./claims.mjs";
-import { reviewBrief, workerBrief } from "./review-brief.mjs";
+import { evaluationBrief, reviewBrief, workerBrief } from "./review-brief.mjs";
 import { triageReview } from "./review-policy.mjs";
 import { selectCases } from "./cases.mjs";
 import { assertAvailable } from "./selection.mjs";
@@ -82,7 +82,8 @@ function board(s) {
           " " +
           JSON.stringify(item.target.options ?? {}),
         item.why,
-        ...(item.reviewWorkflow ? ["Review workflow: " + item.reviewWorkflow] : []),
+        ...(item.reviewWorkflow ? ["Review workflow: " + item.reviewWorkflow + " (" + reviewPlan(item).source + ")",
+          reviewPlan(item).next] : []),
         "Scope: " + item.scope,
         ...(item.writePaths ? ["Write paths: " + item.writePaths.join(", ")] : []),
         "Checks: " + item.checks,
@@ -103,6 +104,7 @@ function board(s) {
         " | rejections " +
         t.rejections,
     );
+    if (t.evaluation) out.push("Evaluation: " + t.evaluation.status + " for " + t.evaluation.review);
     if (a)
       out.push(
         a.key +
@@ -206,8 +208,8 @@ function run() {
     return triageReview(JSON.parse(stdin()));
   }
   if (cmd === "brief") {
-    check(args.length === 2 && (sub === "review" || sub === "worker"), "Use brief review or brief worker");
-    return sub === "review" ? reviewBrief() : workerBrief();
+    check(args.length === 2 && ["review", "evaluation", "worker"].includes(sub), "Use brief review, brief evaluation or brief worker");
+    return sub === "review" ? reviewBrief() : sub === "evaluation" ? evaluationBrief() : workerBrief();
   }
   if (cmd === "guide") {
     check(args.length === 2, "Use guide TOPIC");
@@ -244,7 +246,7 @@ function run() {
   const verifyBase = (state) => {
     let git;
     return (assignment) => {
-      if (assignment.host !== state.environment || assignment.role === "review") return;
+      if (assignment.host !== state.environment || assignment.role !== "implementation") return;
       git ??= checkout(p.root);
       check(
         fs.existsSync(assignment.repository) &&
@@ -395,7 +397,7 @@ function run() {
       events.length === 1 || !events.some((e) => e.op === "approve-landing"),
       "Record local landing approval separately",
     );
-    const solo = events.some((e) => ["increment", "approve-retirement"].includes(e.op));
+    const solo = events.some((e) => ["increment", "approve-retirement", "integration-result"].includes(e.op));
     check(!events.some((e) => e.op === "retirement-observation"), "Use retirement verify");
     check(!solo || (events.length === 1 && thread && thread === events[0].lead),
       "Record a single delivery or retirement decision in the owning lead thread");
@@ -450,11 +452,12 @@ function run() {
       const changed = apply(s, e, {
         catalog,
         destination,
-        defaultWorkflow: () => (workflow ??= configuredWorkflow(p.root).reviewWorkflow),
+        defaultWorkflow: () => (workflow ??= configuredWorkflow(p.root)),
         captureDelivery: (input) => captureDelivery({ ...input, primaryRepo: p.root }),
         verifyBase: verifyBase(s),
       });
-      if (changed && ["accept", "delivery", "change", "check", "review", "resolve", "assess"].includes(e.op))
+      if (changed && (["accept", "delivery", "change", "check", "review", "resolve", "assess"].includes(e.op) ||
+          (e.op === "reconcile" && s.tasks.find((t) => t.id === e.id)?.assignment?.role === "evaluation")))
         refreshDelivery = true;
     }
     // Side effects stay outside the replayable reducer. Never require a clean Git

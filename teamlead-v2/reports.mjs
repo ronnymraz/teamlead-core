@@ -60,7 +60,7 @@ export function healthReport(project) {
 
 export function verifyDispatchBase(project, board, git) {
   return (assignment) => {
-    if (assignment.host !== board.environment || assignment.role === "review") return;
+    if (assignment.host !== board.environment || assignment.role !== "implementation") return;
     git ??= checkout(project.root);
     check(
       existsSync(assignment.repository) &&

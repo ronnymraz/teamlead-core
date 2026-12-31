@@ -202,13 +202,14 @@ test("reviews prefer another provider over history, by driver rather than accoun
   assert.equal(pick(wide).alternatives[0].target.model, "auto");
   assert.match(
     pick({ ...review, preferred: { providerInstanceId: "claude-work" } }).why,
-    /Same provider .* because of the explicit choice/,
+    /not independent/,
   );
   const alone = pick({ ...review, catalog: catalog(claude(), second) });
-  assert.match(alone.why, /Same provider .* No different one is available/);
-  assert.match(pick({ ...review, implementationProvider: null }).why, /was not given/);
+  assert.equal(alone.target, null);
+  assert.match(alone.why, /No independent reviewer/);
+  assert.match(pick({ ...review, implementationProvider: null }).why, /cannot confirm/);
   const unknown = catalog(claude(), codex({ driverKind: undefined }));
-  assert.match(pick({ ...review, catalog: unknown }).why, /cannot confirm/);
+  assert.match(pick({ ...review, catalog: unknown }).why, /No independent reviewer/);
 });
 
 test("capacity excludes full providers, demotes low ones and queues without a slot", () => {
@@ -778,6 +779,8 @@ function team(
   execFileSync("git", ["init", "-q"], { cwd: root });
   const binding = { environment: "local", project: "repo", lead };
   const state = start({ ...binding, goal: "goal" });
+  // Historical two-provider outcomes remain valid ranking evidence.
+  delete state.evaluationPolicy;
   const send = (op, fields = {}) =>
     apply(
       state,

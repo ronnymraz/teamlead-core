@@ -451,7 +451,7 @@ test("corrected results can be observed on the original PR without issuing new a
 });
 
 test("old boards retain independent review requirements and current proposals remain pinned", () => {
-  const f = fixture([{ id: "A", reviewWorkflow: "teamlead" }, { id: "B" }]);
+  const f = fixture([{ id: "A" }, { id: "B" }]);
   f.complete("A", commit);
   f.complete("B", other);
   delete f.board.tasks[0].assignment.reviewWorkflow;

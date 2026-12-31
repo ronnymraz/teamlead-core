@@ -57,6 +57,8 @@ function send(s, op, fields) {
 
 function board(lead, items = [{}], settings = {}) {
   const s = start({ lead, environment: "local", project: "repo", goal: "test", ...settings });
+  // Older approvals with an assessment hold still obey their explicit ceiling.
+  if (settings.limit === 0) delete s.evaluationPolicy;
   send(s, "init");
   const tasks = items.map((item, i) => ({
     id: "t" + i,

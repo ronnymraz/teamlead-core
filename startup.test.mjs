@@ -43,8 +43,12 @@ test("startup scopes recovery to the lead, omits history and keeps holds visible
     ...binding, rev, key: "e" + rev, op, ...data,
   }));
   assert.equal(get("startup").board, null);
+  assert.equal(get("startup").correctionLimit, "unlimited");
+  assert.deepEqual(get("startup").workflow, { reviewWorkflow: "project", source: "default" });
   send(0, "init", { goal: "private goal" });
   const session = get("startup").board.session;
+  assert.equal(get("startup").correctionLimit, "unlimited");
+  assert.deepEqual(get("startup").evaluations, { pending: 0, unavailable: 0 });
   send(1, "note", { session, reason: "private note " + "x".repeat(32000) });
   send(2, "halt", { session, reason: "owner requested halt" });
   const raw = call("me", "startup");
@@ -60,6 +64,8 @@ test("startup scopes recovery to the lead, omits history and keeps holds visible
   assert.equal(send(3, "close", { session, reason: "owner requested closure" }).occupied, 0);
   assert.equal(get("startup").occupied, 0);
   assert.match(call("me", "board"), /closed .+ occupied 0\//);
+  send(0, "init", { session, goal: "new work", key: "new" });
+  assert.equal(get("startup").correctionLimit, "unlimited");
 });
 
 test("a single long line stays bounded and excerpts preserve exact Unicode text", () => {

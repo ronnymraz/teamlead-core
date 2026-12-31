@@ -100,6 +100,7 @@ function snapshot(s, now) {
   let launchesReserved = 0;
   for (const task of s.tasks) {
     for (const a of task.attempts) {
+      if (task.assignment?.leadIntegration && a.lead === s.lead && !a.launch) continue;
       if (a.launch) {
         check(claims.get(a.launch) === a.key, "Missing launch claim");
         claims.delete(a.launch);

@@ -1,3 +1,5 @@
+import { configuredWorkflow } from "./workflow.mjs";
+import { evaluationCounts } from "./evaluation.mjs";
 import { readFileSync } from "node:fs";
 import { budgetFields, occupancy } from "./budget.mjs";
 import { controlStatus } from "./controls.mjs";
@@ -10,10 +12,10 @@ export const topics = {
   plan: ["Session identity", "Follow the owner's workflow", "Choose the review workflow",
     "Propose the team", "Proposal events", "Continue approved work"],
   dispatch: ["Dispatch events", "Run independent work in parallel", "Launch procedure", "Worker progress"],
-  recovery: ["Session identity", "Questions and controls", "Worker progress", "Evidence and permissions"],
+  recovery: ["Session identity", "Evaluate every review", "Questions and controls", "Worker progress", "Evidence and permissions"],
   remote: ["Remote assignments", "Linked hosts and Grok Build"],
-  review: ["Independent review and integration", "Review standard", "Review verdicts", "Status"],
-  correction: ["Evidence and permissions", "Decide whether another correction is worthwhile",
+  review: ["Independent review and integration", "Evaluate every review", "Review standard", "Review verdicts", "Status"],
+  correction: ["Evidence and permissions", "Evaluate every review", "Decide whether another correction is worthwhile",
     "Review priorities", "Correction procedure", "Corrections"],
   memory: ["Project learning", "Memory edits", "Session reports"],
   delivery: ["Evidence and permissions", "Integration procedure", "Integration checks",
@@ -47,7 +49,7 @@ function identity(state) {
 // notes here. A compact signal tells the lead when to inspect the full controls.
 export function startup(p, state) {
   const git = checkout(p.root);
-  if (!state) return { git, board: null };
+  if (!state) return { git, board: null, correctionLimit: "unlimited", workflow: configuredWorkflow(p.root) };
   const { proposal, tasks, cap } = state;
   const { pending, recovery } = controlStatus(state, recoveryOptions(p, state));
   const unresolved = pending.length;
@@ -60,6 +62,7 @@ export function startup(p, state) {
     cap,
     correctionLimit: state.teamLimit ?? state.limit,
     ...budgetFields(state, Date.now()),
+    ...(state.evaluationPolicy && { evaluations: evaluationCounts(state) }),
     unresolved,
     recovery: recovery.counts,
     ...(unresolved ? { inspect: "Run tlv2 controls and reconcile before scheduling." } : {}),

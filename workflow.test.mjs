@@ -48,6 +48,7 @@ test("an existing PR reviewer can review after opening the PR without a TeamLead
   const event = propose();
   const plan = cli("show").proposal;
   assert.equal(plan.tasks[0].reviewWorkflow, "pull-request");
+  assert.equal(plan.tasks[0].reviewSource, "local");
   git("config", "--local", "teamlead.reviewWorkflow", "teamlead");
   cli("event", JSON.stringify(event));
   const session = cli("show").history[0].at;
@@ -76,21 +77,31 @@ test("an existing PR reviewer can review after opening the PR without a TeamLead
   assert.throws(() => propose("project"), /Cannot replace started task/);
   propose();
   assert.equal(cli("show").proposal.tasks[0].reviewWorkflow, "pull-request");
+  assert.equal(cli("show").proposal.tasks[0].reviewSource, "local");
 });
 
 test("project process is the default, user and project choices can be overridden for one proposal", (t) => {
   const { cli, git, propose } = fixture(t);
+  assert.equal(cli("startup").correctionLimit, "unlimited");
   assert.equal(cli("workflow").reviewWorkflow, "project");
   git("config", "--global", "teamlead.reviewWorkflow", "pull-request");
   assert.equal(cli("workflow").source, "global");
   propose();
   assert.equal(cli("show").proposal.tasks[0].reviewWorkflow, "pull-request");
+  assert.equal(cli("show").proposal.tasks[0].reviewSource, "global");
   git("config", "--local", "teamlead.reviewWorkflow", "teamlead");
-  propose();
-  assert.equal(cli("show").proposal.tasks[0].reviewWorkflow, "teamlead");
+  assert.throws(() => propose(), /independent review/);
   propose("project");
+  assert.equal(cli("show").proposal.tasks[0].reviewSource, "owner");
   assert.equal(cli("show").proposal.tasks[0].reviewWorkflow, "project");
   assert.throws(() => propose("mistyped"), /reviewWorkflow/);
   git("config", "--local", "teamlead.reviewWorkflow", "invalid");
   assert.throws(() => propose(), /reviewWorkflow/);
+});
+
+
+test("TeamLead cannot dispatch without a planned independent reviewer", (t) => {
+  const { git, propose } = fixture(t);
+  git("config", "--local", "teamlead.reviewWorkflow", "teamlead");
+  assert.throws(() => propose(), /independent review/);
 });
