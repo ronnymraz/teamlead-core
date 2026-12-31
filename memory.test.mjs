@@ -869,6 +869,11 @@ test("the CLI derives reviewable lessons and model history from a completed assi
       },
     ],
   };
+  const third = { providerInstanceId: "third", model: "evaluator", options: {} };
+  catalog.providers.push({
+    providerInstanceId: third.providerInstanceId, driverKind: "third",
+    canRunChildTask: true, models: [{ id: third.model, options: [] }],
+  });
   const second = { providerInstanceId: "second", model: "critic", options: {} };
   const binding = { environment: "one", project: p.root, lead: "alpha" };
   let rev = 0;
@@ -906,6 +911,11 @@ test("the CLI derives reviewable lessons and model history from a completed assi
         target: second,
         why: "fit",
         deps: ["export"],
+      },
+      {
+        id: "assessment", title: "Evaluate", role: "evaluation", scope: "src/export",
+        checks: "confirm report", base, repository: p.root, branch: git("branch", "--show-current"),
+        target: third, why: "independent", deps: ["verdict"],
       },
     ],
   });
@@ -996,6 +1006,20 @@ test("the CLI derives reviewable lessons and model history from a completed assi
     proof: "private proof",
     reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
   });
+  const { review, reviewerAttempt, evidenceDigest } = run(["show"]).tasks[1].evaluation;
+  const evaluation = { id: "assessment", attempt: "weigh" };
+  event("reserve", { key: evaluation.attempt, id: evaluation.id, base, proposal: "propose",
+    target: third, catalog, strategy: "inspect", why: "independent" });
+  const claim = event("launch", { key: "launch-assessment", ...evaluation, proposal: "propose", catalog });
+  event("reconcile", {
+    key: "reconcile-assessment", ...evaluation, source: "wake", clientRequestId: claim.clientRequestId,
+    native: { taskId: "task-3", childThreadId: "child-3", childRunId: "run-3",
+      status: "completed", workState: "result_available", hasPendingChildRuns: false },
+    commit: base, executedModel: third.model,
+    result: JSON.stringify({ review, reviewerAttempt, evidenceDigest, commit: base,
+      priorities: [], proof: "inspected the reported evidence" }),
+  });
+  assert.equal(run(["show"]).tasks[1].evaluation.status, "complete");
   assert.equal(reason(), undefined);
   const row = run(["memory", "incident", "record"], incident);
   run(["memory", "incident", "record"], { ...incident, sourceEvent: "reminder" });
@@ -1021,6 +1045,7 @@ test("the CLI derives reviewable lessons and model history from a completed assi
   assert.deepEqual(unlinkedIncidents, []);
   assert.deepEqual(excluded, [
     { session: incidentSession, task: "verdict", reason: "no independent check of this role" },
+    { session: incidentSession, task: "assessment", reason: "no independent check of this role" },
   ]);
   assert.doesNotMatch(JSON.stringify(history), /private|child-1|alpha/);
   const selected = run(["select"], {
