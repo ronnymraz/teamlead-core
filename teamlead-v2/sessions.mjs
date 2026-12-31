@@ -2,7 +2,7 @@ import { retainedBoard } from "./retention.mjs";
 import fs from "node:fs";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
-import { active } from "./controls.mjs";
+import { active, cancel, checkRevision, reconcile, requestId } from "./controls.mjs";
 import { atomic, hash, read, requireThat as check, safe } from "./files.mjs";
 import { apply } from "./policy.mjs";
 
@@ -153,7 +153,6 @@ const runs = (a) => [a, ...(a.followups ?? [])];
 // Versions before launch claims recorded results with observe, and could repeat a task
 // ID for a follow-up. The current rules refuse those events, so apply what they recorded.
 function replayEarlier(a, e) {
-  if (a.launch) return; // A claimed launch is only settled by the current rules.
   if (e.op === "observe") {
     for (const name of ["taskId", "runId", "childThreadId", "remoteChild"]) a[name] ??= e[name];
     if (e.followup) {
@@ -176,16 +175,21 @@ function replayEarlier(a, e) {
   a.state = status === "interrupted" ? "cancelled" : status;
 }
 
-// Rebuild every attempt from the append-only history. Observations and results run through
-// the policy that recorded them, so a change to those rules also changes this replay.
-// Each attempt is replayed alone, with only its own events.
+// Replay native work one attempt at a time. A terminal run is independent of
+// board-wide decisions such as whether to rotate a reviewer or queue an evaluation.
 export function recordedAttempts(board) {
   const { version, environment, project, lead } = board;
   const proposals = new Map();
   const rows = new Map();
-  for (const entry of board.history) {
+  const seen = new Set();
+  let phase = "open";
+  for (const [revision, entry] of board.history.entries()) {
     const { key } = entry;
     const e = JSON.parse(entry.payload);
+    check(typeof key === "string" && key.trim() && !seen.has(key), "Invalid or duplicate event key");
+    seen.add(key);
+    if (e.op === "halt" || (e.op === "pause" && phase !== "halt")) phase = e.op;
+    if (e.op === "resume") phase = "open";
     if (e.op === "propose") proposals.set(key, e.tasks);
     if (e.op === "reassign-review" && proposals.has(e.proposal))
       proposals.get(e.proposal).push(...e.assignments);
@@ -199,28 +203,46 @@ export function recordedAttempts(board) {
       rows.set(key, { id: e.id, proposal: e.proposal, approved, state });
       continue;
     }
+    if (!["launch", "observe", "cancel", "reconcile"].includes(e.op)) continue;
     const row = rows.get(e.attempt);
-    if (!row) continue;
+    check(
+      row && row.id === e.id && e.key === key && e.lead === lead &&
+        e.project === project && e.environment === environment,
+      "Attempt history mismatch",
+    );
     const { state } = row;
     const [task] = state.tasks;
     const [attempt] = task.attempts;
+    state.phase = phase;
+    state.revision = revision;
+    checkRevision(state, e);
     if (e.op === "launch") {
-      attempt.launch ??= key;
+      check(phase === "open" && !attempt.launch && attempt.state === "reserved", "Invalid launch history");
+      attempt.launch = key;
+      // Older writers derived request IDs differently. Bind once to the recorded
+      // claim, never to each incoming observation or result.
+      const saved = board.tasks.find((t) => t.id === e.id)?.attempts.find((a) => a.key === e.attempt);
+      attempt.clientRequestId = e.clientRequestId ?? saved?.clientRequestId ?? requestId(state, attempt.key);
       attempt.state = "unknown";
-    } else if (e.op === "observe" || e.op === "reconcile") {
-      // The request was compared with its launch when this event was recorded.
-      if (attempt.launch && e.clientRequestId) attempt.clientRequestId = e.clientRequestId;
-      const before = structuredClone(task);
-      state.revision = e.rev;
+    } else if (e.op === "cancel") {
+      cancel(state, attempt, e);
+    } else {
+      // A claimed launch must always pass the current native checks.
+      const before = !attempt.launch && structuredClone(task);
       try {
-        apply(state, e);
-        state.history.pop(); // Keep the original time of the event.
-      } catch {
+        if (e.op === "reconcile") {
+          reconcile(state, task, attempt, e);
+        } else {
+          apply(state, e);
+          state.history.pop(); // Keep the original time of the event.
+        }
+      } catch (error) {
+        if (!before) throw error;
         state.tasks = [before];
         replayEarlier(before.attempts[0], e);
       }
       row.native = e.op === "reconcile";
-    } else continue;
+    }
     state.history.push(entry);
   }
   return Array.from(rows.values(), ({ id, proposal, approved, native, state }) => ({
@@ -306,8 +328,20 @@ function consistentTasks(board) {
 
 function settled(board) {
   try {
-    const saved = board.tasks.map((t) => t.attempts.at(-1));
-    return ![...saved, ...recordedAttempts(board).map((row) => row.attempt)].some(active);
+    const claims = new Map();
+    for (const row of recordedAttempts(board)) {
+      if (active(row.attempt)) return false;
+      if (row.attempt.launch) claims.set(row.attempt.key, row);
+    }
+    for (const t of board.tasks)
+      for (const a of t.attempts) {
+        if (active(a)) return false;
+        if (!a.launch) continue;
+        const row = claims.get(a.key);
+        if (row?.id !== t.id || !agrees(row, a)) return false;
+        claims.delete(a.key);
+      }
+    return !claims.size;
   } catch {
     return false;
   }

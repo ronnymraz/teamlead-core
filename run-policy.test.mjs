@@ -248,6 +248,7 @@ test("confirmed interrupted review rotates once, retaining scope, identity and d
   f.review([], {}, reviewer.id, evaluator.id);
   assert.equal(f.call(["integration", "W"]).ready, true);
   f.call(["rotation-request"], { id: reviewer.id, catalog }, /No eligible/);
+  closeAndRestart(f);
 });
 
 test("real multi-root worktrees enforce all writer paths after setup and on HEAD changes", (t) => {
@@ -640,6 +641,71 @@ for (const withdraw of [true, false])
   });
 
 const outage = { kind: "outage", verdict: false, safeToReassign: true, proof: "outage before any verdict" };
+
+function closeAndRestart(f) {
+  const before = f.show();
+  f.send("close", { reason: "done" });
+  const closed = f.show();
+  assert.equal(closed.phase, "closed");
+  assert.deepEqual(closed.history.slice(0, -1), before.history);
+  const { environment, project, lead } = closed;
+  f.call(["event"], { environment, project, lead, rev: 0, op: "init", key: "next", goal: "next" });
+  const session = closed.history[0].at;
+  assert.equal(f.show().previousSession, session);
+  const archive = join(f.repo, ".teamlead/v2/history", session.replaceAll(":", "-") + ".json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(archive)), closed);
+}
+
+for (const [kind, halt] of [["outage", false], ["refusal", true], ["provider-error", true], ["safety-flag", false]])
+  test("settled review interruption allows close and same-lead restart - " + kind, (t) => {
+    const f = fixture(t);
+    f.approve(); f.run("W", f.base); f.accept();
+    f.reserve("R"); f.launch("R");
+    f.send("close", { reason: "still live" }, /Reconcile live/);
+    const interruption = { ...outage, kind, proof: kind + " before verdict" };
+    f.finish("R", null, null, halt ? "interrupted" : "failed", { interruption });
+    if (halt) f.send("halt", { reason: "owner stopped" });
+    assert.equal(f.last("R").interruption.kind, kind);
+    closeAndRestart(f);
+  });
+
+test("close checks native history independently of a saved interrupted review", (t) => {
+  const f = fixture(t);
+  f.approve(); f.run("W", f.base); f.accept();
+  f.reserve("R"); f.launch("R");
+  f.finish("R", null, null, "failed", { interruption: outage });
+  const file = join(f.repo, ".teamlead/v2/board.json");
+  const saved = fs.readFileSync(file);
+  for (const change of [
+    (e) => (e.native.hasPendingChildRuns = true),
+    (e) => (e.native.hasPendingQuestion = true),
+    (e) => (e.native.workState = "working"),
+    (e) => (e.native.status = "running"),
+    (e) => (e.clientRequestId = "different"),
+    (e) => e.rev--,
+    (e) => (e.session = "other"),
+    (e) => (e.id = "W"),
+    (e) => (e.op = "note"),
+    (e, a) => (a.runId = "different"),
+    (e, a) => (a.state = "cancelled"),
+    (e, a, worker) => delete worker.commit,
+    (e, a, worker) => delete worker.result,
+  ]) {
+    const board = JSON.parse(saved);
+    const row = board.history.at(-1);
+    const completion = board.history.find((h) => JSON.parse(h.payload).op === "reconcile");
+    const event = JSON.parse(row.payload);
+    const worker = JSON.parse(completion.payload);
+    change(event, board.tasks.find((t) => t.id === "R").attempts[0], worker);
+    row.payload = JSON.stringify(event);
+    completion.payload = JSON.stringify(worker);
+    fs.writeFileSync(file, JSON.stringify(board));
+    f.send("close", { reason: String(change) }, /unresolved work/);
+  }
+  fs.writeFileSync(file, saved);
+  closeAndRestart(f);
+});
+
 for (const scenario of ["amend while running", "amend after interruption", "corrected result"])
   test("review rotation pins the current accepted result - " + scenario, (t) => {
     const f = fixture(t);
@@ -689,6 +755,16 @@ function rotate(f) {
   f.send(request.op, request);
   return request.assignments;
 }
+
+test("a second settled interruption on the replacement review permits close", (t) => {
+  const f = fixture(t);
+  const [r] = rotate(f);
+  f.reserve(r.id); f.launch(r.id);
+  f.finish(r.id, null, null, "failed", { interruption: outage });
+  assert.equal(f.last("R").interruption.kind, "outage");
+  assert.equal(f.last(r.id).interruption.kind, "outage");
+  closeAndRestart(f);
+});
 
 for (const reserved of [false, true])
   test("rotation follows a correction before launch - " + (reserved ? "released reservation" : "planned"), (t) => {
