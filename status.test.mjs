@@ -70,7 +70,9 @@ const review = (id, dep) => work(id, { role: "review", deps: [dep], target: targ
 
 // Real policy events with a fixed clock, so fixtures are identical on every run.
 function team({ minute = 0, ...options } = {}) {
-  const s = start({ ...bind, goal: secret, ...options });
+  // Preserve the published historical status fixtures.
+  const s = start({ ...bind, goal: secret, limit: 2, ...options });
+  delete s.evaluationPolicy;
   const send = (op, fields = {}, resources = {}) => {
     const rev = s.revision;
     apply(

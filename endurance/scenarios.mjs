@@ -67,9 +67,16 @@ const fullCatalog = {
         { id: "claude-alt", options: [{ id: "effort", values: ["low", "medium", "high"] }] },
       ],
     },
+    {
+      providerInstanceId: "antigravity-sim",
+      driverKind: "antigravity",
+      canRunChildTask: true,
+      models: [{ id: "gemini-4-neon" }],
+    },
   ],
 };
 
+const evalTarget = { providerInstanceId: "antigravity-sim", model: "gemini-4-neon", options: {} };
 const implTarget = { providerInstanceId: "codex-sim", model: "codex-main", options: { effort: "medium" } };
 const revTarget = { providerInstanceId: "claude-sim", model: "claude-rev", options: { effort: "medium" } };
 
@@ -278,7 +285,7 @@ function createTeamHandle(f, lead, storageId, writeRoot) {
   function initSession(goal, priorClosedSession) {
     sessionGen++;
     session = priorClosedSession;
-    const initEv = event("init", { goal, cap: 10, limit: 2, rev: 0 });
+    const initEv = event("init", { goal, cap: 10, rev: 0 });
     send(initEv);
     const board = verify();
     if (priorClosedSession) {
@@ -497,12 +504,39 @@ export async function runCampaign(options = {}) {
     });
 
     function approveTasks(team, tasks, reason = "owner approved") {
-      const prop = team.event("propose", { catalog: fullCatalog, tasks });
+      const evaluations = tasks.filter((a) => a.role === "review").map((r) => ({
+        ...r, id: "E_" + r.id, title: "Evaluate " + r.id, role: "evaluation", deps: [r.id],
+        target: evalTarget, why: "Independent evaluation of practical impact",
+      }));
+      const prop = team.event("propose", { catalog: fullCatalog, tasks: [...tasks, ...evaluations] });
       team.send(prop);
       const digest = team.verify().proposal.digest;
       team.send(team.event("approve", { proposal: prop.key, proposalDigest: digest, reason }));
       metrics.interventions.ownerDecisions++;
       return prop.key;
+    }
+
+    function evaluate(team, reviewerId, proposal) {
+      const board = team.verify();
+      const { review, reviewerAttempt, evidenceDigest, commit, task: id } =
+        board.tasks.find((t) => t.id === reviewerId).evaluation;
+      const base = board.tasks.find((t) => t.id === id).assignment.base;
+      const reservation = team.event("reserve", {
+        id, base, proposal, catalog: fullCatalog, target: evalTarget, strategy: "Inspect evidence " + review,
+        why: "Third provider",
+      });
+      team.send(reservation);
+      const { clientRequestId } = team.send(team.event("launch", {
+        id, attempt: reservation.key, proposal, catalog: fullCatalog,
+      }));
+      const job = fabric.dispatch(team, reservation, { clientRequestId });
+      const result = JSON.stringify({ review, reviewerAttempt, evidenceDigest, commit, priorities: [],
+        proof: "Rechecked the clean report and its controls." });
+      team.send(team.event("reconcile", {
+        id, attempt: reservation.key, source: "wake", clientRequestId, executedModel: evalTarget.model,
+        ...complete(job, commit, result), native: fabric.snapshot(job),
+      }));
+      assert.equal(team.verify().tasks.find((t) => t.id === reviewerId).evaluation.status, "complete");
     }
 
     function makeLocalPair(team, suffix, baseSha, extraPath) {
@@ -956,6 +990,7 @@ export async function runCampaign(options = {}) {
             proof: "provisional",
           }),
         );
+        evaluate(alpha, pAlpha.rId, propA);
         const badLandInput = {
           id: pAlpha.wId,
           attempt: resW.key,
@@ -1113,6 +1148,7 @@ export async function runCampaign(options = {}) {
         );
 
         await checkpoint();
+        evaluate(alpha, rev2Id, propA2);
         const cleanLandInput = {
           id: pAlpha.wId,
           attempt: resW.key,

@@ -171,6 +171,9 @@ const operations = new Set([
   "reconcile",
   "check",
   "review",
+  "integration-result",
+  "evaluation-unavailable",
+  "retry-evaluation",
   "note",
 ]);
 
@@ -637,7 +640,9 @@ function describe(board, raw, t, approved, question) {
     return {
       task: ref(id),
       state: oneOf(taskStates, upstream?.state),
-      satisfied: upstream ? upstream.state === "accepted" && !upstream.stale : UNKNOWN,
+      satisfied: !upstream ? UNKNOWN : t.assignment?.role === "evaluation"
+        ? upstream.evaluation?.task === t.id && ["pending", "complete"].includes(upstream.evaluation.status)
+        : upstream.state === "accepted" && !upstream.stale,
     };
   });
   const blockers = [];
@@ -654,6 +659,8 @@ function describe(board, raw, t, approved, question) {
   block(checks === "failed", "check-failed");
   block(checks === "unavailable", "check-unavailable");
   block(verdict === "rejected", "review-rejected");
+  block(step === "evaluate", "evaluation-required");
+  block(step === "unavailable", "evaluation-unavailable");
   block(evidence?.disputed.length, "finding-disputed");
   block(evidence?.needsEvidence.length, "evidence-requested");
   block(limited, "correction-limit");
@@ -661,7 +668,8 @@ function describe(board, raw, t, approved, question) {
   block(exhausted, "retry-limit");
   return {
     id: ref(t.id),
-    role: known(["implementation", "review"].includes(t.assignment?.role), t.assignment?.role),
+    role: known(["implementation", "review", "evaluation"].includes(t.assignment?.role), t.assignment?.role),
+    ...(t.evaluation && { evaluation: known(["pending", "complete", "unavailable"].includes(t.evaluation.status), t.evaluation.status) }),
     ...(t.assignment?.role === "implementation" && { reviewWorkflow: workflowOf(t.assignment) }),
     state: oneOf(taskStates, t.state),
     attempt: a

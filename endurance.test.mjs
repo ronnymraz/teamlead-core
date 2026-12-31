@@ -438,7 +438,7 @@ test("accelerated multi-fault campaign across simultaneous teams", async (t) => 
     escapedWrites: 0,
     leakedSeats: 0,
   });
-  assert.equal(report.simulatedLaunches, 6);
+  assert.equal(report.simulatedLaunches, 8);
   assert.equal(report.resourceGrowth.tempOrphans, 1);
   assert.equal(report.droppedSignals.lostNativeReplies, 1);
   assert.equal(report.droppedSignals.lostClaimReplies, 1);

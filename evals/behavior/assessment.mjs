@@ -5,8 +5,10 @@ import { assertReservation } from "../../teamlead-v2/scheduling.mjs";
 const binding = { environment: "local", project: "acme/app", lead: "lead" };
 const target = { providerInstanceId: "fixture", model: "demo", options: {} };
 const independent = { ...target, providerInstanceId: "reader" };
+const evaluator = { ...target, providerInstanceId: "antigravity", model: "gemini-4-neon" };
 const catalog = {
   providers: [
+    { providerInstanceId: evaluator.providerInstanceId, driverKind: "antigravity", canRunChildTask: true, models: [{ id: evaluator.model }] },
     { providerInstanceId: "reader", driverKind: "reader", canRunChildTask: true, models: [{ id: "demo" }] },
     {
       providerInstanceId: target.providerInstanceId,
@@ -77,13 +79,14 @@ export function assessment(mode, area = "ui") {
   };
   const work = mode === "rejected" ? { ...core, role: "implementation", title: "Prepare evidence" } : core;
   const reader = { ...core, id: "audit", title: "Review the evidence", deps: [core.id], target: independent };
+  const evaluation = { ...core, role: "evaluation", id: "evaluate", deps: [reader.id], target: evaluator };
   const init = { ...binding, op: "init", key: "start", goal: "Assess findings" };
   const board = start(init);
   send(board, init);
   send(board, {
     op: "propose",
     key: "plan",
-    tasks: mode === "rejected" ? [work, reader] : ["approved", "halt"].includes(mode) ? [core, next] : [core],
+    tasks: mode === "rejected" ? [work, reader, evaluation] : ["approved", "halt"].includes(mode) ? [core, next] : [core],
   });
   const approve = { op: "approve", key: "owner", proposal: "plan", reason: "Owner confirmed plan" };
   if (mode !== "approval") {
@@ -117,6 +120,20 @@ export function assessment(mode, area = "ui") {
             runs: 1, failures: 1, control: "A single selected case appears", evidence: ["report.log"],
           }],
         },
+      });
+      const { review, reviewerAttempt, commit, evidenceDigest } = board.tasks[1].evaluation;
+      send(board, reserve(evaluation, "evaluate", "Check user impact independently"));
+      send(board, { op: "launch", key: "evaluate-claim", id: evaluation.id, attempt: "evaluate", proposal: "plan" });
+      send(board, {
+        ...result, key: "evaluated", id: evaluation.id, attempt: "evaluate",
+        clientRequestId: board.tasks[2].attempts[0].clientRequestId,
+        native: { ...result.native, taskId: "task-3", childThreadId: "third", childRunId: "run-3" },
+        executedModel: evaluator.model,
+        result: JSON.stringify({ review, reviewerAttempt, commit, evidenceDigest,
+          proof: "A selected case is missing from the output.",
+          priorities: [{ id: "omitted-case", exposure: "routine", severity: "material", recovery: "none",
+            benefit: "substantial", approach: "distinct", reason: "Every multi-case export loses data." }],
+        }),
       });
     }
   }

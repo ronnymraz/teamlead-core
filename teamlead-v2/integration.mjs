@@ -1,6 +1,7 @@
+import { evaluationGate } from "./evaluation.mjs";
 import { workflowOf } from "./workflow.mjs";
 import { reviewIdentity } from "./grok.mjs";
-import { approves, correctionNeeds, openQuestions, reviewDisposition } from "./review-policy.mjs";
+import { approves, correctionScope, label, openQuestions, outstandingCarry, reviewDisposition } from "./review-policy.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
@@ -95,8 +96,8 @@ function provider(t) {
     text(id) &&
     id === t.assignment?.target?.providerInstanceId &&
     text(a.driverKind) &&
-    text(a.taskId) &&
-    text(thread(a)) &&
+    ((text(a.taskId) && text(thread(a))) ||
+      (t.assignment.leadIntegration && text(a.lead))) &&
     text(a.result) &&
     Number.isSafeInteger(a.resultRev)
   )
@@ -119,10 +120,13 @@ export function boundReview(board, e) {
     author &&
     reviewer &&
     worker.assignment.role === "implementation" &&
+    (!worker.assignment.leadIntegration || a.lead === board.lead) &&
     review.assignment.role === "review" &&
     review !== worker &&
     review.deps.includes(worker.id) &&
     review.pins[worker.id] === e.commit &&
+    (!board.evaluationPolicy ||
+      (b.reviewedResult === a.resultRev && !a.identityMismatch && !b.identityMismatch)) &&
     completed(worker) &&
     b.state === "completed" &&
     b.commit === e.commit &&
@@ -181,8 +185,9 @@ const canJudge = (board, t, { reviewer, reviewerAttempt }) =>
 
 // Another reviewer's approval does not stand in for a required check that failed or could not run.
 function withheldReview(board, t) {
+  const evaluators = new Set(t.evaluations?.filter((q) => q.commit === t.commit).map((q) => q.task));
   const held = board.tasks
-    .filter((r) => r.assignment?.role === "review" && r.deps.includes(t.id))
+    .filter((r) => (r.assignment?.role === "review" && r.deps.includes(t.id)) || evaluators.has(r.id))
     .map((r) => ({ id: r.id, status: openCheck(r, t.commit) }));
   return held.find((r) => r.status === "failed") ?? held.find((r) => r.status);
 }
@@ -198,7 +203,8 @@ export function integrationStatus(board, id) {
   const checkEvent = lastCheck(t);
   const checked = checkStatus(t);
   const questions = openQuestions(t);
-  const correction = correctionNeeds(t, checked === "failed");
+  const correction = correctionScope(board, t, checked === "failed");
+  const evaluation = evaluationGate(board, t);
   const latest = t.reviews.findLast((r) => current(t, r) && text(r.reviewerAttempt));
   const review = latest && independentReview(board, latest) ? latest : null;
   const localAccepted = t.state === "accepted" && completed(t) && fresh(board, t);
@@ -218,6 +224,8 @@ export function integrationStatus(board, id) {
     review: review?.key ?? null,
     objections,
     priorObjections,
+    ...(t.evaluation && { evaluation: t.evaluation.status }),
+    ...(t.carry && { revisit: outstandingCarry(t).map(label) }),
     disposition: reviewDisposition(t, { approved: !!review, checkStatus: checked }),
     remaining,
     ready: action === "preflight",
@@ -231,11 +239,23 @@ export function integrationStatus(board, id) {
     );
   if (a && !["completed", "failed", "cancelled"].includes(a.state))
     return result("reconcile", "Reconcile the live attempt before retrying.");
+  if (evaluation) return result("evaluate", evaluation);
+  if (t.evaluation && t.evaluation.status !== "complete")
+    return result("evaluate", "Check the queued evaluation and reconcile its attempt before continuing.");
+  if (t.assignment?.role === "evaluation") {
+    const q = find(board, t.deps[0])?.evaluation;
+    if (q?.task !== id) return result("await", "Await a verdict assigned to this evaluator.");
+    if (q.status === "complete") return result("recorded", "Evaluation recorded separately from the verdict.");
+    if (q.status === "unavailable") return result("unavailable", "Resolve evaluator availability and retry explicitly.");
+    return result("dispatch", "Use ready to verify this exact queued evaluation before reserving.");
+  }
   if (t.hold)
     return result(
       "assess",
       "Obtain a fresh Gemini assessment of this result and all previous objections.",
     );
+  if (!a && t.assignment?.leadIntegration)
+    return result("integration-result", "Record the approved lead integration at the exact clean HEAD.");
   if (!a)
     return result("dispatch", "Confirm approval, dependencies and capacity before reserving.");
   const answerRequest = () =>
@@ -256,6 +276,8 @@ export function integrationStatus(board, id) {
       "retry",
       "Reconcile the terminal attempt and change strategy before reserving again.",
     );
+  if (correction.blocked)
+    return result("clarify", "Resolve disputed or deferred objections. No supported correction is available.");
   if (correction.needed) {
     if (remaining !== "unlimited" && !(remaining > 0))
       return result(
@@ -345,6 +367,8 @@ export function integrationStatus(board, id) {
       "Obtain a clean review of this SHA from an approved review task that depends on this implementation and uses another provider." +
         (priorObjections.length ? " Ask it to revisit every prior objection." : ""),
     );
+  if (outstandingCarry(t).length)
+    return result("review", "Revisit each outstanding item explicitly on this result.");
   if (t.increment?.pr)
     return result(
       "preflight",

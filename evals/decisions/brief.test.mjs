@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { reviewBrief, workerBrief } from "../../teamlead-v2/review-brief.mjs";
+import { evaluationBrief, reviewBrief, workerBrief } from "../../teamlead-v2/review-brief.mjs";
 
 test("temporary project skill prints the actual eval prompts without starting a board", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "brief-parity-"));
@@ -14,7 +14,7 @@ test("temporary project skill prints the actual eval prompts without starting a 
   const install = resolve(import.meta.dirname, "../../install.mjs");
   execFileSync(process.execPath, [install, cwd], options);
   const cli = join(cwd, ".agents/skills/teamlead-v2/tl.mjs");
-  for (const [role, brief] of [["review", reviewBrief], ["worker", workerBrief]]) {
+  for (const [role, brief] of [["review", reviewBrief], ["evaluation", evaluationBrief], ["worker", workerBrief]]) {
     const text = execFileSync(process.execPath, [cli, "brief", role], options);
     assert.equal(text, brief() + "\n");
   }

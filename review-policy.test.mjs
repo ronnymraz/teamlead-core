@@ -127,6 +127,8 @@ const correction = (findings, extra) => ({
 // W is implemented and accepted. Reviewers R0.. have each inspected its exact commit.
 function board(reviewers = 1, { limit = 3 } = {}) {
   const s = start({ ...bind, goal: "test", limit });
+  // Exercise historical verdicts independently of the new evaluation gate.
+  delete s.evaluationPolicy;
   const event = (op, fields) => ({ ...bind, rev: s.revision, key: "e" + s.revision, op, ...fields });
   const send = (op, fields) => {
     const e = event(op, fields);
@@ -1152,9 +1154,11 @@ function packaged(t, reviewers = 1) {
     target: target(i),
     ...(!i && { writePaths: ["code"] }),
   }));
+  for (const [i, reviewer] of tasks.slice(1).entries())
+    tasks.push({ ...reviewer, id: "E" + reviewer.id, role: "evaluation", deps: [reviewer.id], target: target(2 - i) });
   const proposal = send("propose", { catalog, tasks }).key;
   send("approve", { proposal, reason: "owner" });
-  const run = (id, i, sha, extra) => {
+  const run = (id, i, sha, extra, result = "done") => {
     const { key } = send("reserve", {
       id, proposal, base, catalog, target: target(i), strategy: "try " + rev, why: "fit", ...extra,
     });
@@ -1167,7 +1171,7 @@ function packaged(t, reviewers = 1) {
       hasPendingChildRuns: false,
     };
     send("reconcile", {
-      id, attempt: key, source: "wake", clientRequestId, native, commit: sha, result: "done",
+      id, attempt: key, source: "wake", clientRequestId, native, commit: sha, result, executedModel: target(i).model,
     });
     return key;
   };
@@ -1176,6 +1180,19 @@ function packaged(t, reviewers = 1) {
     send("accept", { ...result, reason: "checked" });
   };
   const next = () => cli(["integration", "W"]);
+  const evaluate = (id = "R") => {
+    const board = cli(["show"]);
+    const task = board.tasks.find((t) => t.id === "E" + id);
+    const { review, reviewerAttempt, commit, evidenceDigest } = board.tasks.find((t) => t.id === id).evaluation;
+    const { findings } = [...board.tasks[0].reviews, ...(board.tasks[0].clarifications ?? [])].find((r) => r.key === review);
+    assert.equal(next().action, "evaluate");
+    assert.equal(cli(["startup"]).evaluations.pending, 1);
+    assert.ok(cli(["ready"]).ready.includes(task.id));
+    run(task.id, id === "R" ? 2 : 1, commit, { attempt: task.attempts.at(-1)?.key },
+      JSON.stringify({ review, reviewerAttempt, commit, evidenceDigest, proof: "Probed the assigned result.",
+        priorities: correction(findings).priorities }));
+    assert.equal(cli(["startup"]).evaluations.pending, 0);
+  };
   const from = (key) => ({ reviewer: key + "-thread", reviewerAttempt: key });
   const result = { id: "W", attempt: run("W", 0, first), commit: first };
   accept(result);
@@ -1185,13 +1202,13 @@ function packaged(t, reviewers = 1) {
   const head = () => git(project, "rev-parse", "HEAD");
   const checkout = (commit) => git(worker, "checkout", "-q", commit);
   return {
-    cli, send, run, accept, next, from, target, result, input, head, checkout, proposal, base, first, second,
+    cli, send, run, accept, next, evaluate, from, target, result, input, head, checkout, proposal, base, first, second,
   };
 }
 
 test("the packaged skill takes one result from evidence request to preflight through its CLI", (t) => {
   const {
-    cli, send, run, accept, next, from, target, result, input, head, proposal, base, first, second,
+    cli, send, run, accept, next, evaluate, from, target, result, input, head, proposal, base, first, second,
   } = packaged(t);
   const attempt = run("R", 1, first);
   const bare = { ...result, ...from(attempt), proof: "looks unsafe" };
@@ -1199,10 +1216,12 @@ test("the packaged skill takes one result from evidence request to preflight thr
   send("review", { ...bare, reject: false, findings: [] }, /needs clarification/);
   assert.equal(next().action, "review");
   send("review", { ...bare, ...verdict(question("race")) });
+  evaluate();
   assert.equal(next().action, "clarify");
   cli(["preflight"], input, /fresh verdict/);
   cli(["landing-request"], input, /fresh verdict/);
   send("review", { ...bare, proof: "forced order", ...verdict(blocker("race")) });
+  evaluate();
   let state = cli(["show"]).tasks[0];
   assert.deepEqual([state.state, state.rejections, state.corrections], ["blocked", 1, 0]);
   const retry = { attempt: result.attempt };
@@ -1238,6 +1257,7 @@ test("the packaged skill takes one result from evidence request to preflight thr
   send("review", stale, /exact result/);
   const recheck = run("R", 1, second, { attempt });
   send("review", { ...stale, ...from(recheck), proof: "probe passes" });
+  evaluate();
   assert.equal(next().action, "preflight");
   // The worker checkout holds both commits. Destination history is unchanged by preflight.
   cli(["preflight"], input, /Stale worker result/);
@@ -1246,7 +1266,7 @@ test("the packaged skill takes one result from evidence request to preflight thr
 });
 
 test("the packaged skill refuses preflight and landing while another review's check fails", (t) => {
-  const { cli, send, run, next, from, result, input, head, checkout, base, first } = packaged(t, 2);
+  const { cli, send, run, next, evaluate, from, result, input, head, checkout, base, first } = packaged(t, 2);
   checkout(first);
   const own = { id: "R", attempt: run("R", 1, first), commit: first };
   const other = { id: "S", attempt: run("S", 2, first), commit: first };
@@ -1258,11 +1278,13 @@ test("the packaged skill refuses preflight and landing while another review's ch
   send("check", { ...own, unavailable: true, proof: "No simulator" });
   send("check", { ...other, pass: true, proof: "Titles match" });
   send("review", { ...result, ...from(other.attempt), proof: "read", ...verdict() });
+  evaluate("S");
   refused(/review R could not run/);
   send("check", { ...own, pass: false, proof: "Two rows gave one" });
   refused(/review R failed/);
   const again = { reviewEvidence: evidence([observation("titles")]), reject: false, findings: [] };
   send("review", { ...result, ...from(other.attempt), proof: "read again", ...again });
+  evaluate("S");
   refused(/review R failed/);
   send("check", { ...own, pass: true, proof: "Two rows gave two" });
   assert.equal(next().action, "preflight");
@@ -1273,13 +1295,14 @@ test("the packaged skill refuses preflight and landing while another review's ch
 
 test("the packaged skill takes an unchanged result from an answered request to a fresh review", (t) => {
   const {
-    cli, send, run, next, from, result, input, head, checkout, base, first,
+    cli, send, run, next, evaluate, from, result, input, head, checkout, base, first,
   } = packaged(t, 2);
   checkout(first);
   const attempt = run("R", 1, first);
   const asked = send("review", {
     ...result, ...from(attempt), proof: "forced order", ...verdict(blocker("race"), question("trace")),
   });
+  evaluate();
   const work = {
     ...result,
     attempt: run("W", 0, first, {
@@ -1312,6 +1335,7 @@ test("the packaged skill takes an unchanged result from an answered request to a
   assert.deepEqual([state.rejections, state.corrections, state.answers.length], [1, 1, 1]);
   const other = run("S", 2, first);
   send("review", { ...work, ...from(other), proof: "probe passes", ...verdict() });
+  evaluate("S");
   assert.equal(next().action, "preflight");
   assert.equal(cli(["landing-request"], target).op, "approve-landing");
   assert.equal(head(), base);

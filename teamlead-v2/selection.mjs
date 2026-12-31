@@ -15,7 +15,7 @@ import { EFFORT_KEYS, MIN_SAMPLES, outcomeIndex, outcomeRank } from "./outcomes.
 
 import { reviewIdentity } from "./grok.mjs";
 
-const ROLES = ["implementation", "review", "advisory"];
+const ROLES = ["implementation", "review", "evaluation", "advisory"];
 const COMPLEXITIES = ["low", "medium", "high"];
 const LOW_CAPACITY = 0.1;
 const MAX_ALTERNATIVES = 3;
@@ -263,8 +263,9 @@ export function selectModel({
   taskType,
   capacity = null,
   implementationProvider = null,
+  reviewerProvider = null,
 }) {
-  check(ROLES.includes(role), "role must be implementation, review or advisory");
+  check(ROLES.includes(role), "role must be implementation, review, evaluation or advisory");
   check(COMPLEXITIES.includes(complexity), "complexity must be low, medium or high");
   check(history == null || Array.isArray(history), "history must be an array or null");
   check(
@@ -288,21 +289,21 @@ export function selectModel({
   check(taskType === undefined || isText(taskType), "taskType must be a non-empty string");
   const outcomes = outcomeIndex(history, { role, complexity, taskType, providers });
 
-  const author = role === "review" ? (implementationProvider ?? null) : null;
-  const authorDriver =
-    providers.find((p) => p.id === author)?.driver ??
-    providers.find((p) => p.driver === author)?.driver ??
-    null;
-  // 1 is a different provider, 0 the same one, 0.5 means the catalog cannot tell.
-  const independence = (provider) => {
-    if (author === null) return 0;
-    if (provider.id === author) return 0;
-    if (provider.driver === null || authorDriver === null) return 0.5;
-    return reviewIdentity(provider.driver) === reviewIdentity(authorDriver) ? 0 : 1;
-  };
+  const separate = role === "evaluation" ? [implementationProvider, reviewerProvider] :
+    role === "review" ? [implementationProvider] : [];
+  const drivers = separate.map((id) => reviewIdentity(providers.find((p) => p.id === id)?.driver));
+  const unavailable = (why) => ({ target: null, alternatives: [], missingHistory: outcomes.missing, why });
+  if (drivers.some((id) => !id) || new Set(drivers).size !== separate.length)
+    return unavailable("The catalog cannot confirm independence. Supply distinct implementation" +
+      (role === "evaluation" ? " and reviewer" : "") + " provider instance IDs with driverKind.");
+  const independent = (provider) => !separate.length ||
+    (provider.driver && !drivers.includes(reviewIdentity(provider.driver)) && !separate.includes(provider.id));
+  if (separate.length && !providers.some((p) => independent(p) && !p.blocked && p.models.length))
+    return unavailable(role === "evaluation" ? "No distinct third provider available. Restore one before dispatch." :
+      "No independent reviewer available. Restore a different provider before dispatch.");
 
   const ranked = providers
-    .filter((provider) => !provider.blocked)
+    .filter((provider) => !provider.blocked && independent(provider))
     .flatMap((provider) =>
       provider.models.map((model) => {
         const fit = fitOptions(model, wanted, complexity);
@@ -316,7 +317,6 @@ export function selectModel({
           stats,
           ...fit,
           rank: [
-            independence(provider),
             provider.low ? 0 : 1,
             ...outcomeRank(stats),
             model.favorite ? 1 : 0,
@@ -380,9 +380,7 @@ export function selectModel({
   const priority = (c) => {
     if (c === chosen) return 0;
     if (!chosen && c.model.id === wanted.model) return 1;
-    // An upgrade does not lead when it would cost a review its independence.
-    const keepsIndependence = independence(c.provider) >= independence((chosen ?? c).provider);
-    if (!keepsIndependence || !predecessor(c)) return 3;
+    if (!predecessor(c)) return 3;
     const reference = wanted.model ?? chosen?.model.id;
     return reference && isNewer(c.model.id, reference) ? 1 : 2;
   };
@@ -395,9 +393,6 @@ export function selectModel({
       stats: c.stats,
       why: [
         ...facts(c),
-        author !== null && independence(c.provider) === 0
-          ? "Same provider as the implementation."
-          : "",
         differs(c).length ? "Differs from the request: " + differs(c).join(", ") + "." : "",
         c.unmet.length ? "Does not support requested " + c.unmet.join(", ") + "." : "",
       ]
@@ -412,7 +407,9 @@ export function selectModel({
       why:
         omitModels.includes(wanted.model) || omitProviders.includes(wanted.providerInstanceId)
           ? "The requested target is excluded by the owner."
-          : explainMissing(wanted, providers, ranked),
+          : separate.length && providers.some((p) => p.id === wanted.providerInstanceId && !independent(p))
+            ? "The requested provider is not independent. Choose another provider."
+            : explainMissing(wanted, providers, ranked),
       alternatives,
     };
   if (waiting)
@@ -423,16 +420,7 @@ export function selectModel({
       alternatives,
     };
 
-  const reviewNote = () => {
-    if (role !== "review") return "";
-    if (author === null) return "The implementation provider was not given, so check it differs.";
-    const level = independence(chosen.provider);
-    if (level === 1) return "Different provider from the implementation (" + author + ").";
-    if (level === 0.5) return "The catalog cannot confirm this differs from " + author + ".";
-    return ranked.some((c) => independence(c.provider) > 0)
-      ? "Same provider as the implementation (" + author + ") because of the explicit choice."
-      : "Same provider as the implementation (" + author + "). No different one is available.";
-  };
+  const reviewNote = () => separate.length ? "Different provider from " + separate.join(" and ") + "." : "";
   const explicit = [
     ...(wanted.providerInstanceId ? ["provider"] : []),
     ...(wanted.model ? ["model"] : []),

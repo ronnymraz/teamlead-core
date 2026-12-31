@@ -1,3 +1,4 @@
+import { reviewIdentity } from "./grok.mjs";
 import { validateWorkflow } from "./workflow.mjs";
 import { hash } from "./files.mjs";
 import { limitsDigest, validateLimits } from "./budget.mjs";
@@ -64,7 +65,7 @@ function assignments(s, tasks) {
     check(text(id) && /^[\w-]+$/.test(id) && !ids.has(id), "Bad/duplicate proposal task");
     check(
       [title, repository, branch, host, why].every(text) &&
-        ["implementation", "review"].includes(role) &&
+        ["implementation", "review", "evaluation"].includes(role) &&
         description(scope) &&
         description(checks) &&
         text(base) &&
@@ -79,10 +80,22 @@ function assignments(s, tasks) {
     );
     const target = routing(item.target);
     const a = { id, title, deps, role, scope, checks, base, repository, branch, host, target, why };
-    if (item.driverKind !== undefined) {check(text(item.driverKind),"Invalid approved driver");a.driverKind=item.driverKind;}
+    if (item.driverKind !== undefined) {
+      check(text(item.driverKind), "Invalid approved driver");
+      a.driverKind = item.driverKind;
+    }
     if (item.reviewWorkflow !== undefined) {
       check(role === "implementation", "Only implementations have a reviewWorkflow");
       a.reviewWorkflow = validateWorkflow(item.reviewWorkflow);
+    }
+    if (item.reviewSource !== undefined) {
+      check(role === "implementation" && text(item.reviewSource), "Invalid review source");
+      a.reviewSource = item.reviewSource;
+    }
+    if (item.leadIntegration !== undefined) {
+      check(s.evaluationPolicy && role === "implementation" && item.leadIntegration === true &&
+        host === s.environment, "Use a local implementation for the lead integration.");
+      a.leadIntegration = true;
     }
     if (item.deliveryGroup !== undefined) {
       check(
@@ -102,6 +115,8 @@ function assignments(s, tasks) {
     // must preserve the workflow already approved for a started task.
     if (a.reviewWorkflow === undefined && old?.assignment?.reviewWorkflow !== undefined)
       a.reviewWorkflow = old.assignment.reviewWorkflow;
+    if (old?.assignment?.reviewSource && a.reviewSource === undefined)
+      a.reviewSource = old.assignment.reviewSource;
     if (a.deliveryGroup === undefined && old?.assignment?.deliveryGroup !== undefined)
       a.deliveryGroup = old.assignment.deliveryGroup;
     check(!old || same(old.assignment, a), "Cannot replace started task " + id);
@@ -162,19 +177,65 @@ function validateGroups(s, tasks) {
   for (const id of edges.keys()) visit(id);
 }
 
+export function distinctProviders(...roles) {
+  const drivers = roles.map((a) => reviewIdentity(a?.driverKind));
+  const instances = roles.map((a) => a?.target?.providerInstanceId);
+  return drivers.every(Boolean) && instances.every(text) &&
+    new Set(drivers).size === roles.length && new Set(instances).size === roles.length;
+}
+
+// Started tasks may be omitted from an amendment. Only assignments in the
+// new approval can be dispatched, so an omitted reviewer cannot fill a slot.
+function validateReviewPlan(s, tasks) {
+  if (!s.evaluationPolicy) {
+    check(!tasks.some((a) => a.role === "evaluation"), "Start a new team for third-provider evaluation.");
+    return;
+  }
+  const all = new Map(s.tasks.filter((t) => !unstarted(t)).map((t) => [t.id, t.assignment]));
+  for (const a of tasks) all.set(a.id, a);
+  // Standalone inspections can depend on other inspections. Only a direct
+  // implementation dependency supports a formal TeamLead verdict.
+  const reviews = tasks.filter((a) => a.role === "review" &&
+    a.deps.some((id) => all.get(id)?.role === "implementation"));
+  const evaluators = tasks.filter((a) => a.role === "evaluation");
+  for (const a of tasks) {
+    if (a.leadIntegration)
+      check(a.reviewWorkflow === "teamlead", "Explicitly approve TeamLead review for a lead integration.");
+    if (a.reviewWorkflow === "teamlead")
+      check(reviews.some((r) => r.deps.includes(a.id)),
+        a.id + " needs an independent review task with deps [" + a.id + "] before dispatch.");
+  }
+  for (const r of reviews) {
+    const author = all.get(r.deps[0]);
+    check(r.deps.length === 1 && author?.role === "implementation" && distinctProviders(author, r),
+      r.id + " needs one implementation and an independent reviewer from a different provider.");
+    const choices = evaluators.filter((a) => a.deps.includes(r.id));
+    check(choices.length === 1 && distinctProviders(author, r, choices[0]),
+      "Plan one evaluation with deps [" + r.id + "] on a distinct third provider. Check the live catalog.");
+  }
+  for (const a of evaluators)
+    check(a.deps.length === 1 && reviews.some((r) => r.id === a.deps[0]) && !a.writePaths,
+      a.id + " needs exactly one approved review dependency and read-only scope.");
+}
+
 export function propose(s, e, defaultWorkflow = () => "project") {
   check(s.phase === "open", "Resume before proposing");
   check(text(e.key) && e.key !== s.proposal?.key, "Supply a new proposal key");
   const tasks = assignments(s, e.tasks);
   const started = new Set(s.tasks.filter((t) => !unstarted(t)).map((t) => t.id));
-  const reviewed = new Set(tasks.filter((t) => t.role === "review").flatMap((t) => t.deps));
+  const reviewed = new Set(tasks.filter((a) => a.role === "review").flatMap((a) => a.deps));
   for (const task of tasks) {
     if (task.role !== "implementation" || started.has(task.id)) continue;
-    if (!task.reviewWorkflow) {
-      const mode = validateWorkflow(defaultWorkflow());
-      task.reviewWorkflow = mode === "project" && reviewed.has(task.id) ? "teamlead" : mode;
+    if (task.reviewWorkflow) {
+      if (s.evaluationPolicy) task.reviewSource = "owner";
+    } else {
+      const configured = defaultWorkflow();
+      task.reviewWorkflow = validateWorkflow(configured.reviewWorkflow ?? configured);
+      if (s.evaluationPolicy) task.reviewSource = configured.source ?? "default";
+      else if (task.reviewWorkflow === "project" && reviewed.has(task.id)) task.reviewWorkflow = "teamlead";
     }
   }
+  validateReviewPlan(s, tasks);
   validateGroups(s, tasks);
   const p = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
   if (e.limits !== undefined || s.budget !== undefined) {
@@ -213,6 +274,7 @@ export function decideProposal(s, e) {
     const retained = s.tasks.filter((t) => !unstarted(t));
     const started = new Set(retained.map((t) => t.id));
     const approved = assignments(s, p.tasks);
+    validateReviewPlan(s, approved);
     validateGroups(s, approved);
     for (const assignment of approved) {
       const { id, title, deps } = assignment;
@@ -251,13 +313,14 @@ export function authorizeReservation(s, e) {
   const t = s.tasks.find((t) => t.id === e.id);
   const a = p.tasks.find((item) => item.id === e.id);
   check(a && same(t?.assignment, a), "Task outside approved proposal");
+  check(!a.leadIntegration, "Record the verified lead integration with integration-result. Do not delegate it.");
   check(
     t.title === a.title &&
       same(t.deps, a.deps) &&
       e.base === a.base &&
       (e.host ?? s.environment) === a.host &&
       same(routing(e.target), a.target) &&
-      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps", "reviewWorkflow", "deliveryGroup"].every(
+      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps", "reviewWorkflow", "reviewSource", "deliveryGroup", "leadIntegration"].every(
         (k) => e[k] === undefined || same(e[k], a[k]),
       ),
     "Reservation differs from approved assignment",

@@ -13,7 +13,7 @@ cd teamlead-core
 
 Review the installer before running it. To run the tests locally without installing the skill, use Node 24 and run `node --test test.mjs *.test.mjs evals/*/*.test.mjs`. See the [behavior replay](./evals/behavior/README.md), [reviewer evals](./evals/review/README.md) and [correction worker evals](./evals/worker/README.md). The offline controls verify the graders. They do not measure actual model quality.
 
-Use `node teamlead-v2/tl.mjs brief review` or `node teamlead-v2/tl.mjs brief worker` to print the same instructions used by the paired evals. Include the applicable brief alongside the exact assignment and evidence. These commands do not start work or change a board.
+Use `node teamlead-v2/tl.mjs brief review`, `node teamlead-v2/tl.mjs brief evaluation` or `node teamlead-v2/tl.mjs brief worker` to print the corresponding assignment instructions. Include the applicable brief alongside the exact assignment and evidence. These commands do not start work or change a board.
 
 ## Install once on this Mac
 
@@ -51,7 +51,9 @@ node "$HOME/.agents/skills/teamlead-v2/tl.mjs" workflow
 
 - `project` follows the agreed checks and reviewer choices without adding a TeamLead review.
 - `pull-request` lets you open an authorized PR first. A reviewer such as Devin can then run on the PR. TeamLead leaves merging to the PR workflow.
-- `teamlead` requires an independent review by another provider before integration.
+- `teamlead` requires an independent reviewer after local checks and acceptance. A third provider evaluates each report before correction or integration, including clean rechecks and changes prepared by the lead.
+
+Check the saved source and the proposed reviewers with `tlv2 board`. For TeamLead reviews on new teams, include a review task depending on the implementation and an evaluation task depending on that review. Each needs a distinct provider and approved catalog target. The lead can select automatically or request Gemini Neon via Antigravity when available. A missing role blocks the plan. After a verdict Core saves the queue immediately. The lead dispatches through stock T3, checks actual execution and reconciles the report. On restart use `tlv2 startup`, `tlv2 controls` and `tlv2 ready` to resume safely. See [evaluation steps](teamlead-v2/EVENTS.md#evaluate-every-review).
 
 You can override the default for one implementation in the proposal. The approved choice stays with that assignment across restarts. Older approvals keep their original review requirements. A workflow selection grants no permission to publish, merge or install. See [review workflows](teamlead-v2/EVENTS.md#choose-the-review-workflow).
 
@@ -72,6 +74,8 @@ Local acceptance lets a reviewer start. To check whether a result is ready to in
     node "$HOME/.agents/skills/teamlead-v2/tl.mjs" integration ID
 
 A verified review links a separate provider's review task to the exact commit. An advisory comment cannot clear a rejection. If the result changes, the lead repeats the checks and follows the project's review requirements. The Git preflight simulates the merge without changing either checkout. It stops on conflicts, changed branches, uncommitted edits or incomplete history. See the [event guide](teamlead-v2/EVENTS.md#independent-review-and-integration) for the inputs and separate delivery check.
+
+New teams use adaptive corrections within the approved scope. There is no default numeric cap. Continue only for a verified benefit and a credible next approach, then check the exact change again. Stop when resolved or when no supported improvement remains. Keep explicit owner caps, deadlines, holds and older board decisions. A new proposal never silently rewrites an older limit.
 
 Before another correction, the lead uses [review priorities](teamlead-v2/EVENTS.md#review-priorities) to decide whether to fix now, defer, investigate or dismiss each concern. New correction requests with named findings must include these judgments, even on older boards. Deferred objections stay visible and continue to prevent integration.
 

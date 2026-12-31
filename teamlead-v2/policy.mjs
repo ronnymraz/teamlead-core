@@ -1,3 +1,7 @@
+import {
+  evaluationAvailability, evaluationCurrent, evaluationGate, evaluationReady,
+  queueEvaluation, reserveEvaluation, settleEvaluation,
+} from "./evaluation.mjs";
 import { assertAvailable } from "./selection.mjs";
 import { assertLaunchBudget, occupancy } from "./budget.mjs";
 import {
@@ -7,16 +11,18 @@ import {
   checkRevision,
   claimLaunch,
   reconcile,
+  recordRouteMismatch,
   requestId,
   preserveRecordedAnswer,
   syncObservedAttempt,
   resume,
 } from "./controls.mjs";
-import { approvedReview, boundReview, checkStatus, remainingCorrections } from "./integration.mjs";
+import { approvedReview, boundReview, checkStatus, integrationStatus, remainingCorrections } from "./integration.mjs";
 import {
   checkRepeat,
   correctionNeeds,
   openQuestions,
+  outstandingCarry,
   repeatsFailedStrategy,
   validateAnswer,
   validateCorrection,
@@ -69,6 +75,7 @@ const task = (s, id) => {
   return t;
 };
 function fresh(s, t) {
+  if (t.assignment?.role === "evaluation") return evaluationCurrent(s, t);
   return t.deps.every(
     (id) => task(s, id).state === "accepted" && t.pins[id] === task(s, id).commit,
   );
@@ -84,7 +91,7 @@ export function start(e) {
     [e.environment, e.project, e.lead, e.goal].every(str),
     "Missing environment/project/lead/goal",
   );
-  check(limit(e.limit ?? 2), "Invalid project limit");
+  check(limit(e.limit ?? "unlimited"), "Invalid project limit");
   check(Number.isInteger(e.cap ?? 10) && (e.cap ?? 10) > 0 && (e.cap ?? 10) <= 10, "Invalid cap");
   return {
     version: 2,
@@ -93,7 +100,8 @@ export function start(e) {
     lead: e.lead,
     goal: e.goal,
     phase: "open",
-    limit: e.limit ?? 2,
+    limit: e.limit ?? "unlimited",
+    evaluationPolicy: 1,
     teamLimit: null,
     external: 0,
     cap: e.cap ?? 10,
@@ -105,6 +113,9 @@ export function start(e) {
 // Every start or change on a blocked result uses one correction, including one whose worker
 // later reports that nothing reproduced. A retry after a failed launch keeps its correction.
 function charge(s, t, e, attempt) {
+  const gate = evaluationGate(s, t);
+  check(!gate, gate);
+  check(!t.evaluation || t.evaluation.status === "complete", "Finish the queued evaluation first.");
   const review = t.assignment?.role === "review";
   const prior = t.remedies?.at(-1);
   const retry = ["failed", "cancelled"].includes(t.state) && prior?.attempt === current(t).key;
@@ -118,6 +129,8 @@ function charge(s, t, e, attempt) {
   check(remainingCorrections(s, t) !== 0, "Correction limit reached");
   if (!review) {
     const correction = validateCorrection(s, t, e.correction, checkStatus(t) === "failed");
+    const carry = [...new Set([...outstandingCarry(t), ...(correction.pending ?? [])])];
+    if (carry.length || t.carry) t.carry = carry;
     (t.remedies ??= []).push({ attempt, ...correction });
   }
   t.corrections++;
@@ -173,6 +186,11 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       throw Error("Use propose and record explicit owner approval before dispatch");
     case "propose": {
       const tasks = e.tasks.map((item) => {
+        check(item.target?.providerInstanceId && item.target.model,
+          "Supply the exact enabled provider and model for " + item.id + " from the live catalog.");
+        if (item.leadIntegration)
+          check(item.target.providerInstanceId === catalog?.inheritedProviderInstanceId &&
+            item.target.model === catalog.inheritedModel, "Pin the lead's inherited provider and model.");
         assertAvailable(catalog, item.target);
         const { driverKind } = reservationRoute(catalog, item.target);
         check(!item.driverKind || item.driverKind === driverKind, "Provider driver changed");
@@ -216,6 +234,30 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         t.allowance = n === Infinity ? "unlimited" : n;
       }
       break;
+    case "integration-result": {
+      const assignment = t.assignment;
+      check(s.phase === "open" && assignment?.leadIntegration && !a && t.state === "planned" &&
+        s.proposal.status === "approved" && e.proposal === s.proposal.key &&
+        s.proposal.tasks.some((item) => isDeepStrictEqual(item, assignment)) &&
+        e.session === s.history[0].at && sha(e.commit) && str(e.result) &&
+        t.deps.every((id) => task(s, id).state === "accepted"),
+        "Need the approved lead integration and its current session, dependencies and exact result.");
+      const { target, driverKind, host, base } = assignment;
+      check(catalog?.inheritedProviderInstanceId === target.providerInstanceId &&
+        catalog.inheritedModel === target.model && reservationRoute(catalog, target).driverKind === driverKind,
+        "Verify the approved integrating lead in the current catalog.");
+      const git = destination();
+      check(git.head === e.commit && git.repository === assignment.repository &&
+        git.branch === assignment.branch && !git.dirty, "Verify the clean integration checkout and exact HEAD.");
+      t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
+      t.attempts.push({
+        key: e.key, proposal: e.proposal, lead: s.lead, base, host, driverKind, target,
+        executedModel: target.model, state: "completed", result: e.result, resultRev: e.rev, commit: e.commit,
+      });
+      t.commit = e.commit;
+      t.state = "completed";
+      break;
+    }
     case "reserve": {
       const { target, driverKind } = reservationRoute(catalog, e.target);
       check(
@@ -230,10 +272,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         "Cannot dispatch",
       );
       check(occupancy(s) < s.cap, "Queue until a slot frees");
-      check(
-        t.deps.every((id) => task(s, id).state === "accepted"),
-        "Dependency pending",
-      );
+      if (t.assignment.role === "evaluation") evaluationReady(s, t);
+      else check(t.deps.every((id) => task(s, id).state === "accepted"), "Dependency pending");
       check(
         sha(e.base) &&
           str(e.strategy) &&
@@ -252,6 +292,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       t.pins = Object.fromEntries(t.deps.map((id) => [id, task(s, id).commit]));
       t.attempts.push({
         key: e.key,
+        ...(s.evaluationPolicy && t.assignment.role === "review" && t.deps.length && {
+          reviewedResult: current(task(s, t.deps[0])).resultRev,
+        }),
+        ...(t.assignment.role === "evaluation" && { evidenceDigest: reserveEvaluation(s, t, e.key) }),
         proposal: e.proposal,
         ...(s.budget && { limitsDigest: s.budget.limitsDigest }),
         clientRequestId: requestId(s, e.key),
@@ -272,6 +316,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
     case "launch":
       matches();
       check(fresh(s, t), "Dependency changed");
+      if (t.assignment.role === "evaluation") evaluationReady(s, t, a.key);
       // Git checks can take time. Sample the clock immediately before the
       // one-use claim, still inside the same locked event transaction.
       claimLaunch(s, t, a, e, reservationRoute(catalog, a.target), (assignment) => {
@@ -287,6 +332,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
     case "reconcile":
       matches();
       reconcile(s, t, a, e);
+      settleEvaluation(s, t);
       break;
     case "observe":
       matches();
@@ -373,13 +419,23 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
           (a.taskId && (a.childThreadId || a.remoteChild)),
         "Need native identifiers",
       );
+      if (s.evaluationPolicy) recordRouteMismatch(a, e);
       for (const k of ["executedModel", "actualOptions", "branch", "result", "metrics", "question"])
         if (e[k] != null) a[k] = e[k];
       a.state = e.state;
       t.state = e.state;
       t.question = e.state === "waiting" ? (e.question ?? t.question) : null;
+      settleEvaluation(s, t);
+      break;
+    case "evaluation-unavailable":
+    case "retry-evaluation":
+      evaluationAvailability(s, t, e);
       break;
     case "change":
+      check(t.assignment?.role !== "evaluation", "Reconcile a fresh evaluation instead.");
+      check(!s.evaluationPolicy || t.assignment?.role !== "review" ||
+        !t.deps.some((id) => task(s, id).assignment?.role === "implementation"),
+        "Reconcile a fresh independent review instead of changing the inspected SHA.");
       matches();
       check(
         s.phase === "open" &&
@@ -390,6 +446,21 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
           e.commit !== t.commit,
         "Need changed result",
       );
+      if (s.evaluationPolicy && t.assignment?.role === "implementation") {
+        check(s.proposal?.status === "approved" &&
+          s.proposal.tasks.some((item) => isDeepStrictEqual(item, t.assignment)),
+          "Confirm the current approved assignment before changing the result.");
+        check(t.state === "blocked" || !openQuestions(t).length,
+          "Resolve outstanding evidence requests before changing the result.");
+      }
+      if (t.assignment?.leadIntegration) {
+        const git = destination();
+        check(git.head === e.commit && git.repository === t.assignment.repository &&
+          git.branch === t.assignment.branch && !git.dirty && a.lead === s.lead &&
+          catalog?.inheritedProviderInstanceId === a.target.providerInstanceId &&
+          catalog.inheritedModel === a.target.model && reservationRoute(catalog, a.target).driverKind === a.driverKind,
+          "Verify the approved lead integration and exact HEAD.");
+      }
       charge(s, t, e, a.key);
       delete t.delivery;
       a.commit = t.commit = e.commit;
@@ -417,6 +488,13 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       break;
     case "delivery": {
       evidence();
+      const reviewed = s.evaluationPolicy && t.assignment?.role === "implementation" &&
+        (t.assignment.reviewWorkflow === "teamlead" ||
+          s.tasks.some((r) => r.assignment?.role === "review" && r.deps.includes(t.id)));
+      if (reviewed) {
+        const gate = integrationStatus(s, t.id);
+        check(gate.ready, gate.next);
+      }
       check(
         !("snapshot" in e) && typeof captureDelivery === "function",
         "Capture delivery from Git",
@@ -434,6 +512,11 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         runtime: e.runtime,
       });
       check(snapshot.commit === e.commit, "Worker commit mismatch");
+      if (reviewed && snapshot.integration?.commit !== e.commit)
+        check(s.tasks.some((candidate) => candidate.assignment?.leadIntegration &&
+          candidate.commit === snapshot.integration?.commit && candidate.deps.includes(t.id) &&
+          candidate.pins[t.id] === t.commit && integrationStatus(s, candidate.id).ready),
+          "Check, independently review and evaluate the exact lead integration commit first.");
       t.delivery = { ...e, snapshot };
       break;
     }
@@ -465,6 +548,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         "This older review has no approved driver. Propose a new review assignment for the verdict",
       );
       const repeated = checkRepeat(t, e);
+      queueEvaluation(s, t, e);
       // Stored apart from reviews so that no reader can mistake it for a clean verdict.
       if (verdict === "clarify") {
         (t.clarifications ??= []).push(e);
@@ -532,6 +616,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
     }
     case "accept":
       evidence();
+      check(t.assignment?.role !== "evaluation", "Evaluation is advisory, never local acceptance.");
+      check(!evaluationGate(s, t), "Finish the independent evaluation first.");
       check(s.phase === "open", "Resume first");
       check(
         !t.hold &&

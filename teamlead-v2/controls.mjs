@@ -810,6 +810,17 @@ export function recoveryView(s, snapshot, options) {
   return { report: { ...report, missed, conflicts, recovery }, attempts };
 }
 
+// Preserve real native outcomes even on a mismatch. The recorded attempt
+// cannot later be used as evidence for a different approved route.
+export function recordRouteMismatch(a, ...observations) {
+  if (observations.some((v) => v && (
+    (v.providerInstanceId != null && v.providerInstanceId !== a.target.providerInstanceId) ||
+    (v.driverKind != null && v.driverKind !== a.driverKind) ||
+    (v.executedModel != null && v.executedModel !== a.target.model) ||
+    (v.model != null && v.model !== a.target.model)
+  ))) a.identityMismatch = true;
+}
+
 // Consume a stock task snapshot supplied on a native signal or during recovery.
 // Receipt time only bounds source dates. It never proves progress or completion.
 export function reconcile(s, t, a, e) {
@@ -865,6 +876,7 @@ export function reconcile(s, t, a, e) {
   const model = activity(s, [t]).get(a.key);
   const accepted = done || updateNative(s, model, run, n, Date.now(), e.question);
   if (done) finishRun(model, run);
+  if (accepted && s.evaluationPolicy) recordRouteMismatch(a, n, n.target, e);
   if (accepted && run === latest)
     for (const key of ["executedModel", "actualOptions", "branch", "metrics"])
       if (e[key] != null) a[key] = e[key];

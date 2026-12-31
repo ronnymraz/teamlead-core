@@ -24,7 +24,7 @@ const plain = (v) =>
     .join(" ") || v.trim();
 const PLACEHOLDER =
   /^(?:n\/?a|none|unknown|tbd|todo|not (?:run|tested|checked|available)|[^\p{L}\p{N}]+)\.?$/iu;
-const stated = (v) => text(v) && !PLACEHOLDER.test(v.trim());
+export const stated = (v) => text(v) && !PLACEHOLDER.test(v.trim());
 
 const OUTER = [
   "attempt",
@@ -297,6 +297,39 @@ export function correctionNeeds(t, checkFailed) {
   };
 }
 
+// A priority cannot withdraw a verdict. On a mixed report only spend a
+// correction on findings independently supported by every objecting review.
+export function correctionScope(board, t, checkFailed) {
+  const needs = correctionNeeds(t, checkFailed);
+  if (!board.evaluationPolicy || t.assignment?.role !== "implementation") return needs;
+  const held = new Set();
+  for (const r of unresolved(t)) {
+    const evaluation = t.evaluations?.find((q) => q.review === r.key);
+    for (const id of r.findings)
+      if (evaluation?.decisions.find((item) => item.id === id)?.decision !== "fix-now") held.add(id);
+  }
+  const findings = needs.findings.filter((id) => !held.has(id));
+  const pending = [...held, ...openQuestions(t).map((q) => q.id)];
+  const blocked = needs.disputed.length || (held.size && !findings.length && !checkFailed);
+  return { ...needs, findings, pending, blocked: !!blocked };
+}
+
+// Items deliberately left out of a correction must be addressed explicitly
+// on the new result. A generic clean report cannot erase them.
+export function outstandingCarry(t) {
+  if (!t.carry?.length) return [];
+  const a = t.attempts.at(-1);
+  const addressed = new Set();
+  for (const e of t.answers ?? [])
+    if (e.commit === t.commit && e.rev > a.resultRev) addressed.add(e.question);
+  for (const e of verdicts(t)) {
+    if (e.attempt !== a.key || e.rev <= a.resultRev) continue;
+    for (const item of e.reviewEvidence.items)
+      if (item.disposition !== "needs-evidence") addressed.add(item.id);
+  }
+  return t.carry.filter((id) => !addressed.has(id));
+}
+
 // Returns whether the event repeats a disputed finding with new evidence. That answers an
 // evidence question, so it is not another rejection.
 export function checkRepeat(t, e) {
@@ -374,7 +407,8 @@ export function validateCorrection(board, t, correction, checkFailed) {
   const need = (ok, reason) => {
     if (!ok) throw Error(reason);
   };
-  const { needed, findings, disputed: contested } = correctionNeeds(t, checkFailed);
+  const { needed, findings, disputed: contested, pending, blocked } = correctionScope(board, t, checkFailed);
+  need(!blocked, "Resolve disputed findings or obtain evidence supporting a fix-now correction first.");
   need(
     needed,
     contested.length
@@ -421,6 +455,7 @@ export function validateCorrection(board, t, correction, checkFailed) {
   return {
     baseline,
     findings: [...findings],
+    ...(pending?.length && { pending }),
     ...(priorities.length && { priorities: structuredClone(priorities) }),
     cause,
     remedy,
@@ -447,7 +482,7 @@ export function repeatsFailedStrategy(board, t, { base, strategy }) {
 }
 
 // Older findings can be prose. Only short identifiers leave the board through status.
-const label = (id) => (/^\w[\w.:-]{0,79}$/.test(id) ? id : "unnamed");
+export const label = (id) => (/^\w[\w.:-]{0,79}$/.test(id) ? id : "unnamed");
 
 export function reviewDisposition(t, { approved, checkStatus }) {
   const { findings, disputed: contested } = correctionNeeds(t, checkStatus === "failed");
