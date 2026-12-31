@@ -382,9 +382,9 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
       revision = out.revision;
       return out;
     };
-    const tasksFor = (baseSha, suffix = "") => [
+    const tasksFor = (baseSha, suffix = "", workerId = "W" + suffix) => [
       {
-        id: "W" + suffix,
+        id: workerId,
         title: "Edit " + writePath,
         role: "implementation",
         scope: writePath,
@@ -400,7 +400,7 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
         id: "R" + suffix,
         title: "Inspect " + writePath,
         role: "review",
-        deps: ["W" + suffix],
+        deps: [workerId],
         scope: writePath,
         checks: "diff",
         repository: project,
@@ -557,9 +557,8 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
   left.send(left.event("accept", { id: "W", attempt: resW.key, commit: cleanSha, reason: "scoped" }));
   const prop2 = left.event("propose", {
     catalog,
-    tasks: [...left.tasksFor(base), ...left.tasksFor(base, "2").slice(1)],
+    tasks: left.tasksFor(base, "2", "W"),
   });
-  prop2.tasks[3].deps = ["W"];
   left.send(prop2);
   left.send(left.event("approve", { proposal: prop2.key, proposalDigest: left.run(["show"]).proposal.digest, reason: "re-review" }));
   const resR2 = left.event("reserve", {
