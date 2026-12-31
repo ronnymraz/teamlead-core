@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { attemptEvidence } from "./teamlead-v2/progress.mjs";
 import { apply } from "./teamlead-v2/policy.mjs";
+import { progressEvidence } from "./teamlead-v2/adaptive.mjs";
 
 const cli = resolve("teamlead-v2/tl.mjs");
 // The same lifecycle applies with and without task boundaries. A Core that has them also
@@ -504,7 +505,10 @@ for (const [part, ran] of Object.entries(recorded)) {
     f.run("F", f.base, "verified", approved);
     f.accept("F");
     assert.deepEqual(f.ready(), ["W", "X"]);
+    const verified = () => ["D", "F"].map((id) => progressEvidence(f.show(), id).verified);
+    assert.deepEqual(verified(), [true, true]);
     saved(f, "D", ran);
+    assert.deepEqual(verified(), [false, false]);
 
     // X depends on D only through F. Reading the board must already show both as waiting.
     assert.deepEqual(f.ready(), []);
