@@ -512,3 +512,33 @@ test("reaffirming an automatic lesson refreshes one proof and preserves adjacent
   assert.ok(f.capture().verified);
   assert.equal(memory(f.p, "read", path).revision, after.revision);
 });
+
+test("changed coverage returns to review and replaces the withheld proof only on approval", (t) => {
+  const f = fixture(t);
+  const row = reviewed(f);
+  assert.ok(f.capture().verified);
+  const path = "topics/verified.md";
+  const prior = memory(f.p, "read", path);
+  const caseIds = ["export-column", "export-removal"];
+  f.command("update", {
+    id: row.id, revision: row.revision, reviewer: "second", reason: "Checked expanded coverage",
+    resolved: true, lesson: "Keep the team column", caseIds,
+    verification: {
+      revision: f.board().tasks[0].commit, caseIds, result: "passed", kind: "test",
+      baseline: "runs/failing", control: "runs/ordinary", evidence: "runs/expanded",
+    },
+  });
+  assert.ok(f.capture().verified);
+  assert.equal(memory(f.p, "read", path).revision, prior.revision);
+  assert.equal(f.command("brief", query).lessons.length, 0);
+  const [candidate] = f.command("candidates", {}).candidates;
+  assert.deepEqual(candidate.replaces, { path, line: 1 });
+  const decision = { path, revision: prior.revision, id: candidate.id, reviewer: "owner" };
+  assert.throws(() => f.command("promote", { ...decision, revision: "new" }), /Conflict/);
+  assert.throws(() => f.command("promote", { ...decision, path: "topics/other.md" }), /original/);
+  f.command("promote", decision);
+  assert.equal(f.command("brief", query).lessons.length, 1);
+  assert.equal(f.command("candidates", {}).candidates.length, 0);
+  assert.equal(memory(f.p, "read", path).content.split("tl:lesson").length, 2);
+  assert.throws(() => f.command("promote", decision), /changed candidate/);
+});
