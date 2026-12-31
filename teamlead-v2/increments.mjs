@@ -125,7 +125,9 @@ function assessment(board, members, byId, checkout, authorized) {
     members.some(
       (t) =>
         t.assignment.branch !== branch ||
-        (checkout.repository !== undefined && checkout.repository !== t.assignment.repository),
+        (checkout.matchesRepository
+          ? !checkout.matchesRepository(t, board.environment)
+          : checkout.repository !== undefined && checkout.repository !== t.assignment.repository),
     )
   )
     return { blocked: "Verify the approved repository, branch, clean checkout and current HEAD." };

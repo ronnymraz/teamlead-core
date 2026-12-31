@@ -460,6 +460,12 @@ test("old boards retain independent review requirements and current proposals re
   assert.deepEqual(f.plan().ready, ["B"]);
   f.checkout.repository = "/elsewhere";
   assert.deepEqual(f.plan().ready, []);
+  f.checkout.matchesRepository = (task, environment) =>
+    environment === binding.environment && task.assignment.repository === "/app";
+  assert.deepEqual(f.plan().ready, ["B"]);
+  f.checkout.matchesRepository = () => false;
+  assert.deepEqual(f.plan().ready, []);
+  delete f.checkout.matchesRepository;
   f.checkout.repository = "/app";
   f.checkout.dirty = true;
   assert.deepEqual(f.plan().ready, []);

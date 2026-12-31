@@ -1,4 +1,3 @@
-import { squashGroupHead } from "./increments.mjs";
 import { assertAvailable } from "./selection.mjs";
 import { assertLaunchBudget, occupancy } from "./budget.mjs";
 import {
@@ -25,7 +24,7 @@ import {
   validateVerdict,
 } from "./review-policy.mjs";
 import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
-import { applyIncrement } from "./increments.mjs";
+import { applyIncrement, squashGroupHead } from "./increments.mjs";
 import { approveRetirement } from "./retirement.mjs";
 import { validateLandingApproval } from "./landing.mjs";
 import { isDeepStrictEqual } from "node:util";

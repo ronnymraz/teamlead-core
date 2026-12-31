@@ -13,7 +13,7 @@ import { grokReadiness } from "./grok.mjs";
 import { restoreAt } from "./recovery.mjs";
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { independentReview, integrationStatus, preflight } from "./integration.mjs";
+import { git as localGit, independentReview, integrationStatus, preflight } from "./integration.mjs";
 import { controlStatus, recoveryPlan } from "./controls.mjs";
 import { hostStatus, updateHost } from "./claims.mjs";
 import { reviewBrief, workerBrief } from "./review-brief.mjs";
@@ -220,7 +220,26 @@ function run() {
     const state = selectBoard(p.root, thread, id);
     return { ...startup(p, state), memory: startupMemory(p, state) };
   }
-  const destination = () => ({ ...checkout(p.root), repository: p.root });
+  const destination = () => {
+    const current = checkout(p.root);
+    return {
+      ...current,
+      repository: p.root,
+      matchesRepository(task, environment) {
+        const { host, repository, base } = task.assignment;
+        try {
+          if (host === environment)
+            return fs.realpathSync(repository) === fs.realpathSync(p.root);
+          // Remote paths have no local meaning. Bind the confirmed native host
+          // and require the approved base in the primary branch's history.
+          return task.attempts.at(-1)?.remoteChild?.environmentId === host &&
+            localGit(p.root, ["merge-base", "--is-ancestor", base, current.head], { allowOne: true }) !== null;
+        } catch {
+          return false;
+        }
+      },
+    };
+  };
   if (cmd === "workflow") return configuredWorkflow(p.root);
   const verifyBase = (state) => {
     let git;
