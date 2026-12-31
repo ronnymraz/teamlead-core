@@ -15,6 +15,7 @@ const binding = { project: "fixture", environment: "local", lead: "owner" };
 const target = { providerInstanceId: "dev", model: "test", options: {} };
 const catalog = {
   providers: [
+    { providerInstanceId: "evaluator", driverKind: "third", canRunChildTask: true, models: [{ id: "test" }] },
     {
       providerInstanceId: "dev",
       driverKind: "test",
@@ -88,6 +89,8 @@ test("opt-in compaction preserves native identities, duplicate guards, holds, ev
     tasks: [
       { ...common, id: exact.id, title: "Work", role: "implementation", target },
       { ...common, id: "R", title: "Review", role: "review", target: reader, deps: [exact.id] },
+      { ...common, id: "E", title: "Evaluate", role: "evaluation",
+        target: { ...target, providerInstanceId: "evaluator" }, deps: ["R"] },
     ],
   });
   batch({ op: "approve", proposal: "k2", reason: "approved review" });

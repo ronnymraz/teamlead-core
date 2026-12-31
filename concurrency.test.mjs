@@ -25,18 +25,41 @@ const env = {
   GIT_ALLOW_PROTOCOL: "",
 };
 const catalog = {
-  providers: ["codex", "claude"].map((driverKind) => ({
+  providers: ["codex", "claude", "antigravity"].map((driverKind) => ({
     driverKind,
     providerInstanceId: driverKind + "-test",
     canRunChildTask: true,
     models: [{ id: "m" }],
   })),
 };
-const [author, reviewer] = catalog.providers.map(({ providerInstanceId }) => ({
+const [author, reviewer, evaluator] = catalog.providers.map(({ providerInstanceId }) => ({
   providerInstanceId,
   model: "m",
   options: {},
 }));
+
+function evaluateApproval(team, reviewerId, id) {
+  const state = team.run(["show"]);
+  const pending = state.tasks.find((t) => t.id === reviewerId).evaluation;
+  assert.equal(pending.status, "pending");
+  const { commit, review, reviewerAttempt, evidenceDigest } = pending;
+  const proposal = state.proposal.key;
+  const base = state.tasks.find((t) => t.id === id).assignment.base;
+  const reserve = team.event("reserve", {
+    id, proposal, catalog, base, target: evaluator, strategy: "inspect exact report", why: "independent",
+  });
+  team.send(reserve);
+  const attempt = reserve.key;
+  const { clientRequestId } = team.send(team.event("launch", { id, attempt, proposal, catalog }));
+  team.send(team.event("reconcile", {
+    id, attempt, commit, source: "wake", clientRequestId, executedModel: evaluator.model,
+    native: { taskId: "assessment-" + id, childThreadId: "independent-" + id,
+      childRunId: "run-" + id, status: "completed", workState: "result_available", hasPendingChildRuns: false },
+    result: JSON.stringify({ commit, review, reviewerAttempt, evidenceDigest, priorities: [],
+      proof: "Verified the exact clean report and controls" }),
+  }));
+  assert.equal(team.run(["show"]).tasks.find((t) => t.id === reviewerId).evaluation.status, "complete");
+}
 
 // Stop immediately before atomic publication, then exit after the real rename,
 // losing both the CLI reply and lock cleanup. Pipe EOF releases the writer.
@@ -136,6 +159,7 @@ async function cycle(t, reverse) {
         writePaths: [path],
       },
       { ...common, id: "R", title: "Inspect", target: reviewer, role: "review", deps: ["W"] },
+      { ...common, id: "E", title: "Evaluate", target: evaluator, role: "evaluation", deps: ["R"] },
     ];
     const plan = event("propose", { catalog, tasks }, 1);
     send(event("init", { goal: lead }), plan, event("budget", { external }, 2));
@@ -283,6 +307,7 @@ async function cycle(t, reverse) {
   });
   a.run(["event"], { ...verdict, reviewerAttempt: first.key }, /fresh independent review/);
   a.send(verdict);
+  evaluateApproval(a, "R", "E");
   assert.equal(a.run(["integration", "W"]).action, "preflight");
   a.run(["preflight"], { ...input, commit: base }, /Stale worker result/);
   assert.equal(a.run(["preflight"], input).mode, "merge");
@@ -381,6 +406,11 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
         base: baseSha,
         target: reviewer,
         why: "independent",
+      },
+      {
+        id: "E" + suffix, title: "Evaluate " + writePath, role: "evaluation",
+        deps: ["R" + suffix], scope: writePath, checks: "report", repository: project,
+        branch: "main", base: baseSha, target: evaluator, why: "independent",
       },
     ];
     send(event("init", { goal: lead }));
@@ -499,6 +529,7 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
       proof: "provisional",
     }),
   );
+  evaluateApproval(left, "R", "E");
   const badInput = {
     id: "W",
     attempt: resW.key,
@@ -524,9 +555,9 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
   left.send(left.event("accept", { id: "W", attempt: resW.key, commit: cleanSha, reason: "scoped" }));
   const prop2 = left.event("propose", {
     catalog,
-    tasks: [...left.tasksFor(base), left.tasksFor(base, "2")[1]],
+    tasks: [...left.tasksFor(base), ...left.tasksFor(base, "2").slice(1)],
   });
-  prop2.tasks[2].deps = ["W"];
+  prop2.tasks[3].deps = ["W"];
   left.send(prop2);
   left.send(left.event("approve", { proposal: prop2.key, proposalDigest: left.run(["show"]).proposal.digest, reason: "re-review" }));
   const resR2 = left.event("reserve", {
@@ -566,6 +597,7 @@ test("three simultaneous leads survive dead-lock crash, scoped landing rebase an
       proof: "clean",
     }),
   );
+  evaluateApproval(left, "R2", "E2");
   const cleanInput = { ...badInput, commit: cleanSha };
   const cleanReq = left.run(["landing-request"], cleanInput);
   left.send({ ...cleanReq, key: "ap-clean", reason: "owner approved" });
