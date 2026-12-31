@@ -151,6 +151,14 @@ Two active entries with the same key and different values prompt a review. Use a
 
 To prepare a handoff, the lead runs `handoff digest` and adds verified decisions, proof, open questions and next steps before saving through [the memory commands](teamlead-v2/EVENTS.md#session-reports). The preview contains no free-form task descriptions or conversation text. Saving replaces the generated block only. Use a new dated file each day and keep prior sessions intact.
 
+## Deliver changes independently
+
+Each implementation can move through checks and delivery as soon as its dependencies allow. Ask for a shared `deliveryGroup` in the proposal when changes must land together. The lead can inspect `tlv2 increments` to see which results are ready and what is blocking the others. Approval to open a PR and permission to merge are separate decisions. A recorded PR request survives a restart.
+
+The lead updates a private dated digest when work finishes or changes. Startup includes memory pointers only. The lead can retrieve relevant lessons, inspect unresolved incidents and add handoff notes separately. A failed capture leaves the board intact and blocks automatic cleanup until memory is verified.
+
+Worktree cleanup is opt-in. For example, ask the lead to retire each eligible local worker after its changes land. The lead verifies delivery, memory, ownership, branch recovery and all paired checkouts. Local changes, ignored files or uncertain evidence keep the worktree in place. TeamLead can request native T3 settlement once. T3 controls removal according to its settings. A pending cleanup stays pending until both Git and the filesystem confirm removal. TeamLead never changes the cleanup setting or deletes branches.
+
 ## Optional custom web client
 
 The bundled client is sufficient. The optional dashboard is a version-specific snapshot of the web client. It may need a rebuild after a T3 update. Core has no dependency on this snapshot. Choose **New TeamLead** beside **New thread** or in the command palette to open a chat draft. Check the project, choose a provider with the skill, and type your goal after `$teamlead-v2`. Nothing is sent until you send the message. A fresh draft leaves any active team in place.

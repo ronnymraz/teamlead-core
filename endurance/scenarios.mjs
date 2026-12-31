@@ -231,11 +231,28 @@ function createTeamHandle(f, lead, storageId, writeRoot) {
     }
   }
 
+  const capturedDigests = new Map();
   function send(...events) {
     const payload = events.length === 1 ? events[0] : events;
     const result = run(["event"], payload);
     recordInShadow(events);
     assert.equal(result.revision, history.length, `${lead} revision mismatch`);
+    if (result.learning) {
+      const { verified, digest, revision, session: capturedSession } = result.learning;
+      assert.equal(verified, true);
+      assert.equal(capturedSession, session);
+      assert.equal(revision, history.length);
+      const id = sha256(JSON.stringify([binding.environment, binding.project, lead]));
+      const suffix = sha256(id + "/" + session);
+      const path = `sessions/${localDateIso(f.getClock())}-000000-tl-${suffix}.md`;
+      assert.equal(digest.path, path);
+      assert.match(digest.revision, /^[a-f0-9]{64}$/);
+      const prior = capturedDigests.get(path);
+      if (prior && prior !== digest.revision)
+        f.expectFile(join(f.primary, ".git/teamlead-v2-backups", prior + ".md"), prior);
+      f.expectFile(join(f.primary, ".teamlead/memory", path), digest.revision);
+      capturedDigests.set(path, digest.revision);
+    }
     return result;
   }
 

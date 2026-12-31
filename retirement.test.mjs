@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readdirSync } from "node:fs";
@@ -25,7 +26,7 @@ function fixture(t, paired = false) {
     const worker = join(dir, "workspace", name);
     git(dir, ["init", "--template=", "-qb", "main", primary]);
     writeFileSync(join(primary, "code"), "accepted");
-    git(primary, ["add", "."]);
+    git(primary, ["add", "--", "code"]);
     git(primary, [
       "-c",
       "user.name=Test",
@@ -117,14 +118,7 @@ function fixture(t, paired = false) {
     reason: "owner requested cleanup after delivery",
   };
   const before = structuredClone(board);
-  approveRetirement(board, approval);
-  // Mimic the event switch which is wired separately by the lead.
-  board.history.push({
-    key: approval.key,
-    at: new Date().toISOString(),
-    payload: JSON.stringify(approval),
-  });
-  board.revision++;
+  apply(board, approval);
   writer(root, binding, {}).save(board, "test");
   const digest = sessionReport(project, board, binding.lead, "digest");
   const receipt = memory(project, "digest", "sessions/fixture.md", "new", digest);
@@ -335,4 +329,45 @@ test("damaged journal blocks another settlement even if all files are clean", (t
   const replay = run({ preview: false });
   assert.equal(replay.status, "retained");
   assert.equal(replay.action, undefined);
+});
+
+test("the CLI binds retirement to captured memory and persists paired cleanup only once", (t) => {
+  const { checkouts, project, input } = fixture(t, true);
+  const run = cliFor(project);
+  const receipt = run(["memory", "capture"]);
+  assert.equal(receipt.verified, true);
+  input.memory = receipt.digest;
+  input.live.observedAt = new Date().toISOString();
+  assert.equal(run(["retirement", "preview"], input).status, "ready");
+  assert.equal(run(["retirement", "claim"], input).action?.action, "settle");
+  assert.equal(run(["retirement", "claim"], input).action, undefined);
+  const current = () => run(["show", "task", "W"]).task.retirement.status;
+  assert.equal(current(), "pending");
+  checkouts.forEach(cleanup);
+  assert.equal(run(["retirement", "verify"], input).status, "removed");
+  assert.equal(current(), "removed");
+});
+
+function cliFor(project) {
+  return (args, data = {}) =>
+    JSON.parse(execFileSync(process.execPath, [join(import.meta.dirname, "teamlead-v2/tl.mjs"), ...args], {
+      cwd: project.root,
+      env: { ...process.env, T3CODE_THREAD_ID: "owner" },
+      input: JSON.stringify(data),
+      encoding: "utf8",
+      stdio: "pipe",
+    }));
+}
+
+test("the CLI records why an unsafe checkout was retained without issuing settlement", (t) => {
+  const { project, input, journals, checkouts } = fixture(t);
+  const run = cliFor(project);
+  writeFileSync(join(checkouts[0].worker, "local"), "unsaved");
+  const result = run(["retirement", "claim"], input);
+  assert.equal(result.status, "retained");
+  assert.equal(result.action, undefined);
+  assert.deepEqual(journals(), []);
+  const saved = run(["show", "task", "W"]).task.retirement;
+  assert.equal(saved.status, "retained");
+  assert.equal(saved.reason, result.reason);
 });

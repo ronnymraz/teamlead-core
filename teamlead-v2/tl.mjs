@@ -1,3 +1,6 @@
+import { captureLearning, startupMemory } from "./learning.mjs";
+import { planIncrements, refreshIncrements } from "./increments.mjs";
+import { retirementRequest, runRetirement } from "./retire-command.mjs";
 import { excerpt, guide, inspect, startup } from "./startup.mjs";
 import { configuredWorkflow } from "./workflow.mjs";
 import { budgetFields } from "./budget.mjs";
@@ -140,6 +143,8 @@ function board(s) {
           (running ? " | reload verified" : " | reload unverified"),
       );
     }
+    if (t.increment) out.push("Delivery: " + t.increment.status + " | " + t.increment.reason);
+    if (t.retirement) out.push("Worktree: " + t.retirement.status + " | " + t.retirement.reason);
     if (t.stale) out.push("Upstream changed. Revalidate this task.");
     if (t.question) out.push("Question: " + t.question);
     if (t.hold) out.push("Hold for fresh Gemini assessment");
@@ -207,8 +212,10 @@ function run() {
   if (cmd === "startup") {
     check(args.length === 1, "Use startup [--session ID]");
     check(thread || id, "Use sessions to verify the lead and specify --session ID outside T3.");
-    return startup(p, selectBoard(p.root, thread, id));
+    const state = selectBoard(p.root, thread, id);
+    return { ...startup(p, state), memory: startupMemory(p, state) };
   }
+  const destination = () => ({ ...checkout(p.root), repository: p.root });
   if (cmd === "workflow") return configuredWorkflow(p.root);
   const verifyBase = (state) => {
     let git;
@@ -241,6 +248,16 @@ function run() {
     return retention(p, sub, input, thread);
   }
   if (cmd === "memory") {
+    if (sub === "capture") {
+      check(args.length === 2, "Use memory capture [--session ID]");
+      return locked(p, () => {
+        const state = selectBoard(p.root, thread, id);
+        check(thread && state?.lead === thread, "Capture requires the owning lead");
+        const receipt = captureLearning(p, state, thread);
+        refreshSupervision(p, [{ id: writer(p.root, state, { targetOnly: true }).id, state }]);
+        return receipt;
+      });
+    }
     if (sub === "excerpt") {
       check(path && args.length <= 4, "Use memory excerpt PATH [OFFSET]");
       return excerpt(memory(p, "read", path), expected);
@@ -256,6 +273,15 @@ function run() {
     return locked(p, () => memory(p, sub, path, expected, text));
   }
   if (cmd === "sessions") return listSessions(p.root);
+  if (cmd === "retirement-request" || cmd === "retirement") {
+    const input = JSON.parse(stdin());
+    return locked(p, () => {
+      const state = selectBoard(p.root, thread, id);
+      check(thread && state?.lead === thread, "Retirement requires the owning lead");
+      if (cmd === "retirement-request") return retirementRequest(state, input);
+      return runRetirement(p, state, thread, sub, input, board);
+    });
+  }
   if (cmd === "land" || cmd === "landing-request") {
     const input = JSON.parse(stdin());
     return locked(p, () => {
@@ -276,6 +302,14 @@ function run() {
       if (sub === "status") return hostStatus(p, input);
       check(sub === "update" && thread === state.lead, "Host update requires owning lead");
       return updateHost(p, input);
+    }
+    if (cmd === "increments") {
+      check(state, "No matching team");
+      const plan = planIncrements(state, destination());
+      if (!sub) return plan;
+      const row = plan.tasks.find((r) => r.id === sub);
+      check(row, "Unknown implementation");
+      return row;
     }
     if (cmd === "integration") {
       check(state, "No matching team");
@@ -314,7 +348,7 @@ function run() {
     if (cmd === "show") return inspect(state, args.slice(1)) ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
-      "Use startup, guide, workflow, sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
+      "Use startup, guide, increments, retirement-request, retirement, workflow, sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
     );
   }
   const data = JSON.parse(sub ?? stdin());
@@ -333,6 +367,10 @@ function run() {
       events.length === 1 || !events.some((e) => e.op === "approve-landing"),
       "Record local landing approval separately",
     );
+    const solo = events.some((e) => ["increment", "approve-retirement"].includes(e.op));
+    check(!events.some((e) => e.op === "retirement-observation"), "Use retirement verify");
+    check(!solo || (events.length === 1 && thread && thread === events[0].lead),
+      "Record a single delivery or retirement decision in the owning lead thread");
     const first = events[0];
     if (first.op === "approve-landing")
       check(thread && thread === first.lead, "Landing requires owning lead");
@@ -354,6 +392,7 @@ function run() {
     });
     check(id === undefined || store.id === id, "Session does not match event");
     let s = store.state;
+    let refreshDelivery = false;
     for (const { catalog, capacity, ...e } of events) {
       const replayInit = e.op === "init" && s && e.key === s.history[0].key;
       if (!replayInit && (e.session !== undefined || s?.previousSession))
@@ -378,17 +417,32 @@ function run() {
       }
       if (e.op === "budget") assertBudget(s, e, store.peers);
       let workflow;
-      apply(s, e, {
+      const changed = apply(s, e, {
         catalog,
+        destination,
         defaultWorkflow: () => (workflow ??= configuredWorkflow(p.root).reviewWorkflow),
         captureDelivery: (input) => captureDelivery({ ...input, primaryRepo: p.root }),
         verifyBase: verifyBase(s),
       });
+      if (changed && ["accept", "delivery", "change", "check", "review", "resolve", "assess"].includes(e.op))
+        refreshDelivery = true;
+    }
+    // Side effects stay outside the replayable reducer. Never require a clean Git
+    // observation to record a stop, cancellation, or terminal native result.
+    if (refreshDelivery) {
+      let current;
+      try { current = destination(); } catch { /* Unavailable Git evidence blocks readiness. */ }
+      refreshIncrements(s, current);
     }
     store.save(s, board(s));
+    const capture = thread === s.lead && events.some((e) => e.correction ||
+      ["reconcile", "accept", "delivery", "change", "close", "approve-retirement"].includes(e.op) ||
+      (e.op === "increment" && e.status === "merged"));
+    const learning = capture ? captureLearning(p, s, thread) : undefined;
     refreshSupervision(p, [{ id: store.id, state: s }]);
     return {
       revision: s.revision,
+      ...(learning && { learning }),
       ...(first.op === "launch"
         ? { clientRequestId: current(s.tasks.find((t) => t.id === first.id)).clientRequestId }
         : {}),

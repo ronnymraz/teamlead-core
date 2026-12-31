@@ -69,7 +69,7 @@ function fixture(t, { path = "code", allowed = "code", diverge, workflow } = {})
     apply(
       board,
       { ...binding, op, key, rev: board.revision, ...fields },
-      { catalog, verifyBase: () => {} },
+      { catalog, verifyBase: () => {}, destination: () => ({ head: expectedHead, branch: "main" }) },
     );
   send("init", "init");
   const tasks = ["W", "R"].map((id, i) => ({
@@ -150,6 +150,14 @@ function fixture(t, { path = "code", allowed = "code", diverge, workflow } = {})
     expectedBranch: "main",
     approvalKey: "once",
   };
+  if (diverge) {
+    assert.throws(() => landingRequest(board, input), /Recheck/);
+    send("increment", "rechecked", {
+      ...result, session: board.history[0].at, status: "rechecked",
+      proposal: board.proposal.key, proposalDigest: board.proposal.digest,
+      expectedHead, expectedBranch: "main", proof: "checked changed destination",
+    });
+  }
   const decision = {
     ...landingRequest(board, input),
     key: "once",
@@ -416,4 +424,9 @@ test("project workflow requires exact landing consent without manufacturing a ve
 test("PR and independent workflows cannot use a project-only fast-forward", (t) => {
   assert.throws(() => fixture(t, { workflow: "pull-request" }), /pull request workflow/);
   assert.throws(() => fixture(t, { workflow: "teamlead" }), /clean review/);
+});
+
+test("an independent result also needs a recheck after the destination moves", (t) => {
+  const { board, input } = fixture(t, { workflow: "project" });
+  assert.throws(() => landingRequest(board, { ...input, expectedHead: "f".repeat(40) }), /Recheck/);
 });

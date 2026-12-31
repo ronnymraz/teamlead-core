@@ -45,7 +45,8 @@ export function landingRequest(board, input) {
   check(workflow !== "pull-request", "Use the approved pull request workflow instead of local landing");
   // The journal authorizes one fast-forward of one worker. It cannot
   // authorize part of an atomic group or supersede a claimed PR.
-  if (assignment.deliveryGroup || worker.increment?.pr || worker.deps.length) {
+  if (assignment.deliveryGroup || worker.increment?.pr || worker.deps.length ||
+      assignment.base !== expectedHead || assignment.branch !== expectedBranch) {
     const plan = planIncrements(board, { head: expectedHead, branch: expectedBranch });
     const row = plan.tasks.find((r) => r.id === id);
     check(row.members.length === 1, "Cannot land one member of an atomic deliveryGroup");

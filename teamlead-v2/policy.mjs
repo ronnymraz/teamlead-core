@@ -24,6 +24,8 @@ import {
   validateVerdict,
 } from "./review-policy.mjs";
 import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
+import { applyIncrement } from "./increments.mjs";
+import { approveRetirement } from "./retirement.mjs";
 import { validateLandingApproval } from "./landing.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { requireThat as check } from "./files.mjs";
@@ -128,13 +130,15 @@ export function reservationRoute(catalog, request) {
   check(str(driverKind), "Supply driverKind from the live provider catalog before reserving.");
   return { target, driverKind };
 }
-export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkflow } = {}) {
+export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkflow, destination, audit } = {}) {
   check(str(e.key), "Supply a stable unique event key");
   const seen = s.history.find((h) => h.key === e.key);
   if (seen) {
     check(isDeepStrictEqual(JSON.parse(seen.payload), e), "Event key already used");
     check(
-      e.op !== "launch" && !(e.op === "cancel" && e.status === "requested"),
+      e.op !== "launch" &&
+        !(e.op === "increment" && e.status === "intent") &&
+        !(e.op === "cancel" && e.status === "requested"),
       "Request already claimed. Reconcile with T3.",
     );
     return false;
@@ -392,6 +396,22 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       a.resultRev = e.rev;
       t.state = "completed";
       break;
+    case "increment":
+      applyIncrement(s, e, destination());
+      break;
+    case "approve-retirement":
+      check(s.phase === "open", "Resume before retirement");
+      approveRetirement(s, e);
+      break;
+    case "retirement-observation": {
+      const observed = audit?.();
+      check(observed && isDeepStrictEqual(observed, e.receipt) &&
+        observed.approvalKey === t.retirement?.approvalKey &&
+        e.id === observed.id && e.attempt === observed.attempt &&
+        t.retirement.commit === observed.commit, "Need a matching retirement journal");
+      t.retirement = { ...t.retirement, status: observed.status, reason: observed.reason };
+      break;
+    }
     case "approve-landing":
       validateLandingApproval(s, e);
       break;

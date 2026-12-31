@@ -27,7 +27,7 @@ export function startupMemory(p, board) {
     index: "MEMORY.md",
     digest: null,
     detail: [
-      "memory read PATH",
+      "memory excerpt PATH",
       "memory brief",
       "memory incident status",
       "memory incident outcomes",
@@ -268,4 +268,17 @@ export function captureLearning(p, board, thread) {
   } catch {
     return { verified: false, stage };
   }
+}
+
+// Preview only. A real claim always captures the current board under the lock.
+export function previewLearning(p, board, input) {
+  const path = startupMemory(p, board).digest;
+  if (!path || path !== input.memory?.path) return false;
+  const text = privateText(noteFile(p, path), 8 * 1024 * 1024);
+  if (!text || hash(text) !== input.memory.revision) return false;
+  const parts = text.split(/<!-- \/?tl:digest -->/);
+  const block = parts[1]?.match(/^\n([\s\S]*?)\n<!-- tl:capture ([a-f0-9]{64}) -->/);
+  if (parts.length !== 3 || !block || hash(block[1]) !== block[2]) return false;
+  const tasks = digestBody(board, checkout(p.root), [], []).split("\nIncidents:")[0];
+  return block[1].startsWith(tasks + "\nIncidents:");
 }

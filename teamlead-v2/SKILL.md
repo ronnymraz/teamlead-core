@@ -27,4 +27,6 @@ Run `tlv2 guide TOPIC` for each relevant step. These are mandatory sections of E
 - recovery for wakes, questions, lost replies, controls or reconciliation. Read task_status once on wake. Follow native next instructions. Never poll or wait on a delegated run. End the turn when only completion wakes remain.
 - remote before linked hosts or Grok Build. Use review before independent reviews and verdicts. Use correction before triage, retries, escalation or extensions. Never repeat a failed remedy without new evidence.
 - memory before assignments, capturing outcomes and delivery. Use scoped briefs and controls. Use delivery before checks, integration, publication, retirement or installation. Follow the approved workflow. Never infer permission to publish, merge, remove worktrees or install. Exact local fast-forwards need the owner's one-use decision.
+- After each verified result check `tlv2 increments` for independent work that can ship now. Respect explicit delivery groups. Reconcile PR claims before retrying. Use guide retirement only for owner-authorized cleanup after verified delivery. Check learning receipts and retry failed capture before retirement.
+
 - updates for reports. Lead with verified user impact, who acts next and any specific decision. Keep details private unless authorized.

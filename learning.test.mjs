@@ -45,6 +45,7 @@ function fixture(t) {
     execFileSync(process.execPath, [join(import.meta.dirname, "teamlead-v2/tl.mjs"), "event"], {
       cwd: root,
       input: JSON.stringify(e),
+      stdio: "pipe",
       env: { ...process.env, T3CODE_THREAD_ID: lead },
     });
     return e;
@@ -461,4 +462,31 @@ test("automatic guidance cannot outgrow the task or use a missing control", (t) 
   const path = f.file("incidents/" + row.id + ".json");
   fs.writeFileSync(path, "private-corrupt-record");
   assert.deepEqual(f.capture(), { verified: false, stage: "incidents" });
+});
+
+test("the CLI captures acceptance and reconciles a lost PR response independently", (t) => {
+  const { p, board, event, complete } = fixture(t);
+  const result = complete();
+  event("check", { ...result, pass: true, proof: "tests passed" });
+  event("accept", { ...result, reason: "verified" });
+  const { proposal } = board();
+  const intent = event("increment", {
+    ...result, status: "intent", authority: "open-pr", proposal: proposal.key,
+    proposalDigest: proposal.digest, expectedHead: result.commit, expectedBranch: "main",
+    prHead: result.commit, reason: "owner approved", proof: "verified local result",
+  });
+  assert.throws(() => event("increment", { ...intent, key: "duplicate", rev: board().revision }), /PR opening was claimed/);
+  const follow = { ...result, intentKey: intent.key };
+  event("increment", { ...follow, status: "unknown", proof: "lost reply" });
+  event("increment", {
+    ...follow, status: "pr-open", proof: "verified remote head",
+    prUrl: "https://github.com/example/project/pull/1", prHead: result.commit,
+  });
+  const output = execFileSync(process.execPath, [join(import.meta.dirname, "teamlead-v2/tl.mjs"), "increments"], {
+    cwd: p.root,
+    env: { ...process.env, T3CODE_THREAD_ID: "owner" },
+    encoding: "utf8",
+  });
+  assert.match(output, /pr-open/);
+  assert.equal(board().tasks[0].increment.status, "pr-open");
 });

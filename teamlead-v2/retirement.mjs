@@ -2,6 +2,9 @@ import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { requestId } from "./controls.mjs";
+import { planIncrements } from "./increments.mjs";
+import { approvedTask } from "./proposal.mjs";
+import { workflowOf } from "./workflow.mjs";
 import { deliveryReport } from "./delivery.mjs";
 import { atomic, hash, privateText, requireThat as check, safe } from "./files.mjs";
 import { independentReview, integrationStatus } from "./integration.mjs";
@@ -52,6 +55,13 @@ export function retirementRequest(board, { id, attempt, commit, checkouts }) {
       ),
     "Need a local, completed, isolated launch with an approved assignment",
   );
+  const assignment = approvedTask(board, task);
+  const increment = planIncrements(board).tasks.find((item) => item.id === id);
+  const requiresMerge = workflowOf(assignment) === "pull-request" || task.increment?.pr;
+  check(increment && (requiresMerge
+    ? increment.status === "merged"
+    : ["integrated", "published", "merged"].includes(increment.status)),
+    "Need verified delivery of the entire group and any recorded PR");
   for (const other of board.tasks) {
     if (!other.deps.includes(id)) continue;
     check(
@@ -384,8 +394,8 @@ export function retirement(
     ownership(project, board, task, checkouts);
     // The lead holds the memory writer lock. Also detect out-of-band digest edits
     // during the second Git inspection without invoking a custom adapter twice.
-    if (verifyMemory === verifyRetirementMemory)
-      check(verifyRetirementMemory(project, board, input) === true, "Memory changed");
+    if (verifyMemory === verifyRetirementMemory || !settle)
+      check(verifyMemory(project, board, input) === true, "Memory changed");
     idle(board, task, input);
     const claim = {
       ...result("pending", "Settlement claimed. Verify cleanup without retrying."),

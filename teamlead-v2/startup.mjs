@@ -18,6 +18,7 @@ export const topics = {
   memory: ["Project learning", "Memory edits", "Session reports"],
   delivery: ["Evidence and permissions", "Integration procedure", "Integration checks",
     "Delivery", "Local fast-forward", "Before assigning work and delivering it"],
+  retirement: ["Worktree retirement"],
   updates: ["Write updates for the person following the work", "Chat, dashboard and MCP summaries"],
 };
 
