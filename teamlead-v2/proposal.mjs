@@ -481,20 +481,25 @@ function matchesOptions(actual, requested) {
   return Object.entries(requested).every(([id, value]) => observed.get(id) === value);
 }
 
+// What T3 reported about an attempt has to agree with its assignment. A missing report is
+// not a mismatch.
+export function matchesAssignment(assignment, attempt) {
+  return assignment.base === attempt.base &&
+    assignment.host === attempt.host &&
+    (!assignment.driverKind || assignment.driverKind === attempt.driverKind) &&
+    same(assignment.target, attempt.target) &&
+    (attempt.executedModel == null || matchesModel(attempt)) &&
+    matchesOptions(attempt.actualOptions, assignment.target?.options ?? {});
+}
+
 export function approvedTask(board, task) {
   const assignment = approvedAssignments(board).find((a) => a.id === task.id);
-  const attempt = task.attempts.at(-1);
   check(
     assignment &&
       same(assignment, task.assignment) &&
       same(assignment.deps, task.deps) &&
       assignment.title === task.title &&
-      assignment.base === attempt.base &&
-      assignment.host === attempt.host &&
-      (!assignment.driverKind || assignment.driverKind === attempt.driverKind) &&
-      same(assignment.target, attempt.target) &&
-      (attempt.executedModel == null || matchesModel(attempt)) &&
-      matchesOptions(attempt.actualOptions, assignment.target.options),
+      matchesAssignment(assignment, task.attempts.at(-1)),
     "Result differs from the approved assignment",
   );
   return assignment;

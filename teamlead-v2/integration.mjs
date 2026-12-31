@@ -1,7 +1,7 @@
 import { rotationContext, rotationGuidance } from "./rotation.mjs";
 import { protocol, unusedReservation } from "./protocol.mjs";
 import { deferredReview, deferralGate } from "./deferral.mjs";
-import { continuationGate, continuationSubject, inspectionRecovery } from "./evaluation.mjs";
+import { continuationGate, continuationSubject, inspectionMismatch, inspectionRecovery } from "./evaluation.mjs";
 import { standaloneInspection } from "./progress.mjs";
 import { evaluationGate } from "./evaluation.mjs";
 import { workflowOf } from "./workflow.mjs";
@@ -39,6 +39,7 @@ function freshDependency(board, t, id, visited = new Set()) {
     upstream?.state === "accepted" &&
     completed(upstream) &&
     !upstream.hold &&
+    !inspectionMismatch(board, upstream) &&
     t.pins[id] === upstream.commit &&
     fresh(board, upstream, visited)
   );
@@ -213,7 +214,7 @@ export function integrationStatus(board, id) {
   const latest = t.reviews.findLast((r) => current(t, r) && text(r.reviewerAttempt));
   const review = latest && independentReview(board, latest) ? latest : null;
   const inspection = standaloneInspection(board, t);
-  const localAccepted = t.state === "accepted" && completed(t) && fresh(board, t);
+  const localAccepted = t.state === "accepted" && completed(t) && fresh(board, t) && !inspectionMismatch(board, t);
   const asked =
     t.assignment?.role === "review" &&
     t.deps

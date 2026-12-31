@@ -1,7 +1,7 @@
 import { consentRequest } from "./admission.mjs";
 import { rotationRequest } from "./rotation.mjs";
 import { deferralRequest } from "./deferral.mjs";
-import { continuationResolutionRequest, continuationRetired } from "./evaluation.mjs";
+import { continuationResolutionRequest, continuationRetired, inspectionMismatch } from "./evaluation.mjs";
 import { deliveryModeStatus, preferenceOnly, deliveryPermissionRequest, deliveryPolicyRequest } from "./delivery-mode.mjs";
 import { workStatus, runSummary } from "./run-status.mjs";
 import { statusSnapshot } from "./status.mjs";
@@ -168,6 +168,7 @@ function board(s) {
     }
     if (t.increment) out.push("Delivery: " + t.increment.status + " | " + t.increment.reason);
     if (t.retirement) out.push("Worktree: " + t.retirement.status + " | " + t.retirement.reason);
+    if (inspectionMismatch(s, t)) out.push(inspectionMismatch(s, t));
     if (t.stale) out.push("Upstream changed. Revalidate this task.");
     if (t.question) out.push("Question: " + t.question);
     if (t.hold) out.push("Hold for fresh Gemini assessment");

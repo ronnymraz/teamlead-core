@@ -12,7 +12,7 @@ import {
   checkOwnerLimits,
   standaloneInspection,
 } from "./progress.mjs";
-import { approvedAssignments, approvedTask, distinctProviders } from "./proposal.mjs";
+import { approvedAssignments, approvedTask, distinctProviders, matchesAssignment } from "./proposal.mjs";
 import {
   CONTINUATION_PROTOCOL_VERSION,
   OWNER_CONTINUATION_DECISIONS,
@@ -328,30 +328,59 @@ function planned(s, id) {
   return !plan || plan.tasks.some((a) => a.id === id);
 }
 
+// Formal reviews, evaluations and implementations compare their route when a verdict, a
+// decision or a landing uses them. Only acceptance uses an inspection, so it is compared here.
+// identityMismatch records a different provider, driver or model. The assignment also covers
+// the options. The task keeps the assignment it was approved with after an amendment omits it.
+export function inspectionMismatch(s, t) {
+  const a = last(t);
+  if (!protocol(s) || !standaloneInspection(s, t) || a?.state !== "completed") return null;
+  return a.identityMismatch || !matchesAssignment(t.assignment, a)
+    ? "This inspection ran on a different provider, driver, model or option than its approved assignment. Its result cannot be accepted or used."
+    : null;
+}
+
+// An earlier version could accept a mismatched inspection. Nothing that rests on one is a
+// settled dependency, also when other accepted work stands in between.
+export function dependencyAccepted(s, id) {
+  const seen = new Set();
+  const sound = (key) => {
+    if (seen.has(key)) return true;
+    seen.add(key);
+    const t = find(s, key);
+    return !t || (!inspectionMismatch(s, t) && t.deps.every(sound));
+  };
+  return find(s, id)?.state === "accepted" && (!protocol(s) || sound(id));
+}
+
 // Unfinished tasks that can start only after this inspection is accepted.
 export function inspectionDependents(s, t) {
   if (!protocol(s) || !standaloneInspection(s, t)) return [];
-  return s.tasks.filter((w) => w.deps.includes(t.id) && (w.state !== "accepted" || w.stale) &&
+  const mismatch = inspectionMismatch(s, t);
+  return s.tasks.filter((w) => w.deps.includes(t.id) && (w.state !== "accepted" || w.stale || mismatch) &&
     (active(last(w)) || planned(s, w.id)));
 }
 
 // An approved amendment left the inspection out and nothing waits for it or evaluates it.
 export function inspectionReplaced(s, t) {
   return protocol(s) && standaloneInspection(s, t) && t.attempts.length > 0 && !active(last(t)) &&
-    t.state !== "accepted" && t.continuation?.status !== "pending" && !planned(s, t.id) &&
+    (t.state !== "accepted" || inspectionMismatch(s, t)) && t.continuation?.status !== "pending" && !planned(s, t.id) &&
     !inspectionDependents(s, t).length;
 }
 
 // Proposals never include an evaluator for an inspection, so a continuation decision cannot
 // be obtained for one. The owner approves a new inspection instead. A failed check can also
-// pass when it is run again on the same result. This never permits a retry of the attempt.
+// pass when it is run again on the same result, but not when the attempt itself ran outside its
+// assignment. This never permits a retry of the attempt.
 export function inspectionRecovery(s, t) {
   if (!protocol(s) || !standaloneInspection(s, t)) return null;
   if (inspectionReplaced(s, t))
     return { action: "recorded", next: "This inspection was replaced. Its evidence stays on record." };
   const evidence = attemptEvidence(s, t);
-  if (!evidence.needed || t.continuation?.status === "pending" || resolveActiveDirective(s, t, evidence))
-    return null;
+  const mismatch = inspectionMismatch(s, t);
+  if (evidence.needed
+    ? t.continuation?.status === "pending" || resolveActiveDirective(s, t, evidence)
+    : !mismatch) return null;
   const waiting = inspectionDependents(s, t);
   const ids = (tasks) => tasks.map((w) => w.id).join(", ");
   const started = waiting.filter((w) => w.attempts.length);
@@ -362,6 +391,7 @@ export function inspectionRecovery(s, t) {
       " to the new ID for " + ids(waiting) + "." : "") +
     (started.length ? " " + ids(started) + (started.length > 1 ? " have" : " has") +
       " already started and cannot be changed, so propose new task IDs for that work too." : "");
+  if (mismatch) return { action: "propose", next: mismatch + " " + replacement };
   if (evidence.triggers.includes("failure") || t.stale || t.state === "stale")
     return { action: "propose", next: replacement };
   return { action: "check", next: evidence.checkStatus === "failed"
@@ -428,13 +458,13 @@ export function queueContinuationEvaluation(s, subject, { evaluatorTaskId, reaso
     "Board has no evaluationPolicy; third-provider continuation evaluation is unavailable.",
   );
   assertNoRecursiveSelfRetry(s, subject);
+  const recovery = inspectionRecovery(s, subject);
+  check(!recovery, recovery?.next);
   const evidence = attemptEvidence(s, subject);
   check(
     evidence.needed,
     "No failed attempt, failed check, hold, or rejection requires continuation evaluation.",
   );
-  const recovery = inspectionRecovery(s, subject);
-  check(!recovery, recovery?.next);
   const existing = subject.continuation;
   if (existing?.evaluatorAttempt) check(!active(last(find(s, existing.task))),
     "Reconcile the in-flight evaluator before replacing evidence.");

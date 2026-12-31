@@ -46,7 +46,9 @@ import { matchesModel } from "./model-identity.mjs";
 // by "retry-limit" and its next step is "propose": it needs a new assignment under a new task
 // ID, which the owner has to approve. Approving the same assignment again does not help.
 // A failed inspection that reviews no implementation also has "propose" as its next step. After
-// an approved amendment replaces it, it is "recorded" and has no blockers.
+// an approved amendment replaces it, it is "recorded" and has no blockers. The same applies to
+// one that ran on a different provider, driver, model or option than approved. It is blocked by
+// "assignment-mismatch", also when an earlier version accepted it, and it satisfies no dependency.
 //
 // A task is blocked by "question" while any run of its live attempt waits for an answer, also
 // when "attempt-uncertain" applies. Only the fact is reported, never the words. An event is
@@ -91,7 +93,7 @@ import { hash, requireThat as check } from "./files.mjs";
 import { summary } from "./incidents.mjs";
 import { workflowOf } from "./workflow.mjs";
 import { integrationStatus, remainingCorrections } from "./integration.mjs";
-import { continuationRetired, inspectionReplaced } from "./evaluation.mjs";
+import { continuationRetired, dependencyAccepted, inspectionMismatch, inspectionReplaced } from "./evaluation.mjs";
 import { apply } from "./policy.mjs";
 import { authorizeReservation } from "./proposal.mjs";
 import { readiness } from "./scheduling.mjs";
@@ -658,13 +660,16 @@ function describe(board, raw, t, approved, question) {
           board.tasks.some((item) => item.continuation?.task === t.id &&
             ["pending", "complete"].includes(item.continuation.status) &&
             (!item.continuation.evaluatorAttempt || item.continuation.evaluatorAttempt === a?.key))
-        : upstream.state === "accepted" && !upstream.stale,
+        : dependencyAccepted(board, id) && !upstream.stale,
     };
   });
   const blockers = [];
   const block = (when, code) => when && blockers.push(code);
   block(t.stale || t.state === "stale", "upstream-changed");
-  block(!accepted && !active(a) && dependencies.some((d) => d.satisfied !== true), "dependency");
+  // The board marks accepted work stale only at its next event.
+  const unsound = t.deps.some((id) =>
+    board.tasks.find((item) => item.id === id)?.state === "accepted" && !dependencyAccepted(board, id));
+  block((!accepted || unsound) && !active(a) && dependencies.some((d) => d.satisfied !== true), "dependency");
   block(question, "question");
   block(a?.state === "unknown" || uncertain, "attempt-uncertain");
   block(a?.state === "stopping", "attempt-stopping");
@@ -676,6 +681,7 @@ function describe(board, raw, t, approved, question) {
   block(t.assessment?.hold && t.assessment.commit === t.commit, "assessment-held");
   block(checks === "failed", "check-failed");
   block(checks === "unavailable", "check-unavailable");
+  block(inspectionMismatch(board, t), "assignment-mismatch");
   block(verdict === "rejected", "review-rejected");
   block(step === "evaluate", "evaluation-required");
   block(step === "unavailable", "evaluation-unavailable");
