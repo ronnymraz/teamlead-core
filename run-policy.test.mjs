@@ -763,7 +763,8 @@ test("rotation rejects a stale worker pin and an unapproved interrupted attempt 
   fs.writeFileSync(path, JSON.stringify(board));
   request(/No eligible/);
   reviewer.pins.W = f.base;
-  reviewer.attempts.at(-1).base = "c".repeat(40);
+  // Leave the continuation evidence intact so only the approval check can refuse this route.
+  reviewer.attempts.at(-1).target.model = "unapproved";
   fs.writeFileSync(path, JSON.stringify(board));
   request(/No eligible/);
 });
