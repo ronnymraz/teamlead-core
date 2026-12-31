@@ -840,3 +840,138 @@ test("unchanged enum context limits transform gaps to imported targets", (t) => 
       ),
     );
 });
+
+test("pinned early exits and class fields preserve stored permission decisions", (t) => {
+  const { commit, risk } = fixture(t);
+  const allow = "for(const r of roles){if(!hasRole(u,r))continue;ok=true;break}";
+  const flag = (body, initial = false) =>
+    `function f(u){let ok=${initial};${body}if(!ok)return;go()}`;
+  const run = "run(){if(!this.ok)return;go()}";
+  const checks = {
+    "allow.js": flag(allow),
+    "deny.js": flag("for(const i of items){if(hasRole(u,i)){continue}ok=false}", true),
+    "each.js": flag("roles.forEach(r=>{if(!hasRole(u,r))return;ok=true});"),
+    "init.js": `class A{ok=hasRole(cur);${run}}`,
+    "private.js": `class A{${run.replace("this.ok", "this.#ok")}#ok=hasRole(cur)}`,
+    "read.js": "class A{constructor(u){this.ok=hasRole(u)}run=()=>{if(!this.ok)return;go()}}",
+    "write.js": `class A{${run}init=u=>{this.ok=hasRole(u)}}`,
+  };
+  const controls = {
+    "lookup.js": flag(allow.replace("hasRole", "lookup")),
+    "field.js": checks["init.js"].replace("hasRole", "lookup"),
+    "local.js": "async function f(u){if(!(await authorize(u)))return 403;const msg='a';log(msg)}",
+  };
+  const edit = (files) =>
+    Object.fromEntries(
+      Object.entries(files).map(([p, s]) => [
+        p,
+        s.replace(/if\(!(this\.#?)?ok\)return;/, "").replace("'a'", "'b'"),
+      ]),
+    );
+  const base = commit({ ...checks, ...controls });
+  const head = commit(edit(checks));
+  const other = commit(edit(controls));
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: other },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[1].tier, 2);
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.signal === "sensitive-operation" && r.tier === 3)
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(checks).sort(),
+  );
+});
+
+test("pinned compiled packages expose composed schemas and inferred results in both directions", (t) => {
+  const { commit, risk } = fixture(t);
+  const contracts = {
+    "keybindings.ts":
+      "export const STATIC_KEYBINDING_COMMANDS=['send'] as const\n" +
+      "const Command=Schema.Literals(STATIC_KEYBINDING_COMMANDS)\nexport type Command=typeof Command.Type",
+    "teamlead.ts":
+      "const assignment=Schema.Struct({member:Schema.String})\n" +
+      "const task=Schema.Struct({assignment})\n" +
+      "export const TeamBoard=Schema.Struct({tasks:Schema.Array(task)})\nexport type TeamBoard=typeof TeamBoard.Type",
+    "nested.ts":
+      "const M=z.object({member:z.string()});const S=z.object({m:M});export type P=z.infer<typeof S>",
+    "spread.ts":
+      "const A=['member'] as const;const B=[...A,'other'] as const;export type P=(typeof B)[number]",
+    "inner.ts":
+      "export const M=Schema.Struct({member:Schema.String});const S=Schema.Array(M);export type P=typeof S.Type",
+    "short.ts": "const x='member';const config={x};export type P=typeof config",
+    "function.ts": "const x={member:1};function f(){return x} export type P=ReturnType<typeof f>",
+    "arrow.ts": "const x={member:1};const f=()=>x;export type P=ReturnType<typeof f>",
+  };
+  const controls = {
+    "private.ts": "const x='member';const y=1;export type T=typeof y",
+    "sibling.ts":
+      "const x=z.object({member:z.string()});const y=z.number();export type P=z.infer<typeof y>",
+    "helper.ts":
+      "const x='member';function f():string{return x} export type P=ReturnType<typeof f>",
+  };
+  const edit = (files) =>
+    Object.fromEntries(
+      Object.entries(files).map(([p, s]) => [
+        p,
+        s.replace("member", "visitor").replace("'send'", "'send','sendAndNextThread'"),
+      ]),
+    );
+  const base = commit({
+    "package.json": '{"main":"./dist/index.js","types":"./dist/index.d.ts"}',
+    ...contracts,
+    ...controls,
+  });
+  const head = commit(edit(contracts));
+  const reverted = commit(contracts);
+  const other = commit(edit(controls));
+  const result = risk([
+    { id: "add", base, head },
+    { id: "remove", base: head, head: reverted },
+    { id: "unrelated", base: reverted, head: other },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[2].tier, 2);
+  for (const r of result.tasks.slice(0, 2))
+    assert.deepEqual(
+      r.reasons
+        .filter((v) => v.signal === "export-contract" && v.tier === 3)
+        .map((v) => v.path)
+        .sort(),
+      Object.keys(contracts).sort(),
+    );
+});
+
+test("inline tags after words and parentheses preserve trailing lazy imports", (t) => {
+  const { commit, risk } = fixture(t);
+  const files = {
+    "Word.tsx": "<p>Hello<b>don't</b></p>",
+    "Paren.tsx": "<p>(hi)<b>don't</b></p>",
+    "Glob.tsx": "<p>Accepts<code>image/*</code></p>",
+  };
+  const views = (code) =>
+    Object.fromEntries(Object.keys(files).map((p) => [p.replace(".tsx", "View.js"), code]));
+  const base = commit({
+    ...views("run(1)"),
+    ...Object.fromEntries(
+      Object.entries(files).map(([p, html]) => [
+        p,
+        `const A=()=>${html};const P=lazy(()=>import('./${p.replace(".tsx", "View")}'))`,
+      ]),
+    ),
+  });
+  const head = commit(views("run(2)"));
+  const result = risk([{ id: "a", base, head }]);
+  assert.equal(result.tier, 3);
+  assert.equal(result.complete, false);
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.reason === "unparsed-consumer")
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(files).sort(),
+  );
+});

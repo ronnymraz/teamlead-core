@@ -865,3 +865,108 @@ test("class expression references and multiline import types survive body maskin
     [["body.ts", body, body.replace("log(1)", "log(2)")]],
   );
 });
+
+test("early exits distinguish controlled writes from unrelated siblings", () => {
+  const pair = (path, code) => [path, code, code.replace(/if\(!(this\.)?ok\)return;/, "")];
+  const f = (s) => `function f(u){let ok=false;${s}if(!ok)return;go()}`;
+  const guard = "if(!hasRole(u))return;";
+  const read = "if(!this.ok)return;go()";
+  checkPairs(
+    "sensitive-operation",
+    [
+      pair("break.js", f("for(const i of items){if(hasRole(u,i)){}else break;ok=true}")),
+      pair("continue.js", f("for(const i of items){if(!hasRole(u,i)){continue}ok=true}")),
+      pair("callback.js", f(`items.forEach(function(u){${guard}ok=true});`)),
+      pair("return.js", f(guard + "ok=true;")),
+      pair("throw.js", f("if(!hasRole(u)){throw Error()}ok=true;")),
+      pair("static.js", `class A{static ok=hasRole(u);static run=function(){${read}}}`),
+      pair("arrow.js", `class A{run=()=>{${read}};init=u=>{this.ok=hasRole(u)}}`),
+      pair("field.js", `class A{run(){${read}}ok=hasRole(u)}`),
+    ],
+    [
+      pair("finally.js", f("try{requireRole(u)}finally{ok=true}")),
+      pair("branch.js", f("if(lookup(u)){hasRole(u);return}ok=true;")),
+      pair("scope.js", f(`if(u){${guard}}ok=true;`)),
+      pair("both.js", f("if(hasRole(u))return;else throw Error();ok=true;")),
+      pair("fresh.js", `function f(u){${guard}let ok=false;ok=lookup(u);if(!ok)return;go()}`),
+      pair("instance.js", `class A{static ok=hasRole(u);run=()=>{${read}}}`),
+      pair("nested.js", `class A{ok=hasRole(u);run=()=>{function g(){${read}}}}`),
+    ],
+  );
+});
+
+test("queried values respect declaration boundaries, kinds and private helper bodies", () => {
+  const pair = (path, s) => [path, s, s.replace("string", "number")];
+  const kind = "const v='a';export type P=typeof v";
+  checkPairs(
+    "export-contract",
+    [
+      ["kind.ts", kind, kind.replace("const", "let")],
+      pair("angles.ts", "type A={a:string};const a=x<y\nexport type P=A"),
+      pair(
+        "companion.ts",
+        "type A={x:1};const A={x:'string'};const B={A};export type P=A & typeof B",
+      ),
+      pair(
+        "result.ts",
+        "const x={a:'string'};function f(){return x}export type P=ReturnType<typeof f>",
+      ),
+      pair(
+        "expression.ts",
+        "const x={a:'string'};const f=()=>x;export type P=ReturnType<typeof f>",
+      ),
+    ],
+    [
+      pair("boundary.ts", "const cfg={a:1}\nlog('string')\nexport type T=typeof cfg"),
+      pair(
+        "annotated.ts",
+        "const x='string';const f=():string=>x;export type P=ReturnType<typeof f>",
+      ),
+      pair("method.ts", "const x='string';const o={f:()=>x};export type P=typeof o"),
+      pair("property.ts", "const x='string';const f=()=>obj.x;export type P=ReturnType<typeof f>"),
+      pair(
+        "key.ts",
+        "const x='string';function f(){return {x:1}}export type P=ReturnType<typeof f>",
+      ),
+    ],
+  );
+});
+
+test("only TypeScript syntax diagnostics retry in transform mode", () => {
+  // Node 22.13 reports unsupported enums as invalid syntax. Exercise both
+  // diagnostics and an unrelated failure independently of the host version.
+  const url = new URL("./teamlead-v2/risk.mjs", import.meta.url);
+  const script = `
+    import mod, { syncBuiltinESMExports } from "node:module";
+    mod.stripTypeScriptTypes = (code, options) => {
+      if (options?.mode === "transform") return "const x=1";
+      throw Object.assign(new Error(), { code });
+    };
+    syncBuiltinESMExports();
+    await import(${JSON.stringify(url.href)});
+  `;
+  const output = execFileSync(
+    process.execPath,
+    [
+      "--expose-internals",
+      "--input-type=module",
+      "-e",
+      script,
+      fileURLToPath(url),
+      "--parse-risk",
+      "--context",
+    ],
+    {
+      input: JSON.stringify([
+        ["ERR_INVALID_TYPESCRIPT_SYNTAX", true],
+        ["ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX", true],
+        ["ERR_UNEXPECTED", true],
+      ]),
+      encoding: "utf8",
+    },
+  );
+  assert.deepEqual(
+    JSON.parse(output).map((r) => r.error),
+    [undefined, undefined, "syntax"],
+  );
+});
