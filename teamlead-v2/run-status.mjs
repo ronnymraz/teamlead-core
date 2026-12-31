@@ -1,9 +1,10 @@
 import { resolvePolicy, actionOwnership } from "./adaptive.mjs";
 import { deferralLedger, deferralSummary, pendingDeferrals } from "./deferral.mjs";
 import { deliveryModeStatus } from "./delivery-mode.mjs";
-import { continuationCounts, continuationPlan } from "./evaluation.mjs";
+import { continuationCounts, continuationPlan, continuationRetired } from "./evaluation.mjs";
 import { protocol } from "./protocol.mjs";
 import { integrationStatus } from "./integration.mjs";
+import { standaloneInspection } from "./progress.mjs";
 import { verifySettings } from "./proposal.mjs";
 
 export function runSummary(s) {
@@ -25,10 +26,13 @@ export function workStatus(s) {
     const owner = pending.some((d) => d.taskId === t.id) || ["stop", "escalate"].includes(plan?.decision);
     const consent = s.policy?.mode === "supervised" && t.state === "reserved" &&
       !(s.startConsent?.id === t.id && s.startConsent.rev === s.revision);
+    const settled = status.ready ||
+      (status.action === "recorded" && status.localAccepted && standaloneInspection(s, t));
     const reason = s.proposal?.status !== "approved" ? "approval" : owner ? "question" :
-      consent ? "consent" : status.action === "limit" ? "limit" : status.ready ? "verified" : undefined;
+      consent ? "consent" : status.action === "limit" ? "limit" : settled ? "verified" :
+      status.action === "propose" ? "blocker" : undefined;
     return { ...status, ownership: actionOwnership(s, t, { reason }), plan,
-      continuation: t.continuation?.status, interruption: t.attempts.at(-1)?.interruption,
+      continuation: continuationRetired(s, t) ? undefined : t.continuation?.status, interruption: t.attempts.at(-1)?.interruption,
       pr: t.increment?.pr, delivery: t.increment?.status, integrationCommit: t.increment?.integrationCommit,
       checkStatus: t.checks.findLast((c) => c.key === status.check)?.pass,
       ...(t.replaces && { replaces: t.replaces }) };

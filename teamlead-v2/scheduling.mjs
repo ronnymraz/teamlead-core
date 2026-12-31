@@ -5,7 +5,7 @@ import { isDeepStrictEqual as same } from "node:util";
 import { assertLaunchBudget, budgetSummary } from "./budget.mjs";
 import { hostEpoch, overlaps, writeClaim } from "./claims.mjs";
 import { hash, requireThat as check } from "./files.mjs";
-import { continuationGate, evaluationGate, evaluationReady } from "./evaluation.mjs";
+import { continuationGate, evaluationGate, evaluationReady, inspectionRecovery } from "./evaluation.mjs";
 import { correctionScope } from "./review-policy.mjs";
 import { checkStatus, remainingCorrections } from "./integration.mjs";
 import { active, apply, current, occupancy, reservationRoute } from "./policy.mjs";
@@ -78,6 +78,8 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
   check(!active(last), "Unresolved attempt: " + last?.state);
   check(!t.hold, "Fresh Gemini assessment required");
   check(!["accepted", "completed"].includes(t.state), "Already " + t.state);
+  const recovery = inspectionRecovery(s, t);
+  check(!recovery, recovery?.next);
   if (last?.interruption && !last.reassigned) {
     const context = rotationContext(s, t);
     if (context) {

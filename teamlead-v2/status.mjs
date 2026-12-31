@@ -45,6 +45,8 @@ import { matchesModel } from "./model-identity.mjs";
 // The scheduler also refuses another attempt after repeated failures. Such a task is blocked
 // by "retry-limit" and its next step is "propose": it needs a new assignment under a new task
 // ID, which the owner has to approve. Approving the same assignment again does not help.
+// A failed inspection that reviews no implementation also has "propose" as its next step. After
+// an approved amendment replaces it, it is "recorded" and has no blockers.
 //
 // A task is blocked by "question" while any run of its live attempt waits for an answer, also
 // when "attempt-uncertain" applies. Only the fact is reported, never the words. An event is
@@ -89,6 +91,7 @@ import { hash, requireThat as check } from "./files.mjs";
 import { summary } from "./incidents.mjs";
 import { workflowOf } from "./workflow.mjs";
 import { integrationStatus, remainingCorrections } from "./integration.mjs";
+import { continuationRetired, inspectionReplaced } from "./evaluation.mjs";
 import { apply } from "./policy.mjs";
 import { authorizeReservation } from "./proposal.mjs";
 import { readiness } from "./scheduling.mjs";
@@ -581,9 +584,13 @@ function describe(board, raw, t, approved, question) {
   let gate;
   // While suspended the gate reports only "stop". This is the step that waits behind it.
   let step;
+  let replaced = false;
+  let retired = false;
   try {
     gate = integrationStatus(board, t.id);
     step = integrationStatus({ ...board, phase: "open" }, t.id).action;
+    replaced = inspectionReplaced(board, t);
+    retired = continuationRetired(board, t);
   } catch {
     // Incomplete older evidence cannot establish a verdict.
   }
@@ -680,7 +687,7 @@ function describe(board, raw, t, approved, question) {
   return {
     id: ref(t.id),
     role: known(["implementation", "review", "evaluation"].includes(t.assignment?.role), t.assignment?.role),
-    ...(t.continuation && { continuation: known(["pending", "complete", "unavailable"].includes(t.continuation.status),
+    ...(t.continuation && !retired && { continuation: known(["pending", "complete", "unavailable"].includes(t.continuation.status),
       t.continuation.status) }),
     ...(t.evaluation && { evaluation: known(["pending", "complete", "unavailable"].includes(t.evaluation.status), t.evaluation.status) }),
     ...(t.assignment?.role === "implementation" && { reviewWorkflow: workflowOf(t.assignment) }),
@@ -721,7 +728,8 @@ function describe(board, raw, t, approved, question) {
             }
           : null,
     },
-    blockers,
+    // The attempt keeps its outcome. Nothing waits for a replaced inspection any more.
+    blockers: replaced && !uncertain && !question ? [] : blockers,
     evidence: {
       commit: t.commit == null ? null : known(sha(t.commit), t.commit),
       checks,

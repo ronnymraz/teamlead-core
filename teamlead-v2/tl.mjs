@@ -1,7 +1,7 @@
 import { consentRequest } from "./admission.mjs";
 import { rotationRequest } from "./rotation.mjs";
 import { deferralRequest } from "./deferral.mjs";
-import { continuationResolutionRequest } from "./evaluation.mjs";
+import { continuationResolutionRequest, continuationRetired } from "./evaluation.mjs";
 import { deliveryModeStatus, preferenceOnly, deliveryPermissionRequest, deliveryPolicyRequest } from "./delivery-mode.mjs";
 import { workStatus, runSummary } from "./run-status.mjs";
 import { statusSnapshot } from "./status.mjs";
@@ -118,7 +118,7 @@ function board(s) {
         " | rejections " +
         t.rejections,
     );
-    if (t.continuation) out.push("Continuation " + t.continuation.status + " " +
+    if (t.continuation && !continuationRetired(s, t)) out.push("Continuation " + t.continuation.status + " " +
       (t.continuation.decision ?? "") + " " + (t.continuation.reason ?? ""));
     if (t.evaluation) out.push("Evaluation: " + t.evaluation.status + " for " + t.evaluation.review);
     if (a)

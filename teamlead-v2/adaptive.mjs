@@ -1,6 +1,6 @@
 import { isDeepStrictEqual as same } from "node:util";
 import { active, requestId } from "./controls.mjs";
-import { evaluationCurrent, evaluationGate, evaluationReady } from "./evaluation.mjs";
+import { evaluationCurrent, evaluationGate, evaluationReady, inspectionDependents } from "./evaluation.mjs";
 import { hash, requireThat as check } from "./files.mjs";
 import { checkStatus, lastCheck, remainingCorrections } from "./integration.mjs";
 import { approvedAssignments, authorizeReservation } from "./proposal.mjs";
@@ -572,7 +572,8 @@ export function actionOwnership(s, t, decision = {}) {
     s.proposal?.status === "approved" &&
     !approvedAssignments(s).some((item) => item.id === t.id) &&
     !active(t.attempts.at(-1)) &&
-    t.state !== "accepted"
+    t.state !== "accepted" &&
+    !inspectionDependents(s, t).length
   )
     return status("superseded");
   if (s.phase === "closed") return status("closed");

@@ -1,7 +1,8 @@
 import { rotationContext, rotationGuidance } from "./rotation.mjs";
 import { protocol, unusedReservation } from "./protocol.mjs";
 import { deferredReview, deferralGate } from "./deferral.mjs";
-import { continuationGate, continuationSubject } from "./evaluation.mjs";
+import { continuationGate, continuationSubject, inspectionRecovery } from "./evaluation.mjs";
+import { standaloneInspection } from "./progress.mjs";
 import { evaluationGate } from "./evaluation.mjs";
 import { workflowOf } from "./workflow.mjs";
 import { reviewIdentity } from "./grok.mjs";
@@ -211,6 +212,7 @@ export function integrationStatus(board, id) {
   const evaluation = evaluationGate(board, t);
   const latest = t.reviews.findLast((r) => current(t, r) && text(r.reviewerAttempt));
   const review = latest && independentReview(board, latest) ? latest : null;
+  const inspection = standaloneInspection(board, t);
   const localAccepted = t.state === "accepted" && completed(t) && fresh(board, t);
   const asked =
     t.assignment?.role === "review" &&
@@ -265,6 +267,8 @@ export function integrationStatus(board, id) {
     if (a?.reassigned) return result("recorded", "Review reassigned. Inspect the replacement pair.");
     const deferral = deferralGate(board, t);
     if (deferral) return result("clarify", deferral);
+    const recovery = inspectionRecovery(board, t);
+    if (recovery) return result(recovery.action, recovery.next);
     const reason = continuationGate(board, t);
     if (reason) return result(remaining === 0 && t.state === "blocked" ? "limit" : "evaluate", reason);
     if (a?.interruption) {
@@ -321,7 +325,7 @@ export function integrationStatus(board, id) {
         ? "Obtain the missing evidence from the reviewer and record a fresh verdict. This is not an approval or a rejection. Make no correction or launch for it."
         : "Obtain the missing evidence from the original reviewer and record it with answer. This is not an approval or a rejection. Make no correction or launch for it. Afterward complete the checks, accept the result and obtain a fresh review.",
     );
-  if (t.assignment?.role === "review") {
+  if (t.assignment?.role === "review" && !inspection) {
     const recorded = t.deps.some((id) =>
       find(board, id)?.reviews.some(
         (event) => event.reviewerAttempt === a.key && independentReview(board, event),
@@ -360,6 +364,9 @@ export function integrationStatus(board, id) {
   if (checked !== "passed")
     return result("check", "Run the required checks on this exact result and record proof.");
   if (!localAccepted) return result("accept", "Record local acceptance to unlock dependencies.");
+  // An inspection unlocks its dependents. It gives no verdict and has no result to integrate.
+  if (inspection)
+    return result("recorded", "Inspection accepted. It gives no verdict and has no result to integrate.");
   if (!t.assignment || !text(a.driverKind) || !Number.isSafeInteger(a.resultRev))
     return result(
       "revalidate",
