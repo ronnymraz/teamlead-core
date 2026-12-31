@@ -394,7 +394,30 @@ test("local integration, publication and a confirmed PR merge are independent fa
     group.send("delivery", { ...member, workerRepo, integrationRepo, destinationRepo, transfer });
   }
   confirm();
-  assert.equal(group.plan().tasks[1].status, "merged");
+  for (const member of [first, second]) {
+    group.send("delivery", { ...member, workerRepo, integrationRepo, destinationRepo, transfer });
+    assert.equal(group.plan().tasks[1].status, "merged");
+  }
+
+  // Replay both changes on top of an unrelated destination commit.
+  git(integrationRepo, "reset", "--hard", initial);
+  writeFileSync(join(integrationRepo, "peer"), "peer");
+  git(integrationRepo, "add", "peer");
+  git(integrationRepo, "commit", "-qm", "peer");
+  const parent = git(integrationRepo, "rev-parse", "HEAD");
+  git(integrationRepo, "cherry-pick", head, combined);
+  const tip = git(integrationRepo, "rev-parse", "HEAD");
+  const replay = (integrationCommit) => captureDelivery({
+    workerRepo, commit: combined, integrationRepo, integrationCommit, assignedBase: initial,
+    transfer: { kind: "rebase", base: initial, expectedHead: parent },
+  });
+  assert.equal(replay(tip).transfer.matches, true);
+  const forged = git(integrationRepo, "commit-tree", tip + "^{tree}", "-p", parent, "-m", "early");
+  const sameTree = git(integrationRepo, "commit-tree", tip + "^{tree}", "-p", forged, "-m", "late");
+  git(integrationRepo, "reset", "--hard", sameTree);
+  assert.throws(() => replay(sameTree), /Rebased commit differs/);
+  git(integrationRepo, "reset", "--hard", forged);
+  assert.throws(() => replay(forged), /Rebase length changed/);
   assert.throws(
     () =>
       landingRequest(f.board, {

@@ -1,4 +1,4 @@
-import { squashGroupHead } from "./increments.mjs";
+import { deliveryGroupHead } from "./increments.mjs";
 import { assertAvailable } from "./selection.mjs";
 import { assertLaunchBudget, occupancy } from "./budget.mjs";
 import {
@@ -411,7 +411,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         destinationBranch: e.destinationBranch,
         assignedBase: a.base,
         transfer: e.transfer,
-        groupHead: e.transfer?.kind === "squash" ? squashGroupHead(s, t) : undefined,
+        groupHead: ["squash", "rebase"].includes(e.transfer?.kind)
+          ? deliveryGroupHead(s, t) : undefined,
         installation: e.installation,
         runtime: e.runtime,
       });
