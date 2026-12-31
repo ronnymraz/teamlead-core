@@ -1041,7 +1041,7 @@ export async function runCampaign(options = {}) {
 
         const rev2Id = `R2_${wave}`;
         const propA2 = approveTasks(alpha, [
-          ...pAlpha.tasks,
+          ...pAlpha.tasks.filter((task) => task.id !== pAlpha.rId),
           {
             id: rev2Id,
             title: `Re-review ${pAlpha.wId}`,
