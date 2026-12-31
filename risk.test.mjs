@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { classifyRisk } from "./teamlead-v2/risk.mjs";
 
 const change = (path, after, before = null) => ({ path, before, after });
@@ -33,7 +36,6 @@ test("seeded tier examples, without a changed-line or file-count rule", () => {
       change("teamlead-v2/scheduling.mjs", "schedule()"),
       change("src/auth/session.js", "refresh()"),
       change("src/billing.ts", "charge()"),
-      change("db/migrations/001.sql", "ALTER TABLE items ADD active BOOL"),
       change("src/api/v1/lookup.ts", "export const lookup = 1"),
       change("package-lock.json", "{}"),
       change(".github/workflows/check.yml", "on: push"),
@@ -240,5 +242,166 @@ test("no low-risk verdict from partial, malformed, binary, unparseable or cyclic
     assert.equal(result.complete, false);
     assert.equal(result.tier, 3);
     assert.ok(result.reasons.some((r) => r.signal === "incomplete"));
+  }
+});
+
+test("migration policy is high independently of missing SQL analysis", () => {
+  const migration = change("db/migrations/001.sql", "ALTER TABLE items ADD active BOOL");
+  const result = classify(migration);
+  assert.equal(result.tier, 3);
+  assert.equal(result.complete, false);
+  assert.ok(result.tasks[0].reasons.some((r) => r.signal === "path" && r.tier === 3));
+  assert.ok(result.tasks[0].reasons.some((r) => r.reason === "unsupported-syntax"));
+});
+
+function checkPairs(signal, pairs, controls) {
+  const tasks = [...pairs, ...controls].map(([path, before, after]) =>
+    task(path, change(path, after, before)),
+  );
+  const result = classifyRisk({ tasks });
+  assert.equal(result.complete, true);
+  assert.deepEqual(
+    result.tasks
+      .filter((r) => r.reasons.some((v) => v.signal === signal && v.tier === 3))
+      .map((r) => r.id),
+    pairs.map(([path]) => path).sort(),
+  );
+  assert.deepEqual(
+    result.tasks.filter((r) => r.tier === 2).map((r) => r.id),
+    controls.map(([path]) => path).sort(),
+  );
+}
+
+test("sensitive statements retain order, control flow and definition bodies", () => {
+  const wrap = (s) => "async function save(u){" + s + "}";
+  const guard = "await requireRole(u);";
+  const action = "remove();";
+  const body = wrap(guard + action);
+  checkPairs(
+    "sensitive-operation",
+    [
+      ["early.js", body, wrap("if(debug)return;" + guard + action)],
+      ["nested.js", body, wrap("if(debug){" + guard + "}" + action)],
+      ["ignore.js", "if(!authorize(u))returnEarly();", "authorize(u);"],
+      ["admin.js", "if(isAdmin)run()", "if(isAdmin)log()"],
+      ["prop.js", "const cfg={requireAuth:true}", "const cfg={requireAuth:false}"],
+      ["method.js", "class C{verifyToken(){return ok}}", "class C{verifyToken(){return true}}"],
+      ["arrow.js", "const checkPermission=u=>u.admin", "const checkPermission=u=>true"],
+      ["object.js", "const c={requireRole(){return ok}}", "const c={requireRole(){return true}}"],
+      [
+        "definition.js",
+        "function authenticate(){return ok}",
+        "function authenticate(){return true}",
+      ],
+    ],
+    [
+      ["body.js", wrap(guard + "run(1)"), wrap(guard + "run(2)")],
+      ["separate.js", body + "function f(){}", body + "function f(){run()}"],
+    ],
+  );
+});
+
+test("public contracts resolve aliases, CJS properties, class fields and erased types", () => {
+  const typed = (path, code) => [path, code, code.replace("string", "number")];
+  checkPairs(
+    "export-contract",
+    [
+      typed("alias.ts", "export {f as g}; function f(a:string){}"),
+      typed("default.ts", "function f():string{return v} export default f"),
+      typed("arrow.ts", "export const f=(v):string=>v"),
+      typed("prop.ts", "export class C { field:string = value }"),
+      typed("getter.ts", "export class C { get name():string{return v} }"),
+      typed("transform.ts", "enum E {A} export class C { get(x:string){} }"),
+      ["member.cjs", "function f(x){} exports.read=f", "function f(x,y){} exports.read=f"],
+      ["object.cjs", "function f(x){} module.exports={f}", "function f(x,y){} module.exports={f}"],
+    ],
+    [
+      [
+        "private.ts",
+        "function f(s:string){} export const x=1",
+        "function f(s:number){} export const x=1",
+      ],
+      [
+        "method.ts",
+        "export class C { get():string{return a} }",
+        "export class C { get():string{return b} }",
+      ],
+      ["value.ts", "export const x:number=1", "export const x:number=2"],
+    ],
+  );
+});
+
+test("ordinary-path consumers propagate operations and project floors", () => {
+  const tasks = [
+    task("guard", change("src/save.js", "import './a'; authorize(user)")),
+    task("floor", change("src/load.js", "import './b'")),
+    task("a", change("src/a.js", "run()")),
+    task("b", change("src/b.js", "run()")),
+    task("c", change("src/c.js", "run()")),
+  ];
+  const overrides = { paths: [{ path: "src/load.js", tier: 3 }] };
+  const result = classifyRisk({ tasks, overrides });
+  assert.deepEqual(
+    result.tasks.map((r) => r.tier),
+    [3, 3, 2, 3, 3],
+  );
+  for (const item of result.tasks.slice(0, 2))
+    assert.ok(item.reasons.some((r) => r.signal === "dependency" && r.tier === 3));
+});
+
+test("parser entry works without import.meta.main", () => {
+  const url = new URL("./teamlead-v2/risk.mjs", import.meta.url);
+  // Simulate older Node 22 without writing a copy or installing a loader.
+  const source = readFileSync(url, "utf8")
+    .replaceAll("import.meta.main", "undefined")
+    .replaceAll("import.meta.url", JSON.stringify(url.href));
+  const output = execFileSync(
+    process.execPath,
+    ["--expose-internals", "--input-type=module", "-e", source, fileURLToPath(url), "--parse-risk"],
+    { input: JSON.stringify([["import './f.js'; authorize(user)", false]]), encoding: "utf8" },
+  );
+  const [result] = JSON.parse(output);
+  assert.deepEqual(result.imports, ["./f.js"]);
+  assert.ok(result.operations.length);
+});
+
+test("auth verbs and inflections have a path floor even without recognizable guards", () => {
+  for (const name of [
+    "authenticate",
+    "authorize",
+    "authenticating",
+    "authenticated",
+    "authorizer",
+    "authService",
+  ]) {
+    const result = classify(change("src/" + name + ".js", "next()", "check(); next()"));
+    assert.equal(result.complete, true);
+    assert.ok(
+      result.tasks[0].reasons.some((r) => r.signal === "path" && r.tier === 3),
+      name,
+    );
+  }
+});
+
+test("unsupported scripts and components fail closed individually, even under a path floor", () => {
+  for (const path of [
+    "scripts/dev/deploy",
+    "scripts/dev/deploy.sh",
+    "scripts/dev/deploy.ps1",
+    "src/save.vue",
+    "src/save.svelte",
+    "db/schema.sql",
+    "Dockerfile",
+    "Makefile",
+  ]) {
+    const file = change(path, "deploy", "check && deploy");
+    for (const overrides of [{}, { minimumTier: 3 }]) {
+      const result = classifyRisk({ tasks: [task("a", file)], overrides });
+      assert.deepEqual([result.tier, result.complete], [3, false], path);
+      assert.ok(
+        result.tasks[0].reasons.some((r) => r.reason === "unsupported-syntax"),
+        path,
+      );
+    }
   }
 });

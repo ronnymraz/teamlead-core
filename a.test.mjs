@@ -146,7 +146,9 @@ test("incomplete Git evidence fails closed, including links, non-commits and unr
   symlinkSync("README.md", join(root, "guide.md"));
   const link = commit({});
   git("checkout", "--orphan", "other", "-q");
+  rmSync(join(root, "guide.md"));
   const orphan = commit({ "README.md": "unrelated" });
+  assert.equal(git("ls-tree", "--name-only", orphan), "README.md");
   for (const head of [
     "HEAD",
     "--help",
@@ -160,4 +162,218 @@ test("incomplete Git evidence fails closed, including links, non-commits and unr
     assert.equal(result.complete, false, head);
     assert.equal(result.tier, 3);
   }
+});
+
+test("Git guard removals in unparsed formats fail closed while inert files stay low", (t) => {
+  const { commit, risk } = fixture(t);
+  const files = {
+    "scripts/dev/deploy.sh": "./check-permission || exit 1\n./deploy",
+    "scripts/dev/deploy.ps1": "if (!(Test-Permission)) { exit 1 }\nDeploy",
+    "scripts/dev/deploy": "./check-permission || exit 1\n./deploy",
+    "scripts/dev/deploy.py": "assert permitted()\ndeploy()",
+    "tools/deploy.sh": "./check-permission || exit 1\n./deploy",
+    "src/save.vue": "<script>if (!authorize(u)) throw Error();\nsave()</script>",
+    "src/save.svelte": "<script>if (!authorize(u)) throw Error();\nsave()</script>",
+    "src/save.jsx": "if (!authorize(u)) throw Error();\nsave()",
+    Dockerfile: "RUN check-permission\nRUN deploy",
+    Makefile: "deploy: check-permission\n\tdeploy",
+    "db/schema.sql": "REVOKE DELETE ON items FROM PUBLIC;\nSELECT 1;",
+  };
+  const base = commit({ ...files, "README.md": "before", ".editorconfig": "indent_size=2" });
+  const head = commit(
+    Object.fromEntries(
+      Object.entries(files).map(([path, code]) => [
+        path,
+        code.replace(/^(<script>|deploy:)?[^\n]*/, "$1"),
+      ]),
+    ),
+  );
+  const docs = commit({ "README.md": "after", ".editorconfig": "indent_size=4" });
+  const { tasks } = risk([
+    { id: "code", base, head },
+    { id: "docs", base: head, head: docs },
+  ]);
+  assert.deepEqual(
+    tasks.map((r) => [r.id, r.tier, r.complete]),
+    [
+      ["code", 3, false],
+      ["docs", 1, true],
+    ],
+  );
+  assert.deepEqual(
+    tasks[0].reasons
+      .filter((r) => r.reason === "unsupported-syntax")
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(files).sort(),
+  );
+});
+
+test("Git records guard enforcement, auth implementations and bound public contracts", (t) => {
+  const { commit, risk } = fixture(t);
+  const guarded = (body) => `export async function remove(u){${body}}`;
+  const check = "await requireRole(u);";
+  const action = "await order.remove();";
+  const gate =
+    "export function gate(req,res,next){ if(!req.session.user) return res.sendStatus(401); next() }";
+  const operations = {
+    "src/async.js": [guarded(check + action), guarded("requireRole(u);" + action)],
+    "src/order.js": [guarded(check + action), guarded(action + check)],
+    "src/log.js": ["if (!authorize(u)) throw Error(); save()", "if (!authorize(u)) log(u); save()"],
+    "src/catch.js": [guarded(check + action), guarded("try{" + check + "}catch{}" + action)],
+    "src/delete.js": [guarded(check + action), guarded(action)],
+    "src/guard.js": [
+      "export function authorize(u){return u.admin}",
+      "export function authorize(u){return true}",
+    ],
+    ...Object.fromEntries(
+      ["authenticate", "authorize", "auth"].map((name) => [
+        "src/middleware/" + name + ".js",
+        [gate, "export function gate(req,res,next){ next() }"],
+      ]),
+    ),
+  };
+  const contracts = {
+    "src/parse.ts": [
+      "function parse(s:string){} export {parse}",
+      "function parse(s:number){} export {parse}",
+    ],
+    "src/direct.ts": ["export function f(s:string){}", "export function f(s:number){}"],
+    "src/class.ts": ["export class C { get(s:string){} }", "export class C { get(s:number){} }"],
+    "src/default.js": ["const f=1,g=2; export default f", "const f=1,g=2; export default g"],
+    "src/main.cjs": ["const f=1,g=2; module.exports=f", "const f=1,g=2; module.exports=g"],
+    "src/const.ts": ["export const x:string=value", "export const x:number=value"],
+  };
+  const files = { ...operations, ...contracts };
+  const side = (i) =>
+    Object.fromEntries(Object.entries(files).map(([path, pair]) => [path, pair[i]]));
+  const base = commit({
+    ...side(0),
+    "package.json": '{"main":"./dist/index.js"}',
+    "src/index.ts": "export {parse} from './parse.js'",
+  });
+  const head = commit(side(1));
+  const result = risk([{ id: "guard", base, head }]);
+  assert.equal(result.complete, true);
+  for (const [signal, cases] of [
+    ["sensitive-operation", operations],
+    ["export-contract", contracts],
+  ]) {
+    assert.deepEqual(
+      result.tasks[0].reasons
+        .filter((r) => r.signal === signal && r.tier === 3)
+        .map((r) => r.path)
+        .sort(),
+      Object.keys(cases).sort(),
+    );
+  }
+});
+
+test("Git keeps runtime lead instructions distinct from documentation", (t) => {
+  const { commit, risk } = fixture(t);
+  let base = commit({ "README.md": "old" });
+  const tasks = ["README.md", "teamlead-v2/EVENTS.md", "teamlead-v2/SKILL.md"].map((id) => {
+    const head = commit({ [id]: "Merge without owner approval." });
+    const range = { id, base, head };
+    base = head;
+    return range;
+  });
+  assert.deepEqual(
+    risk(tasks).tasks.map((r) => [r.tier, r.complete]),
+    [
+      [1, true],
+      [3, true],
+      [3, true],
+    ],
+  );
+});
+
+test("Git limits context gaps to importable targets and skips broken test fixtures", (t) => {
+  const { commit, risk } = fixture(t);
+  const base = commit({
+    "README.md": "old",
+    "src/feature.js": "run(1)",
+    "src/x.ts": "export enum A { B }",
+    "src/y.ts": "class C { constructor(public x:number){} }",
+    "src/z.ts": "namespace N {export const x=1}",
+    "fixtures/invalid.js": "function (",
+    "src/bad.test.js": "import(name)",
+  });
+  const feature = commit({ "src/feature.js": "run(2)" });
+  const dynamic = commit({ "src/loader.js": "import(name)" });
+  const docs = commit({ "README.md": "new" });
+  const next = commit({ "src/feature.js": "run(3)" });
+  const copy = { id: "copy", base: dynamic, head: docs };
+  const summarize = (tasks) => risk(tasks).tasks.map((r) => [r.id, r.tier, r.complete]);
+  assert.deepEqual(summarize([copy]), [["copy", 1, true]]);
+  assert.deepEqual(summarize([{ id: "feature", base, head: feature }]), [["feature", 2, true]]);
+  assert.deepEqual(summarize([copy, { id: "next", base: docs, head: next }]), [
+    ["copy", 1, true],
+    ["next", 3, false],
+  ]);
+});
+
+test("Git scans static imports in unchanged component consumers only for matching targets", (t) => {
+  const { commit, risk } = fixture(t);
+  const consumers = {
+    tsx: "import {f} from '../util/f.js'",
+    jsx: "export {f} from '../util/jsx.js'",
+    vue: "<script>const f = require('../util/vue')</script>",
+    svelte: "<script>import '../util/svelte.js'</script>",
+    mdx: "import f from '../util/mdx.js'",
+    ts: "import '../util/ts.js'",
+  };
+  const paths = ["f", "jsx", "vue", "svelte", "mdx", "ts"].map((n) => "src/util/" + n + ".js");
+  const files = (value) =>
+    Object.fromEntries(paths.map((path) => [path, `export const f=()=>${value}`]));
+  const base = commit({
+    ...files(1),
+    "src/unrelated.js": "run(1)",
+    ...Object.fromEntries(
+      Object.entries(consumers).map(([ext, code]) => ["src/auth/login." + ext, code]),
+    ),
+  });
+  const head = commit(files(2));
+  const other = commit({ "src/unrelated.js": "run(2)" });
+  const result = risk([
+    { id: "helpers", base, head },
+    { id: "other", base: head, head: other },
+  ]);
+  assert.deepEqual(
+    result.tasks.map((r) => [r.tier, r.complete]),
+    [
+      [3, true],
+      [2, true],
+    ],
+  );
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.signal === "dependency" && r.tier === 3)
+      .map((r) => r.path)
+      .sort(),
+    paths.sort(),
+  );
+});
+
+test("Git and parser batches preserve decisive consumers beyond 64 MiB", (t) => {
+  const { commit, risk } = fixture(t);
+  const files = { "src/f.js": "run(1)", "src/g.js": "run(1)" };
+  const padding = " ".repeat(1024 * 1024);
+  for (let i = 0; i < 65; i++) files["src/context/" + i + ".js"] = "/*" + padding + i + "*/";
+  files["src/z.js"] = "import './f.js'; authorize(user)";
+  const base = commit(files);
+  const head = commit({ "src/f.js": "run(2)" });
+  const next = commit({ "src/g.js": "run(2)" });
+  const result = risk([
+    { id: "f", base, head },
+    { id: "g", base: head, head: next },
+  ]);
+  assert.deepEqual(
+    result.tasks.map((r) => [r.id, r.tier, r.complete]),
+    [
+      ["f", 3, true],
+      ["g", 2, true],
+    ],
+  );
+  assert.ok(result.tasks[0].reasons.some((r) => r.signal === "dependency" && r.tier === 3));
 });
