@@ -462,3 +462,25 @@ test("automatic guidance cannot outgrow the task or use a missing control", (t) 
   fs.writeFileSync(path, "private-corrupt-record");
   assert.deepEqual(f.capture(), { verified: false, stage: "incidents" });
 });
+
+test("reaffirming an automatic lesson refreshes one proof and preserves adjacent notes", (t) => {
+  const f = fixture(t);
+  const row = reviewed(f);
+  assert.ok(f.capture().verified);
+  const path = "topics/verified.md";
+  fs.appendFileSync(f.file(path), "personal note\n");
+  const before = memory(f.p, "read", path);
+  f.command("update", {
+    id: row.id, revision: row.revision, reviewer: "second", reason: "Confirmed again",
+    lesson: "Keep the team column",
+  });
+  assert.equal(f.command("brief", query).lessons.length, 0);
+  assert.ok(f.capture().verified);
+  const after = memory(f.p, "read", path);
+  assert.notEqual(after.revision, before.revision);
+  assert.equal(after.content.split("tl:lesson").length, 2);
+  assert.ok(after.content.endsWith("personal note\n"));
+  assert.equal(f.command("brief", query).lessons.length, 1);
+  assert.ok(f.capture().verified);
+  assert.equal(memory(f.p, "read", path).revision, after.revision);
+});
