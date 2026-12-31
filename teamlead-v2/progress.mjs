@@ -1,3 +1,5 @@
+import { retrySubject, terminalRetry, unusedReservation } from "./protocol.mjs";
+import { deferredReview } from "./deferral.mjs";
 import { budgetFields } from "./budget.mjs";
 import { hash, requireThat as check } from "./files.mjs";
 import { reviewIdentity } from "./grok.mjs";
@@ -62,7 +64,7 @@ function attemptCheckStatus(task, attempt) {
 }
 
 function attemptFailed(task, attempt) {
-  if (!attempt) return false;
+  if (!attempt || unusedReservation(attempt)) return false;
   if (TERMINAL_FAILURE.has(attempt.state)) return true;
   if (attempt.state !== "completed") return false;
   const commit = sha(attempt.commit) ? attempt.commit : null;
@@ -78,6 +80,7 @@ function attemptFailed(task, attempt) {
 // and bare attempt failures/cancellations without any commit or report.
 export function attemptEvidence(board, task) {
   check(board && task, "Supply a board and task for progress evidence.");
+  task = retrySubject(task);
   const role = task.assignment?.role ?? null;
   const a = last(task);
   const session = board.history?.[0]?.at ?? null;
@@ -109,7 +112,7 @@ export function attemptEvidence(board, task) {
   }
   const commit = sha(task.commit) ? task.commit : null;
   const checkInfo = currentCheckStatus(task);
-  const activeReviews = commit ? unresolvedReviews(task, commit) : [];
+  const activeReviews = commit ? unresolvedReviews(task, commit).filter((r) => !deferredReview(board, task, r)) : [];
   const reviewKeys = activeReviews.map((r) => r.key).sort();
   const reviewDigests = activeReviews
     .map((r) => [r.key, hash(JSON.stringify(r))])
@@ -124,7 +127,7 @@ export function attemptEvidence(board, task) {
 
   const triggers = [];
   if (a && !ACTIVE_STATES.has(a.state)) {
-    if (TERMINAL_FAILURE.has(a.state)) {
+    if (TERMINAL_FAILURE.has(a.state) && !unusedReservation(a)) {
       triggers.push("failure");
     } else if (a.state === "completed") {
       if (activeReviews.length) triggers.push("review");
@@ -159,6 +162,7 @@ export function attemptEvidence(board, task) {
           a.base ?? null,
           a.strategy ?? null,
           a.outcome?.status ?? null,
+          ...(a.interruption ? [a.interruption.kind, a.interruption.proof, a.interruption.event] : []),
           a.result ?? null,
           commit,
           a.resultRev ?? null,
@@ -172,6 +176,7 @@ export function attemptEvidence(board, task) {
           task.remedies?.length ?? 0,
           task.corrections ?? 0,
           task.rejections ?? 0,
+          collectFailedHistory(board, task),
         ]),
       )
     : null;
@@ -209,10 +214,11 @@ function collectFailedHistory(board, task) {
   const priorEvidence = [];
 
   for (const other of board?.tasks ?? [task]) {
-    const local = other === task;
+    const local = other.id === task.id;
     const sameScope =
       local ||
       (other.assignment?.role === task.assignment?.role &&
+        other.assignment?.repository === task.assignment?.repository &&
         scope(other) === taskScope &&
         text(taskScope));
     if (!sameScope) continue;
@@ -246,8 +252,8 @@ function collectFailedHistory(board, task) {
       for (const ev of [r.reproduction, r.newEvidence])
         if (text(ev)) priorEvidence.push(plain(ev));
     }
-    for (const c of other.continuations ?? []) {
-      if (text(c.newEvidence)) priorEvidence.push(plain(c.newEvidence));
+    for (const c of [...(other.continuations ?? []), ...(other.evaluations ?? []).map((q) => q.continuation)]) {
+      if (c?.consumedBy && (!local || c.attempt !== last(task)?.key) && text(c.newEvidence)) priorEvidence.push(plain(c.newEvidence));
     }
   }
   return { strategies, remedies, priorEvidence };
@@ -257,7 +263,7 @@ function collectFailedHistory(board, task) {
 // whether a proposed next step offers a credible new approach grounded in evidence.
 export function assessProgress(board, task, candidate = {}) {
   check(board && task, "Supply a board and task to assess progress.");
-  const attempts = (task.attempts ?? []).filter((a) => !ACTIVE_STATES.has(a.state));
+  const attempts = (task.attempts ?? []).filter((a) => !ACTIVE_STATES.has(a.state) && !unusedReservation(a));
   const currentAttempt = attempts.at(-1) ?? null;
   const previousAttempt = attempts.length > 1 ? attempts.at(-2) : null;
 
@@ -412,7 +418,7 @@ export function assessProgress(board, task, candidate = {}) {
 }
 
 function linkedParties(board, task) {
-  const parties = [task];
+  const parties = [retrySubject(task)];
   if (task.assignment?.role === "implementation") {
     for (const other of board?.tasks ?? []) {
       if (other.assignment?.role === "review" && other.deps?.includes(task.id)) parties.push(other);
@@ -491,15 +497,19 @@ export function checkOwnerLimits(board, task, now = Date.now()) {
     };
   }
 
-  const deadline = budget?.deadline ?? null;
-  const maxLaunches = budget?.maxLaunches ?? null;
-  const deadlineReached = Boolean(deadline !== null && (budget.expired || now >= Date.parse(deadline)));
+  const deadline = [budget?.deadline, board.policy?.deadline].filter(Boolean).sort()[0] ?? null;
+  const caps = [budget?.maxLaunches, board.policy?.maxLaunches].filter(Number.isSafeInteger);
+  const maxLaunches = caps.length ? Math.min(...caps) : null;
+  const usage = budget ? budget.launchesUsed + budget.launchesReserved :
+    board.tasks.reduce((n, t) => n + t.attempts.filter((a) =>
+      !a.lead && (a.launch || !a.clientRequestId || a.state === "reserved")).length, 0);
+  const deadlineReached = Boolean(deadline !== null && (budget?.expired || now >= Date.parse(deadline)));
   const maxLaunchesReached = Boolean(
-    maxLaunches !== null && budget.launchesUsed + budget.launchesReserved + 1 > maxLaunches,
+    maxLaunches !== null && usage + 1 > maxLaunches,
   );
   // Retrying a terminal failed/cancelled attempt (including a correction already charged
   // when reserved) does not charge another correction in policy.mjs / scheduling.mjs.
-  const retryingTerminalFailure = Boolean(task && TERMINAL_FAILURE.has(task.state));
+  const retryingTerminalFailure = terminalRetry(task);
   const chargedRetry = Boolean(
     retryingTerminalFailure && task.remedies?.at(-1)?.attempt === last(task)?.key,
   );

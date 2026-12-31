@@ -57,7 +57,7 @@ function team(f, lead, host, peer) {
     role: "implementation",
     scope: path,
     checks: "diff",
-    repository: link.repo,
+    repository: "/linked/" + link.id + "/project",
     host: link.id,
     writePaths: [path],
     branch: "main",
@@ -495,6 +495,7 @@ test("bounded elapsed runner enforces ceilings, refuses 0-wave expiry, and guard
   fs.mkdirSync(extDir, { recursive: true });
   fs.mkdirSync(isolatedTmp, { recursive: true });
   fs.cpSync(join(repoRoot, "teamlead-v2"), join(checkoutDir, "teamlead-v2"), { recursive: true });
+  fs.copyFileSync(join(repoRoot, "simulated-capacity.mjs"), join(checkoutDir, "simulated-capacity.mjs"));
   fs.cpSync(join(repoRoot, "endurance"), join(checkoutDir, "endurance"), { recursive: true });
 
   const disposableRunner = join(checkoutDir, "endurance", "run.mjs");

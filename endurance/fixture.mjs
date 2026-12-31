@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clearCapacity } from "../simulated-capacity.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -98,6 +99,11 @@ export function fixture(t, budgets = {}) {
     assert.ok(maxRSS < maxCliKiB, "CLI resident memory budget");
   }
   function invoke(cwd, lead, args, data, extraEnv = {}, script = cli) {
+    const reading = (row) => row?.catalog && !row.capacity
+      ? { ...row, capacity: clearCapacity(row.catalog, clockMs ?? Date.now()) } : row;
+    if (args[0] === "event") data = Array.isArray(data) ? data.map(reading) : reading(data);
+    if (args[0] === "ready" && data) data = { ...reading(data),
+      byHost: Object.fromEntries(Object.entries(data.byHost ?? {}).map(([id, row]) => [id, reading(row)])) };
     const entryArgv =
       script === cli ? argv : ["--max-old-space-size=96", "--import", preload, script];
     const result = spawnSync(process.execPath, [...entryArgv, ...args], {
@@ -271,6 +277,15 @@ export function fixture(t, budgets = {}) {
         if (name) filesExpected.set(join(repo, name), undefined);
       }
       filesExpected.set(join(repo, ".git/config"), configHash);
+      for (const host of ["local", "east", "west"]) {
+        const key = createHash("sha256").update(JSON.stringify(["local", host])).digest("hex");
+        const path = join(repo, ".git", "teamlead-capacity-" + key + ".json");
+        if (fs.existsSync(path)) {
+          const { observedAt } = JSON.parse(fs.readFileSync(path, "utf8"));
+          assert.ok(Number.isSafeInteger(observedAt));
+          filesExpected.set(path, createHash("sha256").update(JSON.stringify({ hostCeiling: 10, observedAt })).digest("hex"));
+        }
+      }
       for (const name of ["HEAD", "index", "COMMIT_EDITMSG", "refs/heads/main",
         "logs/HEAD", "logs/refs/heads/main"]) filesExpected.set(join(repo, ".git", name), undefined);
       for (const name of ["objects", "objects/info", "objects/pack", "refs/tags"]) dirs.add(join(repo, ".git", name));

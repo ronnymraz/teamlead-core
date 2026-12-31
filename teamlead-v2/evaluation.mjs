@@ -1,3 +1,5 @@
+import { protocol, retrySubject } from "./protocol.mjs";
+import { active } from "./controls.mjs";
 import { matchesModel } from "./model-identity.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { deferralGate } from "./deferral.mjs";
@@ -9,7 +11,7 @@ import {
   attemptEvidence,
   checkOwnerLimits,
 } from "./progress.mjs";
-import { approvedTask, distinctProviders } from "./proposal.mjs";
+import { approvedAssignments, approvedTask, distinctProviders } from "./proposal.mjs";
 import {
   CONTINUATION_PROTOCOL_VERSION,
   OWNER_CONTINUATION_DECISIONS,
@@ -33,7 +35,7 @@ const verdicts = (t) => [...t.reviews, ...(t.clarifications ?? [])];
 const text = (v) => typeof v === "string" && !!v.trim();
 const digest = (event) => hash(JSON.stringify(event));
 const reviewer = (s, t) => find(s, t.deps[0]);
-const assignment = (s, r) => s.proposal?.tasks.find(
+const assignment = (s, r) => approvedAssignments(s).find(
   (a) => a.role === "evaluation" && a.deps[0] === r.id,
 );
 
@@ -43,6 +45,8 @@ export function queueEvaluation(s, worker, e) {
   check(!r.evaluation || r.evaluation.status === "complete",
     "Finish the queued evaluation before recording a new verdict from this reviewer.");
   const target = s.proposal?.status === "approved" && assignment(s, r);
+  if (target) check(!active(last(find(s, target.id))) && !continuationSubject(s, target),
+    "Reconcile the original evaluator and settle its continuation queue first.");
   r.evaluation = {
     status: target ? "pending" : "unavailable",
     worker: worker.id,
@@ -80,6 +84,7 @@ function report(s, r, q) {
 // This dependency is the recorded report, even when its rejection has
 // blocked the implementation. It never implies acceptance of either task.
 export function evaluationReady(s, t, attempt) {
+  if (continuationSubject(s, t)) return continuationReady(s, t, attempt).queue;
   const r = reviewer(s, t);
   const q = r?.evaluation;
   check(q && q.task === t.id && q.status === "pending",
@@ -100,6 +105,7 @@ export function reserveEvaluation(s, t, key) {
 }
 
 export function evaluationCurrent(s, t) {
+  if (last(t)?.continuationFor) return continuationCurrent(s, t);
   const r = reviewer(s, t);
   const a = last(t);
   const q = r?.evaluation;
@@ -119,6 +125,9 @@ function validateDecisionDirective(s, subject, data) {
     "Decision must be continue, redirect, stop or escalate.",
   );
   check(stated(data.reason), "Supply a concrete reason for the " + data.decision + " decision.");
+  const proposed = [data.direction, data.nextStrategy, data.remedy].filter((v) => v !== undefined);
+  check(!protocol(s) || (proposed.every(stated) && new Set(proposed).size <= 1),
+    "Supply one consistent evaluated direction or remedy.");
   const assessment = assessProgress(s, subject, {
     approach: data.approach,
     nextStrategy: data.nextStrategy,
@@ -175,12 +184,14 @@ function evaluated(s, t, r, q, a, w, e) {
   const executionDigest = digest([a.taskId, a.runId, a.launch, a.target, a.driverKind, a.executedModel,
     a.actualOptions, a.outcome, a.resultRev, a.result]);
   let continuation;
-  if (isContinuationProtocolActive(s) && data.decision !== undefined) {
+  if (isContinuationProtocolActive(s) && e.rev >= (s.activatedAt ?? 0) && data.decision !== undefined) {
     check(
       e.reject === true,
       "Embedded continuation directives apply only to rejecting reviews.",
     );
-    const assessment = validateDecisionDirective(s, w, data);
+    // A settled review remains evidence even when a peer fails later. Only
+    // its continuation authority expires when the failure history changes.
+    const assessment = q.continuation ? null : validateDecisionDirective(s, w, data);
     const existingRes = q.continuation?.ownerResolution ?? null;
     if (existingRes !== null) {
       check(
@@ -203,9 +214,10 @@ function evaluated(s, t, r, q, a, w, e) {
       decision: data.decision,
       reason: data.reason,
       ...(data.direction !== undefined && { direction: data.direction }),
-      ...(data.nextStrategy !== undefined && { nextStrategy: data.nextStrategy }),
+      ...((data.nextStrategy ?? data.remedy) !== undefined && { nextStrategy: data.nextStrategy ?? data.remedy }),
       ...(data.newEvidence !== undefined && { newEvidence: data.newEvidence }),
-      progress: {
+      ...(protocol(s) && { context: q.continuation?.context ?? attemptEvidence(s, w).evidenceDigest }),
+      progress: q.continuation?.progress ?? {
         madeProgress: assessment.madeProgress,
         stagnant: assessment.stagnant,
         credibleApproach: assessment.credibleApproach.valid,
@@ -308,6 +320,9 @@ export function evaluationCounts(s) {
 function validEvaluatorTarget(s, subject, candidate) {
   if (!candidate || candidate.role !== "evaluation" || candidate.writePaths) return false;
   if (!find(s, candidate.id)) return false;
+  const assigned = find(s, candidate.deps[0]);
+  if (assigned !== subject && !(assigned?.assignment.role === "review" && assigned.deps.includes(subject.id)))
+    return false;
   try {
     assertNoRecursiveSelfRetry(s, subject, {
       evaluatorTaskId: candidate.id,
@@ -322,7 +337,7 @@ function validEvaluatorTarget(s, subject, candidate) {
 
 function findContinuationEvaluator(s, subject, evaluatorTaskId) {
   if (s.proposal?.status !== "approved") return null;
-  const approved = s.proposal.tasks ?? [];
+  const approved = approvedAssignments(s);
   if (evaluatorTaskId !== undefined) {
     const chosen = approved.find((a) => a.id === evaluatorTaskId);
     check(
@@ -360,6 +375,8 @@ export function queueContinuationEvaluation(s, subject, { evaluatorTaskId, reaso
     "No failed attempt, failed check, hold, or rejection requires continuation evaluation.",
   );
   const existing = subject.continuation;
+  if (existing?.evaluatorAttempt) check(!active(last(find(s, existing.task))),
+    "Reconcile the in-flight evaluator before replacing evidence.");
   if (
     existing &&
     existing.attempt === evidence.attempt &&
@@ -375,6 +392,7 @@ export function queueContinuationEvaluation(s, subject, { evaluatorTaskId, reaso
     );
   }
   const target = findContinuationEvaluator(s, subject, evaluatorTaskId);
+  if (target) checkEvaluatorIdle(s, target, subject);
   const queue = {
     status: target ? "pending" : "unavailable",
     kind: "continuation",
@@ -397,7 +415,25 @@ export function queueContinuationEvaluation(s, subject, { evaluatorTaskId, reaso
   return queue;
 }
 
-function continuationSubject(s, evaluatorTask) {
+function checkEvaluatorIdle(s, target, subject) {
+  check(!active(last(find(s, target.id))) && !s.tasks.some((t) =>
+    (t.evaluation?.task === target.id && t.evaluation.status === "pending") ||
+    (t !== subject && t.continuation?.task === target.id && t.continuation.status === "pending")),
+    "Reconcile the in-flight evaluator before replacing evidence or dispatching another evaluation.");
+}
+
+// A queued failure can disappear without a retry. Once reserved, the original
+// evaluator alone settles its claim, even when its report will be stale.
+export function retireClearedQueues(s) {
+  if (!protocol(s)) return;
+  for (const t of s.tasks) {
+    const q = t.continuation;
+    if (q?.status === "pending" && !q.evaluatorAttempt && !attemptEvidence(s, t).needed)
+      delete t.continuation;
+  }
+}
+
+export function continuationSubject(s, evaluatorTask) {
   return s.tasks.find(
     (t) => t.continuation?.task === evaluatorTask.id && t.continuation.status === "pending",
   );
@@ -430,7 +466,7 @@ export function continuationReady(s, evaluatorTask, attempt) {
   });
   check(
     s.proposal?.status === "approved" &&
-      s.proposal.tasks.some((item) => same(item, evaluatorTask.assignment)) &&
+      approvedAssignments(s).some((item) => same(item, evaluatorTask.assignment)) &&
       !evaluatorTask.assignment.writePaths,
     "Approve an independent read-only third provider for continuation evaluation.",
   );
@@ -545,7 +581,7 @@ export function validateContinuationDecision(s, evaluatorTask, subject, q, a) {
     reason: data.reason,
     proof: data.proof,
     ...(data.direction !== undefined && { direction: data.direction }),
-    ...(data.nextStrategy !== undefined && { nextStrategy: data.nextStrategy }),
+    ...((data.nextStrategy ?? data.remedy) !== undefined && { nextStrategy: data.nextStrategy ?? data.remedy }),
     ...(data.newEvidence !== undefined && { newEvidence: data.newEvidence }),
     progress: {
       madeProgress: assessment.madeProgress,
@@ -623,6 +659,7 @@ export function continuationAvailability(s, subject, e) {
     q.status === "unavailable" && s.proposal?.status === "approved" && target,
     "Approve a replacement third-provider evaluator or restore the approved provider first.",
   );
+  checkEvaluatorIdle(s, target, subject);
   const evaluatorTask = find(s, target.id);
   check(
     !last(evaluatorTask) || ["failed", "cancelled", "completed"].includes(last(evaluatorTask).state),
@@ -686,6 +723,32 @@ function validOwnerContinuationResolution(s, subject, evidence, target, res) {
 // and evidence: either a dedicated continuation evaluation or an embedded directive
 // on the single active rejecting review evaluation (when continuation protocol is active).
 function resolveActiveDirective(s, subject, evidence, options = {}) {
+  subject = retrySubject(subject);
+  // An additional check or a dedicated continue cannot displace an
+  // unresolved stop. Resolve each outstanding order against today's evidence.
+  const stops = (subject.evaluations ?? []).filter((q) =>
+    evidence.reviewKeys.includes(q.review) && ["stop", "escalate"].includes(q.continuation?.decision) &&
+    !q.continuation.consumedBy);
+  if (isContinuationProtocolActive(s)) for (const q of stops) {
+    const r = reviewer(s, find(s, q.task));
+    const target = { source: "review-evaluation", record: q, reviewerTask: r,
+      review: q.review, executionDigest: q.executionDigest, ...q.continuation };
+    if (!validOwnerContinuationResolution(s, subject, evidence, target, target.ownerResolution) ||
+        target.ownerResolution.decision === "stop") {
+      const error = evaluationGate(s, subject);
+      return error ? { error } : target;
+    }
+  }
+  // A changed failure history needs new judgment, but cannot discharge an earlier stop.
+  if (protocol(s)) for (const record of subject.continuations ?? []) {
+    if (record.attempt !== evidence.attempt || record.commit !== evidence.commit ||
+        record.evidenceDigest === evidence.evidenceDigest || record.consumedBy ||
+        !["stop", "escalate"].includes(record.decision)) continue;
+    const target = { source: "continuation", record, review: null, decision: record.decision,
+      reason: record.reason, executionDigest: record.executionDigest, ownerResolution: record.ownerResolution };
+    if (!validOwnerContinuationResolution(s, subject, evidence, target, target.ownerResolution) ||
+        target.ownerResolution.decision === "stop") return target;
+  }
   const dedicated = (subject.continuations ?? []).findLast(
     (item) => item.attempt === evidence.attempt && item.evidenceDigest === evidence.evidenceDigest,
   );
@@ -738,7 +801,8 @@ function resolveActiveDirective(s, subject, evidence, options = {}) {
     const q = subject.evaluations?.find(
       (item) => item.review === reviewKey && item.status === "complete" && item.continuation,
     );
-    if (q) {
+    if (q && (!q.continuation.context || q.continuation.context === evidence.evidenceDigest ||
+        ["stop", "escalate"].includes(q.continuation.decision))) {
       const e = verdicts(subject).find((item) => item.key === reviewKey);
       const t = find(s, q.task);
       const a = t?.attempts.find((item) => item.key === q.evaluatorAttempt);
@@ -947,7 +1011,7 @@ export function applyContinuationResolution(s, event, options = {}) {
   return record;
 }
 
-// Primary gate for Integrator I to call before any correction or retry (reserve/change/ready).
+// Shared gate before any correction or retry (reserve/change/ready).
 // Enforces: no recursive self-retry, explicit owner limits only (no defaults, preserving
 // charged-retry accounting), legacy board compatibility (no evaluationPolicy), DEFER hold for
 // the owner, third-provider continue/redirect/stop/escalate decision (dedicated or embedded)
@@ -961,6 +1025,7 @@ export function continuationGate(s, subject, { now = Date.now(), continuationPro
   const evidence = attemptEvidence(s, subject);
   if (!evidence.needed) return undefined;
 
+  subject = retrySubject(subject);
   const limits = checkOwnerLimits(s, subject, now);
   if (!limits.allowed) return limits.reason;
 
@@ -1038,6 +1103,18 @@ export function consumeContinuationDecision(s, subject, nextAttemptKey, options 
   if (!s.evaluationPolicy) return null;
   const active = resolveActiveDirective(s, subject, evidence, options);
   check(active && !active.error, active?.error ?? "No continuation decision to consume.");
+  for (const q of subject.continuations ?? []) {
+    if (q.attempt === evidence.attempt && q.commit === evidence.commit && !q.consumedBy &&
+        q.ownerResolution?.evidenceDigest === evidence.evidenceDigest) q.consumedBy = nextAttemptKey;
+  }
+  for (const q of subject.evaluations ?? []) {
+    const order = q.continuation;
+    if (evidence.reviewKeys.includes(q.review) && order?.ownerResolution && !order.consumedBy) {
+      order.consumedBy = nextAttemptKey;
+      const r = s.tasks.find((t) => t.evaluation?.review === q.review);
+      if (r) r.evaluation.continuation.consumedBy = nextAttemptKey;
+    }
+  }
   if (active.source === "continuation") {
     active.record.consumedBy = nextAttemptKey;
     if (
@@ -1064,6 +1141,21 @@ export function consumeContinuationDecision(s, subject, nextAttemptKey, options 
   };
 }
 
+// Consumption is mirrored on the subject and the reviewer. Only return
+// decisions taken by this exact reservation, including resolved stops.
+export function releaseContinuationDecision(s, subject, key) {
+  const release = (order) => {
+    if (order?.consumedBy === key) order.consumedBy = null;
+  };
+  release(subject.continuation);
+  for (const q of subject.continuations ?? []) release(q);
+  for (const q of subject.evaluations ?? []) {
+    if (q.continuation?.consumedBy !== key) continue;
+    release(q.continuation);
+    release(s.tasks.find((t) => t.evaluation?.review === q.review)?.evaluation.continuation);
+  }
+}
+
 export function continuationCounts(s) {
   const counts = {
     pending: 0,
@@ -1080,4 +1172,14 @@ export function continuationCounts(s) {
     else if (q.status === "complete" && Object.hasOwn(counts, q.decision)) counts[q.decision]++;
   }
   return counts;
+}
+
+export function continuationPlan(s, subject) {
+  const evidence = attemptEvidence(s, subject);
+  if (!protocol(s) || !evidence.needed) return;
+  const target = resolveActiveDirective(s, subject, evidence);
+  if (!target || target.error) return;
+  const order = target.ownerResolution ?? target.record.continuation ?? target.record;
+  return { decision: order.decision, direction: order.direction ?? order.nextStrategy,
+    newEvidence: order.newEvidence, reason: order.reason, evidenceDigest: evidence.evidenceDigest };
 }

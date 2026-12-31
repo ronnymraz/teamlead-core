@@ -1,3 +1,4 @@
+import { standingAction, matchesPrDestination } from "./delivery-mode.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 import { deliveryReport } from "./delivery.mjs";
 import { hash, requireThat as check } from "./files.mjs";
@@ -265,6 +266,7 @@ export function planIncrements(board, checkout) {
         needsRecheck: !!needsRecheck,
         stamp: stamp ?? null,
         intentKey: prior?.intentKey ?? null,
+        ...(prior?.mergeClaim && { mergeClaim: prior.mergeClaim }),
         prHead: (!stale && prior?.prHead) || null,
         prUrl: (!stale && prior?.prUrl) || null,
         ...entry.delivery,
@@ -385,7 +387,28 @@ export function applyIncrement(board, e, checkout) {
   const prior = members[0].increment?.pr;
   const { status, proof, reason } = e;
   const adopt = status === "adopt-merged";
-  const action = status === "intent" || status === "rechecked" || adopt;
+  const merge = status === "merge-intent";
+  const clearing = status === "merge-absent";
+  if (status === "intent" && board.proposal?.settings?.deliveryMode)
+    check(board.deliveryPolicy, "Approve the selected standing delivery policy and open-pr permission first.");
+  const standing = merge || (status === "intent" && board.deliveryPolicy);
+  const remote = prior?.authorization?.destination?.remote;
+  if (remote && e.prUrl) check(matchesPrDestination(e.prUrl, remote), "Verify the approved PR destination.");
+  const release = (remote || prior?.mergeClaim) && ["absent", "closed"].includes(status);
+  if (release) {
+    const h = e.hostEvidence;
+    const destination = prior.mergeClaim?.destination ?? prior.authorization.destination;
+    check(h && h.state === status && h.pending === false && h.repository === destination.remote &&
+      h.branch === destination.branch && h.head === prior.prHead && h.intentKey === prior.intentKey &&
+      (status === "absent" || (h.prUrl === prior.prUrl && h.merged === false)) &&
+      (!prior.mergeClaim || h.mergeKey === prior.mergeClaim.key),
+      "Verify definitive host outcome, destination and exact request before releasing a claim.");
+  }
+  const action = status === "intent" || status === "rechecked" || merge || adopt;
+  if (prior?.mergeClaim) {
+    check(["merged", "closed", "merge-absent"].includes(status) && e.mergeKey === prior.mergeClaim.key,
+      "Merge already claimed. Reconcile that exact host operation first.");
+  }
   const allowed = [
     "op",
     "key",
@@ -404,6 +427,11 @@ export function applyIncrement(board, e, checkout) {
       ? ["proposal", "proposalDigest", "expectedHead", "expectedBranch", "members"]
       : ["intentKey"]),
     ...(status === "intent" ? ["authority", "prHead"] : []),
+    ...(release ? ["hostEvidence"] : []),
+    ...(standing ? ["permissionKey", "policyKey", "hostEvidence"] : []),
+    ...(prior?.mergeClaim ? ["mergeKey"] : []),
+    ...(merge ? ["authority", "prUrl", "prHead", "prEvidence", "prReviewed", "prChecksPassed", "intentKey"] : []),
+    ...(clearing ? ["prUrl", "prHead", "hostEvidence"] : []),
     ...(["pr-open", "merged", "closed", "adopt-merged"].includes(status) ? ["prUrl", "prHead"] : []),
     ...(status === "pr-open" && prior?.status === "pr-open" && members.length > 1
       ? ["members"]
@@ -427,7 +455,13 @@ export function applyIncrement(board, e, checkout) {
         ((members.length === 1 && e.members === undefined) || same(e.members, row.members)),
       "Stale proposal, destination or increment members",
     );
-    if (adopt) {
+    const authorization = standing && standingAction(board, checkout, e);
+    if (merge) {
+      check(prior && !prior.mergeClaim && e.intentKey === prior.intentKey &&
+        e.prUrl === row.prUrl && e.prHead === row.prHead && same(prior.members, row.members) &&
+        members.every((m) => same(m.increment?.pr, prior)), "Verify the exact confirmed PR and head.");
+      pr = { ...prior, rev: e.rev, mergeClaim: { ...authorization, key: e.key, base: checkout.head } };
+    } else if (adopt) {
       // A host observation can reconcile an owner-opened or pre-upgrade PR.
       // It never creates an intent or supersedes a pending host request.
       check(!prior && members.length === 1 && row.reviewWorkflow === "pull-request" &&
@@ -452,6 +486,7 @@ export function applyIncrement(board, e, checkout) {
       pr = {
         status,
         intentKey: e.key,
+        ...(authorization && { authorization }),
         rev: e.rev,
         members: row.members,
         prHead: e.prHead,
@@ -461,7 +496,23 @@ export function applyIncrement(board, e, checkout) {
         proposalDigest: e.proposalDigest,
       };
     } else check(row.needsRecheck, "No pending base recheck");
-  } else pr = observedPr(e, prior, members, row);
+  } else if (clearing) {
+    const h = e.hostEvidence;
+    check(prior?.mergeClaim && h?.state === "open" && h.pending === false && h.definitiveFailure === true &&
+      h.mergeKey === e.mergeKey && h.repository === prior.mergeClaim.destination.remote &&
+      h.branch === prior.mergeClaim.destination.branch && h.prUrl === prior.prUrl && e.prUrl === h.prUrl &&
+      h.head === prior.prHead && e.prHead === h.head && e.intentKey === prior.intentKey &&
+      e.attempt === prior.members[0].attempt && e.commit === prior.members[0].commit &&
+      members.every((m) => same(m.increment?.pr, prior)), "Require definitive host failure for this exact merge request.");
+    pr = { ...prior };
+    delete pr.mergeClaim;
+  } else {
+    pr = observedPr(e, prior, members, row);
+    if (status === "merged" && pr.mergeClaim) {
+      pr.mergedBy = pr.mergeClaim.key;
+      delete pr.mergeClaim;
+    }
+  }
   for (const t of members) {
     const increment = (t.increment ??= {});
     if (status === "rechecked") increment.recheck = { key: e.key, stamp: row.stamp };

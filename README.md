@@ -77,7 +77,13 @@ A verified review links a separate provider's review task to the exact commit. A
 
 New teams use adaptive corrections within the approved scope. There is no default numeric cap. Continue only for a verified benefit and a credible next approach, then check the exact change again. Stop when resolved or when no supported improvement remains. Keep explicit owner caps, deadlines, holds and older board decisions. A new proposal never silently rewrites an older limit.
 
-Before another correction, the lead uses [review priorities](teamlead-v2/EVENTS.md#review-priorities) to decide whether to fix now, defer, investigate or dismiss each concern. New correction requests with named findings must include these judgments, even on older boards. Deferred objections stay visible and continue to prevent integration.
+Every retry or correction needs an independent progress decision, even without a report. Continue on evidence of progress or a credible distinct remedy. Stop unsupported repetition. A confirmed provider interruption without a verdict automatically routes eligible review work to another provider with a separate evaluator. Rotation needs two eligible providers besides the author and the interrupted reviewer. Preserve safety restrictions, objections, checks and uncertain launches. Releasing an unused reservation preserves the approved direction and any required correction evidence.
+
+The default is attended. Ask before deferring any finding. With explicit unattended approval, record every evaluator deferral and its rationale, then continue otherwise eligible dependencies and deliveries. Use `tlv2 morning` for the private handoff with commits, PRs, decisions and outstanding work. Overnight runs have no deadline unless the owner sets one. Reporting never ends the run.
+
+Choose [delivery mode](teamlead-v2/EVENTS.md#delivery) separately from review. Keep current permissions by default. Offer local-only, PR-only or iterative reviewed PR landing. A preference can preselect a proposal option. Standing authority requires an approved session, target and destination with separate PR opening and merging grants. Reconcile each durable claim before retrying. Installation and cleanup always need separate authorization.
+
+For [multi-root dispatch](teamlead-v2/EVENTS.md#dispatch-events), declare every writer's paths and verify the actual isolated child checkout after setup, before editing and when HEAD advances. A local Git check of a reported path cannot establish native routing or prevent later filesystem changes.
 
 ## Work from another computer
 
@@ -92,7 +98,7 @@ Ask a lead which assignments can start or run these commands in the primary chec
     node "$HOME/.agents/skills/teamlead-v2/tl.mjs" sessions
     node "$HOME/.agents/skills/teamlead-v2/tl.mjs" ready --session ID
 
-Use the ID from the matching environment, project and lead. The readiness report checks each assignment separately. Every reservation rechecks the team's budget and the ten-seat project ceiling. An idle board has no seat cost. A worker whose launch is still uncertain keeps its seat until the lead reconciles it.
+Use the ID from the matching environment, project and lead. The readiness report checks each assignment separately. Every reservation and launch rechecks owner limits, host and provider capacity and path ownership. Unknown host capacity permits only serial work and counts every active lead. An idle board has no seat cost. A worker whose launch is still uncertain keeps its seat until the lead reconciles it.
 
 If another team advances the local branch, the readiness report flags the changed checkout. Approve a revised proposal with the new base before starting that work.
 

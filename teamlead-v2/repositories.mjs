@@ -649,12 +649,19 @@ function assertRegistered({ repo, record, owned }, state, attempt) {
 // The primary checkout keeps its strict guard and needs no routing evidence. Linked hosts
 // are limited to this project for every role. Local reviews and evaluations hold no pin or
 // write claim.
+export function multiRoot(p, state) {
+  return state.tasks.some(({ assignment }) => assignment && pinned(state, assignment) &&
+    !inPrimary(p, assignment));
+}
+
 export function repositoryGuard(p, state, { routing } = {}) {
   return (assignment) => {
     if (isReader(assignment)) {
       if (assignment.host !== state.environment) assertLinkedPrimary(p, state, assignment, routing);
       return;
     }
+    if (pinned(state, assignment) && multiRoot(p, state))
+      check(assignment.writePaths?.length, "Declare writePaths for every multi-root writer, including the primary.");
     const sibling = verifyWriter(p, state, assignment, routing);
     if (!sibling) return;
     // Covers a reservation saved without saveReservations, or a removed record.
@@ -919,7 +926,7 @@ export function verifyWorkerCheckout(p, state, { id, attempt, threadId, checkout
     "The child checkout does not contain the approved base " + base + ". Stop it and reconcile.",
   );
   // The claim covers the links of the approved base. A later commit can add others.
-  const writes = active(a) && pinned(state, t.assignment);
+  const writes = (active(a) || a.requiresCheckout) && pinned(state, t.assignment);
   if (head !== base && writes) {
     const claim = (at) => writeClaim(state, { ...t.assignment, base: at }, p);
     check(

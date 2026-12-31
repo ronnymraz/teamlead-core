@@ -1,3 +1,5 @@
+import { validatePolicy } from "./adaptive.mjs";
+import { protocol } from "./protocol.mjs";
 import { matchesModel } from "./model-identity.mjs";
 import { reviewIdentity } from "./grok.mjs";
 import { validateWorkflow } from "./workflow.mjs";
@@ -214,9 +216,13 @@ function validateReviewPlan(s, tasks) {
     check(choices.length === 1 && distinctProviders(author, r, choices[0]),
       "Plan one evaluation with deps [" + r.id + "] on a distinct third provider. Check the live catalog.");
   }
-  for (const a of evaluators)
-    check(a.deps.length === 1 && reviews.some((r) => r.id === a.deps[0]) && !a.writePaths,
-      a.id + " needs exactly one approved review dependency and read-only scope.");
+  for (const a of evaluators) {
+    const subject = all.get(a.deps[0]);
+    const direct = subject?.role === "implementation" && subject.reviewWorkflow !== "teamlead" &&
+      distinctProviders(subject, a) && !reviews.some((r) => r.deps.includes(subject.id));
+    check(a.deps.length === 1 && (reviews.some((r) => r.id === a.deps[0]) || direct) && !a.writePaths,
+      a.id + " needs exactly one approved review or independent continuation dependency and read-only scope.");
+  }
 }
 
 export function propose(s, e, defaultWorkflow = () => "project") {
@@ -239,6 +245,26 @@ export function propose(s, e, defaultWorkflow = () => "project") {
   validateReviewPlan(s, tasks);
   validateGroups(s, tasks);
   const p = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
+  const writers = [...s.tasks.filter((t) => started.has(t.id)).map((t) => t.assignment), ...tasks]
+    .filter((a) => a?.role === "implementation" && a.host === s.environment);
+  if ((protocol(s) || e.upgrade === true) && new Set(writers.map((a) => a.repository)).size > 1)
+    check(writers.every((a) => a.writePaths?.length), "Declare writePaths for every multi-root writer, including the primary.");
+  if (e.policy !== undefined || e.unattended !== undefined || s.settingsDigest || e.upgrade !== undefined ||
+      e.exclude !== undefined || e.deliveryMode !== undefined) {
+    check(protocol(s) || (s.evaluationPolicy && e.upgrade === true), "Approve a protocol upgrade first");
+    check(e.unattended === undefined || typeof e.unattended === "boolean", "Explicitly choose unattended true or false");
+    check(e.deliveryMode === undefined || ["local", "pr-only", "iterative-reviewed-pr-landing"].includes(e.deliveryMode),
+      "Invalid delivery mode");
+    const exclude = e.exclude ?? s.exclude ?? {};
+    check(exclude && typeof exclude === "object" && !Array.isArray(exclude) &&
+      Object.entries(exclude).every(([key, items]) => ["models", "providers"].includes(key) &&
+        Array.isArray(items) && items.every(text)), "Invalid owner exclusions");
+    check(tasks.every((a) => !exclude.providers?.includes(a.target.providerInstanceId) &&
+      !exclude.models?.includes(a.target.model)), "Remove excluded providers and models from the proposal.");
+    p.settings = { policy: validatePolicy(e.policy ?? {}, s.policy), unattended: e.unattended === true,
+      exclude, deliveryMode: e.deliveryMode ?? s.proposal?.settings?.deliveryMode ?? null, upgrade: !protocol(s) };
+    p.settingsDigest = settingsDigest(s, p);
+  }
   if (e.limits !== undefined || s.budget !== undefined) {
     // Replacing the unstarted queue must not silently drop a session limit.
     const limits = validateLimits(e.limits === undefined ? s.budget.limits : e.limits);
@@ -246,6 +272,25 @@ export function propose(s, e, defaultWorkflow = () => "project") {
     p.limitsDigest = limitsDigest(s, p);
   }
   s.proposal = p;
+}
+
+const settingsDigest = (s, p) => hash(JSON.stringify([
+  s.environment, s.project, s.lead, s.history[0].at, p.key, p.digest, p.settings,
+]));
+
+export function verifySettings(s) {
+  const p = s.proposal;
+  if (p?.status !== "approved") return false;
+  const decision = s.history.find((h) => h.key === p.decisionKey);
+  const approved = decision && JSON.parse(decision.payload);
+  if (!s.settingsDigest && !p.settings && !approved?.settingsDigest)
+    return !s.policy && !s.unattended && !s.exclude;
+  return !!p.settings && p.digest === hash(JSON.stringify(p.tasks)) &&
+    p.settingsDigest === settingsDigest(s, p) && s.settingsDigest === p.settingsDigest &&
+    approved?.op === "approve" && approved.settingsDigest === p.settingsDigest &&
+    approved.proposal === p.key && approved.session === s.history[0].at &&
+    same(p.settings.policy, s.policy) && same(p.settings.exclude, s.exclude) &&
+    p.settings.unattended === s.unattended;
 }
 
 export function decideProposal(s, e) {
@@ -271,6 +316,21 @@ export function decideProposal(s, e) {
   } else check(e.limitsDigest === undefined, "Unexpected limits digest");
   if (e.op === "approve") {
     check(s.phase === "open", "Resume before approving");
+    if (p.settings || p.settingsDigest || s.settingsDigest) {
+      check(p.settings && e.session === s.history[0].at && e.proposalDigest === digest &&
+        e.settingsDigest === p.settingsDigest && p.settingsDigest === settingsDigest(s, p),
+        "Confirm the exact session, proposal and settings digest");
+      if (p.settings.upgrade) {
+        check(s.evaluationPolicy && !s.tasks.some((t) => t.attempts.some((a) =>
+          !["failed", "cancelled", "completed"].includes(a.state))), "Reconcile active attempts before upgrading");
+        s.runProtocol = 3;
+        s.activatedAt = s.revision;
+      }
+      s.policy = structuredClone(p.settings.policy);
+      s.unattended = p.settings.unattended;
+      s.exclude = structuredClone(p.settings.exclude);
+      s.settingsDigest = p.settingsDigest;
+    }
     // An amendment replaces only the unstarted queue. Keep live attempts and their evidence intact.
     const retained = s.tasks.filter((t) => !unstarted(t));
     const started = new Set(retained.map((t) => t.id));
@@ -306,13 +366,68 @@ export function decideProposal(s, e) {
   p.decisionKey = e.key;
 }
 
+// Route-only replacements are separate from the immutable approved task digest.
+// Every derived assignment must have a matching event on this proposal.
+export function approvedAssignments(s) {
+  const p = s.proposal;
+  if (!p?.rotations) return p?.tasks ?? [];
+  const approved = [...p.tasks];
+  for (const item of p.rotations) {
+    check(s.history.some(({ payload }) => {
+      const event = JSON.parse(payload);
+      return event.op === "reassign-review" && event.proposal === p.key &&
+        event.session === s.history[0].at && event.assignments.some((a) => same(a, item));
+    }), "Unverified replacement route.");
+    approved.push(item);
+  }
+  return approved;
+}
+
+// A change can overwrite the result on the same attempt. Its earlier
+// acceptance must still fall between the pinned and current revisions.
+export function reviewResultLineage(worker, commit, revision) {
+  const result = worker?.attempts.at(-1);
+  if (worker?.state !== "accepted" || worker.assignment.role !== "implementation" ||
+      worker.stale || worker.hold || result?.state !== "completed" ||
+      result.commit !== worker.commit || result.identityMismatch ||
+      !Number.isSafeInteger(revision) || !Number.isSafeInteger(result.resultRev) ||
+      !worker.decisions.some((d) => d.attempt === result.key && d.commit === worker.commit &&
+        d.rev > result.resultRev)) return;
+  if (result.resultRev === revision && worker.commit === commit) return "unchanged";
+  if (result.resultRev > revision && worker.decisions.some((d) =>
+    d.commit === commit && d.rev > revision && d.rev < result.resultRev)) return "superseding";
+}
+
+export function interruptedReviewers(s, original) {
+  return s.tasks.filter((t) => t.id === original || t.replaces?.original === original)
+    .flatMap((t) => t.attempts.filter((v) => v.interruption));
+}
+
+function authorizeReplacement(s, t, approved) {
+  const { id, attempt, key, commit, resultRev, original } = t.replaces;
+  const prior = s.tasks.find((v) => v.id === id)?.attempts.at(-1);
+  const worker = s.tasks.find((v) => v.id === t.deps[0]);
+  check(prior?.interruption && prior.key === attempt && prior.reassigned === key &&
+    reviewResultLineage(worker, commit, resultRev ?? prior.reviewedResult),
+    "Replacement review evidence changed.");
+  const author = approvedTask(s, worker);
+  const judge = approved.find((a) => a.role === "evaluation" && a.deps[0] === t.id);
+  const pair = [t.assignment, judge];
+  check(distinctProviders(author, ...pair) && judge.host === t.assignment.host &&
+    pair.every(({ target }) => !s.exclude?.providers?.includes(target.providerInstanceId) &&
+      !s.exclude?.models?.includes(target.model)) &&
+    interruptedReviewers(s, original).every((v) => distinctProviders(v, ...pair)),
+    "Verify the approved independent replacement pair.");
+}
+
 export function authorizeReservation(s, e) {
   check(s.phase === "open", "Cannot dispatch while suspended");
   const p = s.proposal;
   check(p?.status === "approved" && e.proposal === p.key, "Need exact approved proposal");
   if (s.budget) check(e.session === s.history[0].at, "Confirm the approved limits session");
   const t = s.tasks.find((t) => t.id === e.id);
-  const a = p.tasks.find((item) => item.id === e.id);
+  const approved = approvedAssignments(s);
+  const a = approved.find((item) => item.id === e.id);
   check(a && same(t?.assignment, a), "Task outside approved proposal");
   check(!a.leadIntegration, "Record the verified lead integration with integration-result. Do not delegate it.");
   check(
@@ -327,6 +442,9 @@ export function authorizeReservation(s, e) {
     "Reservation differs from approved assignment",
   );
   const last = t.attempts.at(-1);
+  check(!last?.interruption, last?.reassigned ? "Review already reassigned." :
+    "Use reassign-review for this confirmed provider interruption.");
+  if (t.replaces && !t.attempts.some((v) => v.launch)) authorizeReplacement(s, t, approved);
   if (!last) {
     check(e.attempt === undefined && unstarted(t), "Unexpected prior attempt");
     return;
@@ -364,7 +482,7 @@ function matchesOptions(actual, requested) {
 }
 
 export function approvedTask(board, task) {
-  const assignment = board.proposal.tasks.find((a) => a.id === task.id);
+  const assignment = approvedAssignments(board).find((a) => a.id === task.id);
   const attempt = task.attempts.at(-1);
   check(
     assignment &&

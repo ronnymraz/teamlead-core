@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clearCapacity } from "./simulated-capacity.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
@@ -51,7 +52,7 @@ test("a single allowed launch agrees across readiness, recovery and the dashboar
     limitsDigest: proposal.limitsDigest, reason: "fixture" });
   const ready = () => call(["ready", "--stdin"], { catalog });
   assert.deepEqual(ready().ready, ["a", "b"]);
-  const task = { id: "a", catalog, proposal: "plan" };
+  const task = { id: "a", catalog, capacity: clearCapacity(catalog), proposal: "plan" };
   event("reserve", "first", { ...task, base, target, strategy: "isolated", why: "fixture" });
   assert.deepEqual(ready().ready, []);
   // Simulate a peer restored between reservation and launch. Its lead and eight

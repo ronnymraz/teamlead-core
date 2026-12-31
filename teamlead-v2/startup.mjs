@@ -1,3 +1,4 @@
+import { runSummary } from "./run-status.mjs";
 import { configuredWorkflow } from "./workflow.mjs";
 import { evaluationCounts } from "./evaluation.mjs";
 import { readFileSync } from "node:fs";
@@ -53,6 +54,7 @@ export function startup(p, state) {
   const { proposal, tasks, cap } = state;
   const { pending, recovery } = controlStatus(state, recoveryOptions(p, state));
   const unresolved = pending.length;
+  const run = runSummary(state);
   return {
     git,
     board: identity(state),
@@ -62,6 +64,12 @@ export function startup(p, state) {
     cap,
     correctionLimit: state.teamLimit ?? state.limit,
     ...budgetFields(state, Date.now()),
+    ...(run.protocol && {
+      protocol: run.protocol, unattended: run.unattended, usage: { policy: run.usage?.policy },
+      deliveryMode: run.deliveryMode.mode ?? run.selectedDeliveryMode, deliveryStatus: run.deliveryMode.status,
+      pendingDeferrals: run.deferrals.pending, pendingContinuations: run.continuations.pending,
+      pendingMerges: run.mergeClaims.length,
+    }),
     ...(state.evaluationPolicy && { evaluations: evaluationCounts(state) }),
     unresolved,
     recovery: recovery.counts,

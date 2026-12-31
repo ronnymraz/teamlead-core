@@ -3,7 +3,7 @@ import { active, requestId } from "./controls.mjs";
 import { evaluationCurrent, evaluationGate, evaluationReady } from "./evaluation.mjs";
 import { hash, requireThat as check } from "./files.mjs";
 import { checkStatus, lastCheck, remainingCorrections } from "./integration.mjs";
-import { authorizeReservation } from "./proposal.mjs";
+import { approvedAssignments, authorizeReservation } from "./proposal.mjs";
 import { openQuestions, stated as meaningful } from "./review-policy.mjs";
 export { capacityDecision } from "./capacity.mjs";
 
@@ -145,7 +145,7 @@ export function startDecision(s, e, { now, consent }) {
         a.proposal === p.key &&
         same(
           t.assignment,
-          p.tasks.find((item) => item.id === t.id),
+          approvedAssignments(s).find((item) => item.id === t.id),
         ),
       "Stale or claimed reservation",
     );
@@ -213,7 +213,7 @@ function approvedRole(s, task, role) {
     s.proposal?.status === "approved" &&
     (s.proposal.digest === undefined || s.proposal.digest === hash(JSON.stringify(s.proposal.tasks))) &&
     same(task.deps, task.assignment.deps) &&
-    same(task.assignment, s.proposal.tasks.find((a) => a.id === task.id))
+    same(task.assignment, approvedAssignments(s).find((a) => a.id === task.id))
   );
 }
 
@@ -238,6 +238,8 @@ function pendingEvaluation(s, task, plan) {
 // report stays bound to this attempt, even if the proposal changes.
 function evaluationDependency(s, task) {
   const a = task.attempts.at(-1);
+  if (s.tasks.some((t) => t.continuation?.task === task.id && t.continuation.status === "pending"))
+    return Boolean(pendingEvaluation(s, task, {})) || (active(a) && evaluationCurrent(s, task));
   const reviewer = s.tasks.find((t) => t.id === task.deps[0]);
   const q = reviewer?.evaluation;
   if (!s.evaluationPolicy || !q || q.task !== task.id) return false;
@@ -568,15 +570,19 @@ export function actionOwnership(s, t, decision = {}) {
   };
   if (
     s.proposal?.status === "approved" &&
-    !s.proposal.tasks.some((item) => item.id === t.id) &&
+    !approvedAssignments(s).some((item) => item.id === t.id) &&
     !active(t.attempts.at(-1)) &&
     t.state !== "accepted"
   )
     return status("superseded");
   if (s.phase === "closed") return status("closed");
+  if (["approval", "question"].includes(decision.reason)) return status(decision.reason);
   if (decision.reason === "verified") return status("verified");
   if (t.state === "waiting" && stated(t.question)) return status("question");
   if (s.phase !== "open") return status("suspended");
+  if (t.assignment?.role === "evaluation" && s.tasks.some((other) =>
+    [other.evaluation, other.continuation].some((q) => q?.task === t.id && q.status === "unavailable")))
+    return status("blocker");
   const ready = t.assignment?.role === "evaluation"
     ? evaluationDependency(s, t)
     : t.deps.every((id) => s.tasks.find((item) => item.id === id)?.state === "accepted");

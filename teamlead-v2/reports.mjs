@@ -1,3 +1,5 @@
+import { workStatus } from "./run-status.mjs";
+import { repositoryGuard } from "./repositories.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { memoryCommand } from "./memory.mjs";
@@ -80,7 +82,7 @@ function candidates(project, board, thread, git, resources) {
       board,
       projectBoards(project.root),
       resources,
-      verifyDispatchBase(project, board, git),
+      repositoryGuard(project, board, resources),
       project,
     );
     const outstanding = new Set(
@@ -149,6 +151,7 @@ export function sessionReport(project, board, thread, mode, { snapshot, resource
     // Losing access to incident evidence must not hide cancellation or recovery state.
   }
   return {
+    ...(board?.runProtocol === 3 && thread === board.lead && { run: workStatus(board) }),
     ...handoff({
       board,
       notes: entries,

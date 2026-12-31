@@ -70,7 +70,7 @@ const revoke = { op: "permission", limit: null, reason: "owner revoked" };
 const hold = { op: "halt", reason: "stop now" };
 
 test("opt-in compaction preserves native identities, duplicate guards, holds, evidence and revocation", (t) => {
-  const { batch, board, read, run, p, options } = fixture(t, true);
+  const { batch, board, read, run, p, options, path } = fixture(t, true);
   const git = (...args) => execFileSync("git", args, { cwd: p.root, encoding: "utf8" }).trim();
   git("-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-qm", "base");
   const base = git("rev-parse", "HEAD");
@@ -93,6 +93,10 @@ test("opt-in compaction preserves native identities, duplicate guards, holds, ev
         target: { ...target, providerInstanceId: "evaluator" }, deps: ["R"] },
     ],
   });
+  // Replay a pre-upgrade board to verify that a historical assessment hold survives compaction.
+  const historical = board();
+  delete historical.runProtocol;
+  fs.writeFileSync(path("board.json"), JSON.stringify(historical, null, 2) + "\n");
   batch({ op: "approve", proposal: "k2", reason: "approved review" });
   const session = board().history[0].at;
   const work = (id, key, target, native) => {

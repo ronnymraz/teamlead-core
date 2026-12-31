@@ -584,7 +584,7 @@ export async function runCampaign(options = {}) {
         role: "implementation",
         scope: writePath,
         checks: "git diff --check",
-        repository: host.repo,
+        repository: "/linked/" + host.id + "/project",
         host: host.id,
         branch: "main",
         base: baseSha,

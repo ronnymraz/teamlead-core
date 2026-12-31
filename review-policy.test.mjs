@@ -1191,6 +1191,8 @@ function packaged(t, reviewers = 1) {
     assert.ok(cli(["ready"]).ready.includes(task.id));
     run(task.id, id === "R" ? 2 : 1, commit, { attempt: task.attempts.at(-1)?.key },
       JSON.stringify({ review, reviewerAttempt, commit, evidenceDigest, proof: "Probed the assigned result.",
+        ...(findings.length && { decision: "continue", reason: "Independent probe confirms the loss.",
+          nextStrategy: correction(findings).remedy }),
         priorities: correction(findings).priorities }));
     assert.equal(cli(["startup"]).evaluations.pending, 0);
   };
@@ -1344,6 +1346,8 @@ test("the packaged skill takes an unchanged result from an answered request to a
 
 test("DEFER activation preserves base mixed-report carry before activation and enforces explicit owner decisions when activated", () => {
   const s = start({ ...bind, goal: "defer hold check" });
+  // Replay the original pre-upgrade policy contract.
+  delete s.runProtocol;
   const env = { catalog, verifyBase: () => {} };
   const send = (op, fields = {}) => {
     const e = { ...bind, rev: s.revision, key: "k" + s.revision, op, ...(s.revision && { session: s.history[0].at }), ...fields };
@@ -1394,9 +1398,9 @@ test("DEFER activation preserves base mixed-report carry before activation and e
   assert.deepEqual(preScope.findings, ["a"]);
   assert.deepEqual(preScope.pending, ["b"]);
 
-  // Explicit activation via options or board.deferralPolicy holds unapproved DEFER `b` even with a failed check.
+  // Explicit activation via options or the saved run protocol holds unapproved DEFER `b` even with a failed check.
   assert.equal(correctionScope(s, get("W"), true, { deferralProtocol: true }).blocked, true);
-  s.deferralPolicy = 1;
+  s.runProtocol = 3;
   assert.equal(isDeferralProtocolActive(s), true);
   assert.equal(correctionScope(s, get("W"), true).blocked, true);
   assert.deepEqual(correctionScope(s, get("W"), true).unapprovedDeferrals, ["b"]);
@@ -1412,7 +1416,7 @@ test("DEFER activation preserves base mixed-report carry before activation and e
 
 test("real CLI verifies both pre-activation and activated mixed-report protocol states across restart, reserve, change and clean recheck", (t) => {
   const tlPath = join(process.cwd(), "teamlead-v2", "tl.mjs");
-  const runScenario = (mode) => {
+  const runScenario = (mode, legacy = true) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "tl-defer-cli-")));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const home = join(root, "home");
@@ -1488,6 +1492,11 @@ test("real CLI verifies both pre-activation and activated mixed-report protocol 
       ...(role === "implementation" && { reviewWorkflow: "teamlead", writePaths: ["src"] }),
     });
     send("init", { goal: "cli deferral test" });
+    if (legacy) {
+      const prior = loadBoard();
+      delete prior.runProtocol;
+      saveBoard(prior);
+    }
     const proposal = send("propose", {
       tasks: [mk("W", "implementation", "codex"), mk("R", "review", "claude", ["W"]), mk("E", "evaluation", "antigravity", ["R"])],
     }).key;
@@ -1524,6 +1533,7 @@ test("real CLI verifies both pre-activation and activated mixed-report protocol 
     run("E", c1, JSON.stringify({
       review: q.review, reviewerAttempt: q.reviewerAttempt, commit: q.commit, evidenceDigest: q.evidenceDigest,
       proof: "checked", priorities: ids.map((id) => pr(id, id === "minor" ? "modest" : "substantial")),
+      ...(!legacy && { decision: "continue", nextStrategy: "read both", reason: "impact verified" }),
     }));
     const fix = (f) => ({
       baseline: c1, findings: f, priorities: f.map((id) => pr(id)),
@@ -1590,13 +1600,9 @@ test("real CLI verifies both pre-activation and activated mixed-report protocol 
     assert.equal(cli.send("change", { ...cli.ex(), commit: cli.c2, correction: cli.fix(["minor"]) }, false).exit, 1);
   }
 
-  // 3. Activated protocol state (board.deferralPolicy = 1) verified through real CLI across restart, reserve/change, and clean recheck.
+  // 3. New sessions enforce the owner decision without a feature flag.
   {
-    const cli = runScenario("mixed");
-    const b = cli.loadBoard();
-    b.deferralPolicy = 1;
-    cli.saveBoard(b);
-
+    const cli = runScenario("mixed", false);
     assert.equal(cli.integ().action, "clarify");
     assert.deepEqual(cli.ready().ready, []);
     const blockedChange = cli.send("change", { ...cli.ex(), commit: cli.c2, correction: cli.fix(["data"]) }, false);
@@ -1604,23 +1610,19 @@ test("real CLI verifies both pre-activation and activated mixed-report protocol 
     assert.match(blockedChange.err, /owner's explicit deferral decision.*minor/i);
     assert.ok(!/ronny/i.test(blockedChange.err));
 
-    // Persist explicit owner approve-defer decision (as Integrator I's decide-deferral event will).
-    const b2 = cli.loadBoard();
-    const { allowedDecisions: _u, ...req } = deferralRequest(b2, { id: "W", review: cli.reviewKey, finding: "minor" });
-    applyDeferralDecision(b2, {
-      ...req, key: "owner-defer-cli-1", decision: "approve-defer", authority: "owner",
-      reason: "Owner defers minor while fixing data loss",
-    });
-    cli.saveBoard(b2);
+    const req = JSON.parse(cli.tl(["deferral-request"], JSON.stringify({
+      id: "W", review: cli.reviewKey, finding: "minor",
+    })).out);
+    cli.send(req.op, { ...req, decision: "approve-defer", authority: "owner",
+      reason: "Owner defers minor while fixing data loss" });
 
-    // Survives restart via fresh CLI calls; correction proceeds, minor stays carried, objection stays unresolved.
     assert.equal(cli.integ().action, "correct");
     assert.deepEqual(cli.ready().ready, ["W"]);
     assert.equal(cli.send("change", { ...cli.ex(), commit: cli.c2, correction: cli.fix(["data"]) }).exit, 0);
     assert.equal(cli.get("W").commit, cli.c2);
-    assert.deepEqual(cli.get("W").carry, ["minor"]);
+    assert.deepEqual(cli.get("W").carry ?? [], []);
     assert.equal(cli.get("W").resolved, undefined);
-    // Clean recheck still requires revisiting carried minor.
+    // Clean recheck is sufficient after the owner decision.
     cli.send("check", { ...cli.ex(), pass: true, proof: "rechecked" });
     cli.send("accept", { ...cli.ex(), reason: "ok" });
     cli.run("R", cli.c2);
@@ -1634,7 +1636,7 @@ test("real CLI verifies both pre-activation and activated mixed-report protocol 
       review: q2.review, reviewerAttempt: q2.reviewerAttempt, commit: q2.commit,
       evidenceDigest: q2.evidenceDigest, proof: "checked", priorities: [],
     }));
-    assert.equal(cli.integ().ready, false);
-    assert.deepEqual(cli.integ().revisit, ["minor"]);
+    assert.equal(cli.integ().ready, true);
+    assert.deepEqual(cli.integ().revisit ?? [], []);
   }
 });

@@ -72,6 +72,9 @@ const review = (id, dep) => work(id, { role: "review", deps: [dep], target: targ
 function team({ minute = 0, ...options } = {}) {
   // Preserve the published historical status fixtures.
   const s = start({ ...bind, goal: secret, limit: 2, ...options });
+  // Replay the original pre-upgrade policy contract.
+  delete s.runProtocol;
+  s.cap = options.cap ?? 10;
   delete s.evaluationPolicy;
   const send = (op, fields = {}, resources = {}) => {
     const rev = s.revision;
