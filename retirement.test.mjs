@@ -332,7 +332,7 @@ test("damaged journal blocks another settlement even if all files are clean", (t
 });
 
 test("the CLI binds retirement to captured memory and persists paired cleanup only once", (t) => {
-  const { checkouts, project, input } = fixture(t, true);
+  const { checkouts, project, input, approval } = fixture(t, true);
   const run = cliFor(project);
   const receipt = run(["memory", "capture"]);
   assert.equal(receipt.verified, true);
@@ -342,6 +342,10 @@ test("the CLI binds retirement to captured memory and persists paired cleanup on
   assert.equal(run(["retirement", "claim"], input).action?.action, "settle");
   assert.equal(run(["retirement", "claim"], input).action, undefined);
   const current = () => run(["show", "task", "W"]).task.retirement.status;
+  assert.equal(current(), "pending");
+  assert.throws(() => run(["retirement-request"], input), /already claimed/);
+  const rev = run(["show"]).revision;
+  assert.throws(() => run(["event"], { ...approval, rev, key: "renew" }), /already claimed/);
   assert.equal(current(), "pending");
   checkouts.forEach(cleanup);
   assert.equal(run(["retirement", "verify"], input).status, "removed");

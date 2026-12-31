@@ -1,3 +1,4 @@
+import { retirementAudit } from "./retirement.mjs";
 import { captureLearning, startupMemory } from "./learning.mjs";
 import { planIncrements, refreshIncrements } from "./increments.mjs";
 import { retirementRequest, runRetirement } from "./retire-command.mjs";
@@ -26,6 +27,10 @@ import { captureDelivery, deliveryReport } from "./delivery.mjs";
 import { healthReport, sessionReport, checkout } from "./reports.mjs";
 import { project, locked, memory, requireThat as check } from "./files.mjs";
 import { apply, start, current, occupancy, route } from "./policy.mjs";
+
+function checkUnclaimed(project, state, request) {
+  check(!retirementAudit(project, state, request), "Settlement already claimed. Verify the existing retirement.");
+}
 
 function board(s) {
   const out = [
@@ -278,7 +283,11 @@ function run() {
     return locked(p, () => {
       const state = selectBoard(p.root, thread, id);
       check(thread && state?.lead === thread, "Retirement requires the owning lead");
-      if (cmd === "retirement-request") return retirementRequest(state, input);
+      if (cmd === "retirement-request") {
+        const request = retirementRequest(state, input);
+        checkUnclaimed(p, state, request);
+        return request;
+      }
       return runRetirement(p, state, thread, sub, input, board);
     });
   }
@@ -405,6 +414,8 @@ function run() {
         s = start(e);
         if (store.state) s.previousSession = store.state.history[0].at;
       }
+      if (e.op === "approve-retirement" && !s.history.some((row) => row.key === e.key))
+        checkUnclaimed(p, s, e);
       const resources = { catalog, capacity, verifyBase: verifyBase(s) };
       if (e.op === "reserve") {
         reserve(s, e, store.peers, resources, p);
