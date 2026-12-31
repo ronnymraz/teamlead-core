@@ -174,7 +174,11 @@ function localScope(parent, fn, receiver) {
   }
   const scope = {
     declare(pattern, onMark) {
-      for (const id of patternNames(pattern)) locals.set(id, onMark);
+      for (const id of patternNames(pattern)) locals.set(id, { start: pattern.start, onMark });
+    },
+    declaredBefore(id, offset) {
+      if (!owns(id)) return parent.declaredBefore(id, offset);
+      return (locals.get(id.split(".", 1)[0])?.start ?? -1) < offset;
     },
     sensitive(id) {
       if (receiver && id?.startsWith("this.")) return receiver.has(id);
@@ -187,7 +191,7 @@ function localScope(parent, fn, receiver) {
       }
       if (!owns(id)) return parent.mark(id, initializing);
       marked.add(id);
-      if (!initializing) locals.get(id)?.();
+      if (!initializing) locals.get(id)?.onMark?.();
       return !parent;
     },
   };
@@ -311,6 +315,7 @@ function typeTokens(tokenizer, original, position) {
   }
   const values = new Set(),
     expressions = new Map(),
+    expressionIndex = new Map(),
     headers = [];
   function header(start, end) {
     headers.push([start, end]);
@@ -382,6 +387,7 @@ function typeTokens(tokenizer, original, position) {
       )
         expression = undefined;
       if (!expression && expressions.has(start)) {
+        expressionIndex.set(start, i);
         expression = { nesting: 0, end: expressions.get(start) };
         if (stack.length) group.push({ token: "{}" });
         else {
@@ -526,15 +532,21 @@ function typeTokens(tokenizer, original, position) {
       }
       i = end - 1;
     }
-    // Follow each reachable declaration once per namespace, including
-    // queries reached through aliases and through other value annotations.
+    // Follow each reachable declaration once per namespace. A queried
+    // schema can compose several other values without repeating typeof.
+    // Destructured typeof roots, object method inference and inference
+    // across calls are outside this module-local declaration walk.
+    const dataValue = (id) => valueDeclarations.has(id) && !functions.has(id);
     for (const { id, value } of pending) {
       const ranges = (value ? valueDeclarations : declarations).get(id) ?? [];
       for (const [first, end, kind] of ranges) {
         const tokens = top.slice(first, end);
         if (kind) tokens.unshift(kind);
         surface.push(shape(tokens));
-        for (let i = first; i < end; i++) for (const ref of refs[i]) include(ref.id, ref.query);
+        const followValues = value && !functions.has(id);
+        for (let i = first; i < end; i++)
+          for (const ref of refs[i])
+            include(ref.id, ref.query || (followValues && dataValue(ref.id)));
       }
       if (!value || !functions.has(id)) continue;
       // Masked implementations are normally private. Without an explicit
@@ -554,6 +566,21 @@ function typeTokens(tokenizer, original, position) {
             .map((t) => original.slice(t.start, t.end))
         : fn.body;
       surface.push(shape([id, body]));
+      // Only inspect the unmasked function's own range. Expression arrows
+      // have no brace pair, so use the same bounds as the masking pass.
+      const offset = position ? position(fn.body.loc.start) : fn.body.start;
+      const first = braceIndex.get(start) ?? expressionIndex.get(offset);
+      const limit = end ?? expressions.get(offset);
+      for (let i = first; i < tokens.length && tokens[i].start < limit; i++) {
+        const token = tokens[i];
+        if (
+          token.type.label === "name" &&
+          ![".", "?."].includes(tokens[i - 1]?.type.label) &&
+          tokens[i + 1]?.type.label !== ":" &&
+          dataValue(token.value)
+        )
+          include(token.value, true);
+      }
     }
   }
   return { mask, erased, header, open: (node) => starts.get(close(node)) };
@@ -567,7 +594,13 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
     try {
       source = nodeModule.stripTypeScriptTypes(original);
     } catch (stripError) {
-      if (stripError.code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw stripError;
+      // Node 22.13 also reports transformable enums as invalid syntax.
+      if (
+        !["ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX", "ERR_INVALID_TYPESCRIPT_SYNTAX"].includes(
+          stripError.code,
+        )
+      )
+        throw stripError;
       try {
         source = nodeModule.stripTypeScriptTypes(original, {
           mode: "transform",
@@ -621,6 +654,7 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
   }
   const api = !context && contracts(program, header);
   const operations = new Map(),
+    exits = new WeakMap(),
     wrappers = new WeakMap(),
     receivers = new WeakMap(),
     moduleScope = localScope(),
@@ -639,6 +673,16 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
       if (operations.has(item)) guards++;
       else for (const callee of calls.get(item) ?? []) order.push([shape([scope, callee]), guards]);
     }
+  }
+
+  // This comparison tracks local control flow.
+  // Promise then/catch chains, IIFEs, error collectors, object-literal
+  // receivers, computed keys, closures read before writes, local guard
+  // wrappers and swaps of the same callee can escape this comparison.
+  function exitKind(branch) {
+    if (branch?.type === "BlockStatement" && branch.body.length === 1) branch = branch.body[0];
+    if (branch?.type === "BreakStatement" || branch?.type === "ContinueStatement") return "loop";
+    if (branch?.type === "ReturnStatement" || branch?.type === "ThrowStatement") return "function";
   }
 
   function visit(n, env, statement, ordinal = 0, scope, parent, field, controlSensitive = false) {
@@ -663,9 +707,11 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
       if (n.type === "ClassBody" && !secondPass) {
         const instance = new Set(),
           statics = new Set();
-        for (const member of n.body)
-          if (member.type === "MethodDefinition")
-            receivers.set(member.value, member.static ? statics : instance);
+        for (const member of n.body) {
+          const receiver = member.static ? statics : instance;
+          if (member.type === "PropertyDefinition") receivers.set(member, receiver);
+          if (member.value && isFunction(member.value)) receivers.set(member.value, receiver);
+        }
       }
       if (
         fn ||
@@ -678,8 +724,11 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
         ].includes(n.type)
       )
         env = localScope(env, fn && n, receivers.get(n));
-      if (fn) controlSensitive = false;
-      if (fn) for (const param of n.params) env.declare(param);
+      if (fn) {
+        controlSensitive = false;
+        env.callback = parent.type === "CallExpression" && field === "arguments";
+        for (const param of n.params) env.declare(param);
+      }
       if (n.type === "CatchClause") env.declare(n.param);
       if (n.type === "VariableDeclarator")
         (parent.kind === "var" ? env.functionScope : env).declare(n.id, () =>
@@ -729,6 +778,14 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
             sensitive = true;
             // A throw from a guard skips the rest of the try block.
             if (parent?.type === "TryStatement" && field === "block") guarded = true;
+            // An early exit controls only later siblings. In an ordinary
+            // handler retain the guard position for writes to pre-existing
+            // bindings, leaving fresh post-guard locals independent.
+            const exit = exits.get(child[i]);
+            if (exit && guarded !== true) {
+              if (exit === "loop" || env.functionScope.callback) guarded = true;
+              else guarded = child[i];
+            }
           }
         }
         if (!context && key === "body" && child.some((item) => operations.has(item)))
@@ -770,6 +827,16 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
         )
       ) {
         sensitive = true;
+        if (!context && n.type === "IfStatement" && key === "test") {
+          const yes = exitKind(n.consequent),
+            no = exitKind(n.alternate);
+          if (!!yes !== !!no) exits.set(n, yes || no);
+        }
+        if (!context && n.type === "PropertyDefinition" && key === "value" && !n.computed) {
+          const prefix = n.key.type === "PrivateIdentifier" ? "this.#" : "this.";
+          receivers.get(n).add(prefix + name(n.key));
+          revisit = true;
+        }
         if (
           key === "test" ||
           key === "discriminant" ||
@@ -796,10 +863,15 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
                 ? n.id
                 : null;
         for (const id of patternNames(target)) {
+          if (
+            controlSensitive !== true &&
+            (n.type === "VariableDeclarator" || !env.declaredBefore(id, controlSensitive.start))
+          )
+            continue;
           if (env.mark(id, n.type === "VariableDeclarator")) revisit = true;
         }
       }
-      if ((sensitive || controlSensitive) && n.type === "ReturnStatement")
+      if ((sensitive || controlSensitive === true) && n.type === "ReturnStatement")
         env.functionScope.returnsSensitive = true;
     }
     return sensitive;
@@ -1359,9 +1431,10 @@ function componentImports(path, source) {
   }
   // Keep text nodes together. An apostrophe, URL or glob in markup
   // must not start a JS string or comment spanning the next import.
-  // Reject attached type arguments and stop before calls or arrows in JS.
+  // Inline tags can follow words or parentheses. Stop before calls or
+  // arrows so generic arguments and comparisons cannot swallow imports.
   const markup =
-    /(?<![\w$)\]])<(?!script\b)(?:[a-z][\w.:-]*(?:\s[^<>{}]*)?)?>(?:(?!=>|\b(?:import|require)\s*[(\/])[^<{};])*(?=<\/?[a-z>]|\{)/i;
+    /<(?!script\b)(?:[a-z][\w.:-]*(?:\s[^<>{}]*)?)?>(?:(?!=>|\b(?:import|require)\s*[(\/])[^<{};])*(?=<\/?[a-z>]|\{)/i;
   const script =
     /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]/;
   const tokens = new RegExp(markup.source + "|" + script.source, "gi");
