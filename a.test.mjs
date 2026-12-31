@@ -1,4 +1,5 @@
 import test from "node:test";
+import { stripTypeScriptTypes } from "node:module";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -13,6 +14,14 @@ import {
 } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+
+let canTransform = true;
+try {
+  stripTypeScriptTypes("enum E { A }", { mode: "transform" });
+} catch (error) {
+  assert.equal(error.code, "ERR_INVALID_ARG_VALUE");
+  canTransform = false;
+}
 
 // Invoke the installed module from a fresh Node process in an unrelated project.
 // Use stdin as the future CLI adapter would. No package manager, board or network.
@@ -378,6 +387,26 @@ test("Git and parser batches preserve decisive consumers beyond 64 MiB", (t) => 
   assert.ok(result.tasks[0].reasons.some((r) => r.signal === "dependency" && r.tier === 3));
 });
 
+function checkTransformedChanges(result, files, transformed) {
+  if (canTransform) {
+    assert.equal(result.complete, true);
+    assert.equal(result.tasks[1].tier, 2);
+    return files;
+  }
+  assert.equal(result.complete, false);
+  for (const task of result.tasks) {
+    assert.equal(task.tier, 3);
+    assert.deepEqual(
+      task.reasons
+        .filter((r) => r.signal === "incomplete")
+        .map((r) => [r.path, r.reason])
+        .sort(),
+      transformed.map((p) => [p, "typescript-transform-unavailable"]).sort(),
+    );
+  }
+  return Object.fromEntries(Object.entries(files).filter(([p]) => !transformed.includes(p)));
+}
+
 test("pinned Git changes distinguish enforcement, erased exports and ordinary implementations", (t) => {
   const { commit, risk } = fixture(t);
   const wrap = (code) => "export async function remove(u){" + code + "}";
@@ -430,11 +459,11 @@ test("pinned Git changes distinguish enforcement, erased exports and ordinary im
     { id: "changes", base, head },
     { id: "control", base: head, head: other },
   ]);
-  assert.equal(result.complete, true);
-  assert.equal(result.tasks[1].tier, 2);
+  const parsed = checkTransformedChanges(result, contracts, ["src/transform.ts"]);
+  assert.equal(risk([{ id: "control", base: head, head: other }]).tier, 2);
   for (const [signal, files] of [
     ["sensitive-operation", operations],
-    ["export-contract", contracts],
+    ["export-contract", parsed],
   ]) {
     assert.deepEqual(
       result.tasks[0].reasons
@@ -608,14 +637,14 @@ test("pinned library declarations include transitive and transformed public type
     { id: "a", base, head },
     { id: "b", base: head, head: control },
   ]);
-  assert.equal(result.complete, true);
-  assert.equal(result.tasks[1].tier, 2);
+  const parsed = checkTransformedChanges(result, files, ["choice.ts", "space.ts"]);
+  assert.equal(risk([{ id: "control", base: head, head: control }]).tier, 2);
   assert.deepEqual(
     result.tasks[0].reasons
       .filter((r) => r.signal === "export-contract" && r.tier === 3)
       .map((r) => r.path)
       .sort(),
-    Object.keys(files).sort(),
+    Object.keys(parsed).sort(),
   );
 });
 
@@ -691,4 +720,123 @@ test("pinned edits to non-null division and many guarded handlers keep sibling e
       [2, true],
     ],
   );
+});
+
+test("pinned permission checks and derived contracts retain distinct evidence", (t) => {
+  const { commit, risk } = fixture(t);
+  const operations = {
+    "src/store.js": "let ok=false;if(authorize(u))ok=true;",
+    "src/loop.js": "let ok=false;for(const i of items)if(hasRole(u,i))ok=true;",
+    "src/recover.js": "let ok=true;try{requireRole(u)}catch{ok=false}",
+    "src/each.js": "const ok=items.every(i=>{if(!hasRole(u,i))return false;return true});",
+  };
+  const checks = Object.fromEntries(
+    Object.entries(operations).map(([p, s]) => [p, `function f(u){${s}if(!ok)return;go()}`]),
+  );
+  checks["src/receiver.js"] =
+    "class S{constructor(u){this.ok=hasRole(u)}run(){if(!this.ok)return;go()}}";
+  const contracts = {
+    "src/list.ts": "const ROLES=['owner','member'] as const\nexport type R=(typeof ROLES)[number]",
+    "src/schema.ts":
+      "export const S=Schema.Struct({member:Schema.String})\nexport type S=typeof S.Type",
+    "src/parse.ts": "const S=z.object({member:z.string()});export type P=z.infer<typeof S>",
+    "src/arrow.ts": "const f=(s:'member')=>s\nexport type P=ReturnType<typeof f>",
+    "src/defaults.ts": "const v:{member:boolean}=load();export type P=typeof v",
+    "src/keys.ts": "type A={member:1};export type P<T>=T extends 1 ? keyof A : never",
+    "src/branch.ts": "type B={member:1};export type P<T>=T extends 1 ? null | B : never",
+  };
+  const control = {
+    "src/private.ts": "const v=['member'] as const;export function f(){return 'member'}",
+    "src/ordinary.js": checks["src/store.js"].replace("authorize", "lookup"),
+    "src/other.js": checks["src/store.js"].replace("go()", "go('member')"),
+  };
+  const edit = (files) =>
+    Object.fromEntries(
+      Object.entries(files).map(([p, s]) => [
+        p,
+        s.includes("member")
+          ? s.replaceAll("member", "visitor")
+          : s.replace(/if\(!(this\.)?ok\)return;/, ""),
+      ]),
+    );
+  const base = commit({ ...checks, ...contracts, ...control });
+  const head = commit(edit({ ...checks, ...contracts }));
+  const other = commit(edit(control));
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: other },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[1].tier, 2);
+  for (const [signal, files] of [
+    ["sensitive-operation", checks],
+    ["export-contract", contracts],
+  ])
+    assert.deepEqual(
+      result.tasks[0].reasons
+        .filter((r) => r.signal === signal && r.tier === 3)
+        .map((r) => r.path)
+        .sort(),
+      Object.keys(files).sort(),
+    );
+});
+
+test("generic lazy imports and comparisons stay visible before semicolon-free markup", (t) => {
+  const { commit, risk } = fixture(t);
+  const base = commit({
+    "Generic.tsx": "const P=lazy<Props>(()=>import('./view'))\nconst x={a:1}",
+    "Compare.tsx": "const z=a<b>(require('./data'))\nif(z){}",
+    "Spaced.tsx": "const P=lazy <Props>(()=>import('./other'))\nexport const Q=()=><p>x</p>",
+    "Example.tsx": "const s=\"lazy<Props>(()=>import('./text'))\"",
+    "view.js": "run(1)",
+    "data.js": "run(1)",
+    "other.js": "run(1)",
+    "text.js": "run(1)",
+  });
+  const head = commit({ "view.js": "run(2)", "data.js": "run(2)", "other.js": "run(2)" });
+  const control = commit({ "text.js": "run(2)" });
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: control },
+  ]);
+  assert.deepEqual(
+    result.tasks.map((r) => [r.tier, r.complete]),
+    [
+      [3, false],
+      [2, true],
+    ],
+  );
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.reason === "unparsed-consumer")
+      .map((r) => r.path)
+      .sort(),
+    ["Compare.tsx", "Generic.tsx", "Spaced.tsx"],
+  );
+});
+
+test("unchanged enum context limits transform gaps to imported targets", (t) => {
+  const { commit, risk } = fixture(t);
+  const base = commit({
+    "model.ts": "import './dep'; export enum E {A}",
+    "dep.js": "run(1)",
+    "plain.js": "run(1)",
+    "plain.ts": "run(1)",
+  });
+  const head = commit({ "dep.js": "run(2)" });
+  const control = commit({ "plain.js": "run(2)", "plain.ts": "run(2)" });
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: control },
+  ]);
+  assert.deepEqual(
+    result.tasks.map((r) => [r.tier, r.complete]),
+    [canTransform ? [2, true] : [3, false], [2, true]],
+  );
+  if (!canTransform)
+    assert.ok(
+      result.tasks[0].reasons.some(
+        (r) => r.reason === "unparsed-consumer" && r.path === "model.ts",
+      ),
+    );
 });

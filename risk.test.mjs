@@ -1,9 +1,18 @@
 import test from "node:test";
+import { stripTypeScriptTypes } from "node:module";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { classifyRisk } from "./teamlead-v2/risk.mjs";
+
+let canTransform = true;
+try {
+  stripTypeScriptTypes("enum E { A }", { mode: "transform" });
+} catch (error) {
+  assert.equal(error.code, "ERR_INVALID_ARG_VALUE");
+  canTransform = false;
+}
 
 const change = (path, after, before = null) => ({ path, before, after });
 const task = (id, ...changes) => ({ id, changes });
@@ -254,6 +263,36 @@ test("migration policy is high independently of missing SQL analysis", () => {
   assert.ok(result.tasks[0].reasons.some((r) => r.reason === "unsupported-syntax"));
 });
 
+// Keep unsupported inputs separate. A parser gap affects all importable
+// changes in the same graph, including the otherwise ordinary controls.
+function checkContracts(pairs, controls) {
+  if (!canTransform) {
+    const needsTransform = ([, code]) => {
+      try {
+        stripTypeScriptTypes(code);
+        return false;
+      } catch (error) {
+        assert.equal(error.code, "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX");
+        return true;
+      }
+    };
+    const unsupported = [...pairs, ...controls].filter(needsTransform);
+    const result = classify(...unsupported.map(([p, a, b]) => change(p, b, a)));
+    assert.equal(result.tier, 3);
+    assert.equal(result.complete, false);
+    assert.deepEqual(
+      result.tasks[0].reasons
+        .filter((r) => r.signal === "incomplete")
+        .map((r) => [r.path, r.reason])
+        .sort(),
+      unsupported.map(([p]) => [p, "typescript-transform-unavailable"]).sort(),
+    );
+    pairs = pairs.filter((p) => !needsTransform(p));
+    controls = controls.filter((p) => !needsTransform(p));
+  }
+  checkPairs("export-contract", pairs, controls);
+}
+
 function checkPairs(signal, pairs, controls) {
   const tasks = [...pairs, ...controls].map(([path, before, after]) =>
     task(path, change(path, after, before)),
@@ -303,8 +342,7 @@ test("sensitive statements retain order, control flow and definition bodies", ()
 
 test("public contracts resolve aliases, CJS properties, class fields and erased types", () => {
   const typed = (path, code) => [path, code, code.replace("string", "number")];
-  checkPairs(
-    "export-contract",
+  checkContracts(
     [
       typed("alias.ts", "export {f as g}; function f(a:string){}"),
       typed("default.ts", "function f():string{return v} export default f"),
@@ -532,7 +570,7 @@ test("erased public TypeScript contracts exclude private declarations and implem
         prefix + code.replace("string", "number"),
       ]),
     );
-  checkPairs("export-contract", pairs("public", cases), pairs("private", controls));
+  checkContracts(pairs("public", cases), pairs("private", controls));
 });
 
 test("caller component edges propagate incomplete evidence through cycles once per target", () => {
@@ -685,8 +723,7 @@ test("reachable type declarations include cycles, export lists and runtime heade
         prefix + code.replace("string", "number"),
       ]),
     );
-  checkPairs(
-    "export-contract",
+  checkContracts(
     [
       ...pairs("used", cases),
       ["enum.ts", "export const enum E {A,B}", "export const enum E {B,A}"],
@@ -713,5 +750,118 @@ test("a TypeScript postfix assertion before division is not a regexp opener", ()
         "function f(a:string){return ! /y/.test(a)}",
       ],
     ],
+  );
+});
+
+test("stored permission flags follow controlled writes, exits and local initializers", () => {
+  const cases = [
+    "if(authorize(u))ok=true",
+    "if(!authorize(u)){}else ok=true",
+    "authorize(u)?ok=true:skip()",
+    "authorize(u)&&(ok=true)",
+    "switch(authorize(u)){case true:ok=true}",
+    "for(const i of items)if(hasRole(u,i))ok++",
+    "for(const i of permissions)ok=true",
+    "while(authorize(u)){ok=true;break}",
+    "do{ok=true}while(authorize(u))",
+    "items.forEach(i=>{if(hasRole(u,i))ok=true})",
+    "try{await requireRole(u);ok=true}catch{}",
+    "try{await requireRole(u)}catch{ok=false}",
+    "ok=items.every(i=>{if(!hasRole(u,i))return false;return true})",
+    "ok=items.some(i=>{if(hasRole(u,i))return true;return false})",
+  ];
+  const flag = (setup) => `async function f(u){let ok=false;${setup};if(!ok)return 403;log(1)}`;
+  const remove = (path, s) => [path, s, s.replace(/if\(!(u\.)?ok\)return 403;/, "")];
+  const ordinary = (s) => s.replace(/authorize|hasRole|requireRole|permissions/g, "lookup");
+  checkPairs(
+    "sensitive-operation",
+    [
+      ...cases.map((s, i) => remove(`flag${i}.js`, flag(s))),
+      ["initial.js", flag(cases[0]), flag(cases[0]).replace("ok=false", "ok=true")],
+      remove("member.js", flag(cases[0]).replace("let ", "").replaceAll("ok", "u.ok")),
+    ],
+    [
+      ...cases.map((s, i) => remove(`plain${i}.js`, flag(ordinary(s)))),
+      ...cases.map((s, i) => [`other${i}.js`, flag(s), flag(s).replace("log(1)", "log(2)")]),
+      remove("nested.js", flag("if(authorize(u)){function g(){ok=true}}")),
+      remove("sibling.js", flag("if(authorize(u))log();ok=true")),
+      remove("before.js", flag("try{ok=true;await requireRole(u)}catch{}")),
+    ],
+  );
+});
+
+test("class decisions share a receiver across methods and lexical arrows only", () => {
+  const pair = (path, code) => [path, code, code.replace(/if\(!this\.#?ok\)return;/, "")];
+  const read = "if(!this.ok)return;";
+  const write = "this.ok=hasRole(u)";
+  checkPairs(
+    "sensitive-operation",
+    [
+      pair("ctor.js", `class A{constructor(u){${write}} run(){${read}go()}}`),
+      pair("later.js", `const A=class{run(){${read}go()} init(u){${write}}}`),
+      pair("arrow.js", `class A{init(u){${write}} run(){go(()=>{${read}work()})}}`),
+      pair("private.js", "class A{#ok;run(){if(!this.#ok)return;}init(u){this.#ok=hasRole(u)}}"),
+    ],
+    [
+      pair("plain.js", `class A{constructor(u){this.ok=lookup(u)} run(){${read}}}`),
+      pair("different.js", `class A{init(){${write}}}class B{run(){${read}}}`),
+      pair("nested.js", `function f(){${write};function g(){${read}go()}}`),
+      pair("method.js", `class A{init(){${write}} run(){function g(){${read}go()}}}`),
+      pair("static.js", `class A{init(){${write}} static run(){${read}}}`),
+      pair("public.js", `class A{#ok;init(){${write}} run(){if(!this.#ok)return;}}`),
+    ],
+  );
+});
+
+test("reachable typeof queries follow values and inferred returns without exposing private bodies", () => {
+  const cases = [
+    "const cfg:{a:string}=load()\nexport type P=typeof cfg",
+    "let cfg=load() as {a:string};export type P=typeof cfg",
+    "var cfg={a:'string'};export type P=typeof cfg.a",
+    "const cfg={string:1};export type P=keyof typeof cfg",
+    "const cfg={a:'string'};export function f(x:typeof cfg){}",
+    "const cfg={a:'string'};type Q=typeof cfg;export type P=Q",
+    "type V={a:string};const cfg:V=load();export type P=typeof cfg",
+    "const x='string';const cfg:typeof x=load();export type P=typeof cfg",
+    "const x='string';export type P={x:boolean;v:typeof x}",
+    "const x='string';export type P=typeof x;type Q=boolean",
+    "export const S=z.object({a:z.string()});export type P=z.infer<typeof S>",
+    "const S=Schema.Struct({a:Schema.string});export type S=typeof S.Type",
+    "const f=(a:string)=>a\nexport type P=ReturnType<typeof f>",
+    "const f=():string=>x;export type P=ReturnType<typeof f>",
+    "const f=()=>({a:'string'});export type P=ReturnType<typeof f>",
+    "function f(){return 'string'} export type P=ReturnType<typeof f>",
+    "const a=1,b='string';export type P=typeof b",
+    "type A={a:string};export type P<T>=T extends 1 ? keyof A : never",
+    "type A={a:string};export type P<T>={p?:T extends 1 ? null | A : never}",
+    "type A={a:string};export type P<T>=T extends 1 ? T extends 2 ? A : keyof A : never",
+  ];
+  const controls = [
+    "const x='string';type Local=typeof x;export type P=number",
+    "const x='string';export interface P{x:boolean}",
+    "export const x='string';export type P=number",
+    "const a='string',b=1;export type P=typeof b",
+    "const f=():number=>log('string');export type P=ReturnType<typeof f>",
+    "function f():number{log('string');return 1} export type P=ReturnType<typeof f>",
+    "export const f=()=>log('string')\nexport type P=number",
+    "type A={a:string};export type P<T>=T extends 1 ? {A?:boolean} : never",
+    "type A={a:string};export interface P{A?:number}",
+  ];
+  const pairs = (name, list) =>
+    list.map((s, i) => [`${name}${i}.ts`, s, s.replace("string", "number")]);
+  checkPairs("export-contract", pairs("derived", cases), pairs("private", controls));
+});
+
+test("class expression references and multiline import types survive body masking", () => {
+  const index = "type V={a:string};export const C=class{[k:string]:V}";
+  const query = "export type P=keyof\nimport('./x').A";
+  const body = "export class C {f=(a:string)=>log(1)}";
+  checkPairs(
+    "export-contract",
+    [
+      ["index.ts", index, index.replace("string", "number")],
+      ["query.ts", query, query.replace(".A", ".B")],
+    ],
+    [["body.ts", body, body.replace("log(1)", "log(2)")]],
   );
 });
