@@ -139,6 +139,7 @@ export function captureDelivery({
   primaryRepo,
   assignedBase,
   transfer,
+  groupHead,
   installation,
   runtime,
 }) {
@@ -163,7 +164,7 @@ export function captureDelivery({
       sha(assignedBase) && transfer?.base === assignedBase,
       "Transfer differs from assigned base",
     );
-    snapshot.transfer = verifyTransfer(worker, integration, transfer);
+    snapshot.transfer = verifyTransfer(worker, integration, transfer, groupHead);
   }
   if (installation !== undefined) {
     check(

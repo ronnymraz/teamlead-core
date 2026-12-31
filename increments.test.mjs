@@ -350,6 +350,51 @@ test("local integration, publication and a confirmed PR merge are independent fa
   f.recheck(b);
   assert.deepEqual(f.plan().ready, ["B"]);
   assert.equal(f.plan().tasks[0].installed, null);
+
+  const legacy = fixture([{ id: "A" }, { id: "B", deps: ["A"] }], initial);
+  const prior = legacy.complete("A", head);
+  legacy.complete("B", other);
+  legacy.checkout.head = head;
+  const adoption = () => {
+    const e = legacy.request(prior, { ...pr, status: "adopt-merged", integrationCommit: head });
+    delete e.authority;
+    return e;
+  };
+  assert.throws(() => legacy.record(adoption()));
+  legacy.send("delivery", { ...prior, workerRepo, integrationRepo, destinationRepo });
+  assert.equal(legacy.plan().tasks[1].status, "blocked");
+  for (const patch of [{ prHead: other }, { integrationCommit: other }, { prUrl: "" },
+    { proposalDigest: "wrong" }, { authority: "open-pr" }, { proof: "" }])
+    assert.throws(() => legacy.record({ ...adoption(), ...patch }));
+  legacy.record(adoption());
+  assert.equal(legacy.plan().tasks[0].status, "merged");
+  assert.equal(legacy.plan().tasks[0].intentKey, null);
+  assert.equal(legacy.plan().tasks[1].status, "recheck");
+  assert.throws(() => legacy.record(adoption()));
+
+  const group = fixture([{ id: "A", deliveryGroup: "g" }, { id: "B", deliveryGroup: "g" }], initial);
+  const first = group.complete("A", head);
+  const second = group.complete("B", add("second"));
+  const combined = second.commit;
+  const intent = group.record(group.request(first, {
+    members: group.plan().tasks[0].members, prHead: combined,
+  }));
+  const open = { prHead: combined, prUrl };
+  group.observe(first, intent, "pr-open", open);
+  const tree = git(workerRepo, "rev-parse", combined + "^{tree}");
+  cpSync(join(workerRepo, ".git", "objects"), join(integrationRepo, ".git", "objects"), { recursive: true, force: false });
+  const squash = git(integrationRepo, "commit-tree", tree, "-p", initial, "-m", "squash both");
+  git(integrationRepo, "reset", "--hard", squash);
+  cpSync(join(integrationRepo, ".git", "objects"), join(destinationRepo, "objects"), { recursive: true, force: false });
+  git(destinationRepo, "update-ref", "refs/heads/main", squash);
+  const transfer = { kind: "squash", base: initial, expectedHead: initial };
+  const confirm = () => group.observe(first, intent, "merged", { ...open, integrationCommit: squash });
+  for (const member of [first, second]) {
+    assert.throws(confirm);
+    group.send("delivery", { ...member, workerRepo, integrationRepo, destinationRepo, transfer });
+  }
+  confirm();
+  assert.equal(group.plan().tasks[1].status, "merged");
   assert.throws(
     () =>
       landingRequest(f.board, {

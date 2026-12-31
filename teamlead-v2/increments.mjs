@@ -50,6 +50,16 @@ function destination(t, evidence) {
   };
 }
 
+// Trust only a previously observed PR head for this exact group of results.
+// Caller-supplied transfer metadata cannot select a different aggregate.
+export function squashGroupHead(board, task) {
+  const pr = task.increment?.pr;
+  if (!task.assignment.deliveryGroup || pr?.status !== "pr-open") return;
+  const group = units(board).find((members) => members.includes(task));
+  if (group?.length > 1 && same(group.map(binding), pr.members) &&
+      group.every((member) => same(member.increment?.pr, pr))) return pr.prHead;
+}
+
 function units(board) {
   const groups = new Map();
   for (const t of board.tasks) {
@@ -339,7 +349,8 @@ export function applyIncrement(board, e, checkout) {
   const members = row.members.map(({ id }) => board.tasks.find((t) => t.id === id));
   const prior = members[0].increment?.pr;
   const { status, proof, reason } = e;
-  const action = status === "intent" || status === "rechecked";
+  const adopt = status === "adopt-merged";
+  const action = status === "intent" || status === "rechecked" || adopt;
   const allowed = [
     "op",
     "key",
@@ -358,11 +369,11 @@ export function applyIncrement(board, e, checkout) {
       ? ["proposal", "proposalDigest", "expectedHead", "expectedBranch", "members"]
       : ["intentKey"]),
     ...(status === "intent" ? ["authority", "prHead"] : []),
-    ...(["pr-open", "merged", "closed"].includes(status) ? ["prUrl", "prHead"] : []),
+    ...(["pr-open", "merged", "closed", "adopt-merged"].includes(status) ? ["prUrl", "prHead"] : []),
     ...(status === "pr-open" && prior?.status === "pr-open" && members.length > 1
       ? ["members"]
       : []),
-    ...(status === "merged" ? ["integrationCommit"] : []),
+    ...(status === "merged" || adopt ? ["integrationCommit"] : []),
   ];
   check(
     Object.keys(e).every((k) => allowed.includes(k)) && text(proof),
@@ -381,7 +392,20 @@ export function applyIncrement(board, e, checkout) {
         ((members.length === 1 && e.members === undefined) || same(e.members, row.members)),
       "Stale proposal, destination or increment members",
     );
-    if (status === "intent") {
+    if (adopt) {
+      // A host observation can reconcile an owner-opened or pre-upgrade PR.
+      // It never creates an intent or supersedes a pending host request.
+      check(!prior && members.length === 1 && row.reviewWorkflow === "pull-request" &&
+        row.published && row.integrationCommit === e.integrationCommit &&
+        validUrl(e.prUrl) && e.prHead === row.commit,
+        "Verify an existing merged PR and capture its exact published result first");
+      pr = {
+        status: "merged", rev: e.rev, members: row.members,
+        prUrl: e.prUrl, prHead: e.prHead, integrationCommit: e.integrationCommit,
+        destinationRepo: members[0].delivery.snapshot.destination.repo,
+        proposal: e.proposal, proposalDigest: e.proposalDigest,
+      };
+    } else if (status === "intent") {
       check(row.ready && !prior, row.reason);
       check(
         e.authority === "open-pr" &&

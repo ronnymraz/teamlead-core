@@ -484,7 +484,7 @@ export function inspect(repo, expected, branch) {
     );
 }
 
-function simulate(worker, destination, base, commit, head, transfer) {
+function simulate(worker, destination, base, commit, head, transfer, member) {
   // Merge-tree writes objects and can run merge drivers. Give it a fresh repository
   // with only read access through alternates and no checkout configuration.
   const objects = [
@@ -517,6 +517,10 @@ function simulate(worker, destination, base, commit, head, transfer) {
         ancestor(base, commit),
       "Worker result must advance the assigned base",
     );
+    if (member) {
+      check(ancestor(base, member) && member !== base && ancestor(member, commit),
+        "PR head must contain the assigned worker result");
+    }
     if (ancestor(commit, head)) return { mode: "contained" };
     const shared = ancestor(base, head);
     check(
@@ -551,7 +555,8 @@ function simulate(worker, destination, base, commit, head, transfer) {
 
 // A single-parent copy can be checked against the independently simulated tree.
 // This neither proves ancestry nor approves the different destination commit.
-export function verifyTransfer(worker, integration, { base, expectedHead, kind = "transfer" }) {
+export function verifyTransfer(worker, integration, { base, expectedHead, kind = "transfer" }, groupHead) {
+  check(groupHead === undefined || (kind === "squash" && sha(groupHead)), "Invalid group head");
   check(["transfer", "squash"].includes(kind), "Unknown transfer kind");
   check(
     worker && worker.repo !== integration.repo && sha(worker.commit) && sha(integration.commit),
@@ -565,7 +570,10 @@ export function verifyTransfer(worker, integration, { base, expectedHead, kind =
     git(repo, ["rev-list", "--parents", "-n", "1", commit]) === commit + " " + expectedHead,
     "Transfer parent changed",
   );
-  const { mode, tree } = simulate(worker.repo, repo, base, worker.commit, expectedHead, true);
+  const { mode, tree } = simulate(
+    worker.repo, repo, base, groupHead ?? worker.commit, expectedHead, true,
+    groupHead ? worker.commit : undefined,
+  );
   if (kind === "squash") {
     check(
       mode === "merge" && integration.commit !== worker.commit &&
@@ -574,7 +582,8 @@ export function verifyTransfer(worker, integration, { base, expectedHead, kind =
     );
   } else check(mode === "transfer", "Need separate transfer history");
   const actualTree = git(repo, ["rev-parse", commit + "^{tree}"]);
-  return { kind, base, expectedHead, commit, tree, actualTree, matches: tree === actualTree };
+  return { kind, base, expectedHead, commit, tree, actualTree, matches: tree === actualTree,
+    ...(groupHead ? { groupHead } : {}) };
 }
 
 // Only explicitly supplied paths are opened. The board and previous deliveries are data.
