@@ -71,7 +71,7 @@ const sensitiveName = (id) =>
   typeof id === "string" &&
   (sensitive(words(id)) || /^(verifyToken|checkPermission|requireRole|isAdmin|hasRole)$/.test(id));
 
-function sensitiveNode(n, condition) {
+function sensitiveNode(n) {
   switch (n.type) {
     case "CallExpression":
     case "NewExpression": {
@@ -85,8 +85,8 @@ function sensitiveNode(n, condition) {
           /^(get|put|post|patch|delete|all|use|route)$/.test(method))
       );
     }
-    case "Identifier":
-      return condition && sensitiveName(n.name);
+    case "MemberExpression":
+      return sensitiveName(name(n.property));
     case "VariableDeclarator":
     case "FunctionDeclaration":
     case "FunctionExpression":
@@ -105,14 +105,58 @@ function sensitiveNode(n, condition) {
   }
 }
 
-function shape(n) {
-  return JSON.stringify(n, (key, value) =>
-    ["start", "end", "raw", "loc"].includes(key)
-      ? undefined
-      : typeof value === "bigint"
-        ? String(value)
-        : value,
-  );
+const isFunction = (n) =>
+  n.type === "FunctionDeclaration" ||
+  n.type === "FunctionExpression" ||
+  n.type === "ArrowFunctionExpression";
+
+function shape(n, omitBodies = false) {
+  return JSON.stringify(n, function (key, value) {
+    if (["start", "end", "raw", "loc"].includes(key)) return undefined;
+    if (omitBodies && key === "body" && isFunction(this)) return undefined;
+    return typeof value === "bigint" ? String(value) : value;
+  });
+}
+
+function* patternNames(pattern) {
+  if (!pattern) return;
+  switch (pattern.type) {
+    case "Identifier":
+      yield pattern.name;
+      break;
+    case "RestElement":
+      yield* patternNames(pattern.argument);
+      break;
+    case "AssignmentPattern":
+      yield* patternNames(pattern.left);
+      break;
+    case "ArrayPattern":
+      for (const item of pattern.elements) yield* patternNames(item);
+      break;
+    case "ObjectPattern":
+      for (const item of pattern.properties) yield* patternNames(item.value ?? item);
+      break;
+  }
+}
+
+// A stored check may be assigned in an inner block. Update its declaring
+// scope, but keep shadowed bindings independent. Retain taint across branches.
+function localScope(parent, fn) {
+  const locals = new Map();
+  const scope = {
+    declare(pattern) {
+      for (const id of patternNames(pattern)) locals.set(id, false);
+    },
+    sensitive(id) {
+      return locals.get(id) ?? parent?.sensitive(id) ?? false;
+    },
+    mark(id) {
+      if (locals.has(id) || !parent) locals.set(id, true);
+      else parent.mark(id);
+    },
+  };
+  scope.functionScope = fn || !parent ? scope : parent.functionScope;
+  return scope;
 }
 
 // Resolve exported identifiers after collecting all module bindings, including
@@ -120,6 +164,7 @@ function shape(n) {
 function contracts(program, header) {
   const bindings = new Map(),
     referenced = new Set(),
+    classes = new Set(),
     surface = [];
   for (const node of program.body) {
     const d = node.declaration ?? node;
@@ -133,7 +178,8 @@ function contracts(program, header) {
     if (d.declarations) result.push(d.kind, d.declarations.map(signature));
     if (d.type === "VariableDeclarator") result.push(header(d, d.init), signature(d.init));
     if (d.params) result.push(header(d, d.body));
-    if (d.type === "ClassDeclaration" || d.type === "ClassExpression")
+    if (d.type === "ClassDeclaration" || d.type === "ClassExpression") {
+      classes.add(d.body);
       result.push(
         d.superClass,
         header(d, d.body.body[0] ?? d.body),
@@ -149,6 +195,7 @@ function contracts(program, header) {
           ];
         }),
       );
+    }
     if (d.type === "ObjectExpression")
       result.push(d.properties.map((p) => [p.key, signature(p.value ?? p.argument)]));
     return result;
@@ -173,7 +220,7 @@ function contracts(program, header) {
       if (bindings.has(id)) surface.push(shape([id, signature(bindings.get(id))]));
     return surface;
   }
-  return { record, finish };
+  return { record, finish, referenced, classes };
 }
 
 // A transform rewrites offsets. Map declaration boundaries back to original
@@ -192,7 +239,114 @@ function originalPosition(source, original) {
   };
 }
 
-function syntax(parse, original, typescript, context) {
+// Use the original tokens for declarations with no runtime node. Match
+// transformed closing braces through Node's map (opening braces often have
+// no mapping). No project parser or compiler configuration is consulted.
+function typeTokens(tokenizer, original, position) {
+  const tokens = [...tokenizer(original, { ecmaVersion: "latest", sourceType: "module" })];
+  const opens = [],
+    starts = new Map(),
+    bodies = new Set();
+  for (const { type, start } of tokens) {
+    if (type.label === "{" || type.label === "${") opens.push(start);
+    if (type.label === "}") starts.set(start, opens.pop());
+  }
+  function close(node) {
+    const end = node.loc?.end;
+    return position ? position({ line: end.line, column: end.column - 1 }) : node.end - 1;
+  }
+  const values = new Set();
+  function mask(node) {
+    if (isFunction(node) && node.body.type === "BlockStatement") bodies.add(close(node.body));
+    if (node.type === "PropertyDefinition" && node.value?.type === "Literal")
+      values.add(position ? position(node.value.loc.start) : node.value.start);
+  }
+
+  function erased(surface, fallback, api) {
+    // Reuse the runtime export walk for aliases, default exports, CommonJS
+    // and class expressions. Erased type specifiers are resolved below.
+    const exported = new Set(api.referenced);
+    const classEnds = new Set([...api.classes].map(close));
+    // Collapse balanced groups so a member, parameter or nested declaration
+    // can't be mistaken for a module declaration. Discard implementation
+    // blocks, including those nested inside exported classes.
+    const top = [],
+      group = [],
+      stack = [];
+    for (const { type, start, end } of tokens) {
+      const label = type.label;
+      if (["{", "${", "(", "["].includes(label)) stack.push(group.length);
+      const token = values.has(start) ? "<value>" : original.slice(start, end);
+      if (!stack.length) {
+        top.push(token);
+        continue;
+      }
+      group.push(token);
+      if (["}", ")", "]"].includes(label)) {
+        const index = stack.pop();
+        if (label === "}" && classEnds.has(start)) surface.push(shape(group.slice(index)));
+        if (label === "}" && bodies.has(start)) {
+          group.length = index;
+          group.push("{}");
+        }
+        if (!stack.length) {
+          top.push(group.join(" "));
+          group.length = 0;
+        }
+      }
+    }
+
+    for (let i = 0; i < top.length; i++) {
+      if (top[i] !== "export") continue;
+      const list = top[i + 1] === "type" ? top[i + 2] : top[i + 1];
+      if (!list?.startsWith("{")) continue;
+      const from = top[i + 1] === "type" ? i + 3 : i + 2;
+      const external = top[from] === "from";
+      surface.push(shape([top[i + 1], list, external && top[from + 1]]));
+      if (!external)
+        for (const spec of list.slice(1, -1).split(","))
+          exported.add(
+            spec
+              .trim()
+              .replace(/^type\s+/, "")
+              .split(/\s+/)[0],
+          );
+    }
+    // A generated enum or parameter property can lack a mapped header.
+    // Keep the fallback scoped to exported declarations, never the module.
+    const declaration =
+      /^(?:export|import|declare|class|interface|function|type|enum|const|let|var|namespace)$/;
+    for (let i = 0; i < top.length; i++) {
+      const kind = top[i];
+      if (!declaration.test(kind) || ["import", "export", "declare"].includes(kind)) continue;
+      if (kind === "type" && top[i + 1]?.startsWith("{")) continue;
+      let first = i;
+      while (["default", "abstract", "async", "declare"].includes(top[first - 1])) first--;
+      if (top[first - 1] !== "export" && !exported.has(top[i + 1])) continue;
+      // Runtime classes were captured by their closing brace above. A
+      // type-only export list can also expose a class absent from that walk.
+      if (kind === "class" && top[first] !== "declare" && !exported.has(top[i + 1])) continue;
+      if (["const", "let", "var"].includes(kind) && !fallback && top[first] !== "declare") continue;
+      let end = i + 1,
+        angles = 0;
+      while (end < top.length && top[end] !== ";") {
+        const token = top[end];
+        if (!angles && declaration.test(token)) break;
+        if (token === "<") angles++;
+        if (/^>+$/.test(token)) angles = Math.max(0, angles - token.length);
+        end++;
+        if (angles) continue;
+        if (["interface", "class", "enum", "namespace"].includes(kind) && token.startsWith("{"))
+          break;
+        if (kind === "function" && token === "{}") break;
+      }
+      surface.push(shape(top.slice(first, end)));
+    }
+  }
+  return { mask, erased, open: (node) => starts.get(close(node)) };
+}
+
+function syntax({ parse, tokenizer }, original, typescript, context) {
   let source = original,
     transformed = false;
   if (typescript) {
@@ -219,12 +373,16 @@ function syntax(parse, original, typescript, context) {
     for (const match of original.matchAll(/\bfrom\s+["']([^"']+)["']/g))
       if (transformed || !source.startsWith(match[0], match.index)) imports.add(match[1]);
   const position = transformed && !context && originalPosition(source, original);
+  const types = typescript && !context && typeTokens(tokenizer, original, position);
   let unmapped = false;
   function header(node, end) {
     if (!typescript) return null;
     if (position) {
       const a = position(node.loc.start),
-        b = position(end?.loc.start ?? node.loc.end);
+        b =
+          end?.type === "BlockStatement" || end?.type === "ClassBody"
+            ? (types.open(end) ?? null)
+            : position(end?.loc.start ?? node.loc.end);
       // Generated nodes may have no original boundary. Compare conservatively.
       if (a === null || b === null || b <= a) {
         unmapped = true;
@@ -241,11 +399,24 @@ function syntax(parse, original, typescript, context) {
   }
   const api = !context && contracts(program, header);
   const operations = new Map(),
+    calls = new WeakMap(),
+    wrappers = new WeakMap(),
     order = [];
   let dynamic = false,
     found = false;
-  function visit(n, condition = false, statement, ordinal = 0, scope, parent) {
-    if (!n?.type) return;
+
+  function recordOrder(body, scope) {
+    // Only compare callees across guards. Arguments and the binding that
+    // receives a result can change independently of the call's position.
+    let guards = 0;
+    for (const item of body) {
+      if (operations.has(item)) guards++;
+      else for (const callee of calls.get(item) ?? []) order.push([shape([scope, callee]), guards]);
+    }
+  }
+
+  function visit(n, env, statement, ordinal = 0, scope, parent, field) {
+    if (!n?.type) return false;
     if (
       n.type === "ImportExpression" ||
       n.type === "ImportDeclaration" ||
@@ -257,71 +428,86 @@ function syntax(parse, original, typescript, context) {
       else dynamic = true;
     }
     if (api) api.record(n);
-    // Snapshot the outer statement and its position in the containing block.
-    // This retains await, guards, branches and catches, but excludes siblings'
-    // bodies. Entering a function starts a separate statement sequence.
+    if (n.type === "ImportDeclaration" || n.type === "ExportSpecifier") return false;
+    const fn = isFunction(n);
+    if (types) types.mask(n);
+    if (!context) {
+      if (
+        fn ||
+        [
+          "BlockStatement",
+          "CatchClause",
+          "ForStatement",
+          "ForOfStatement",
+          "ForInStatement",
+        ].includes(n.type)
+      )
+        env = localScope(env, fn);
+      if (fn) for (const param of n.params) env.declare(param);
+      if (n.type === "CatchClause") env.declare(n.param);
+      if (n.type === "VariableDeclarator")
+        (parent.kind === "var" ? env.functionScope : env).declare(n.id);
+    }
     if (
       !statement &&
       (n.type.endsWith("Statement") || n.type === "VariableDeclaration") &&
       n.type !== "BlockStatement"
     )
       statement = n;
-    if (sensitiveNode(n, condition)) {
+    if (!context && statement && (n.type === "CallExpression" || n.type === "NewExpression")) {
+      if (!calls.has(statement)) calls.set(statement, []);
+      calls.get(statement).push(n.callee);
+    }
+    // Names in a declaration or a noncomputed property key are not reads.
+    const reference =
+      n.type === "Identifier" &&
+      field !== "id" &&
+      field !== "params" &&
+      (parent.computed || (field !== "key" && field !== "property"));
+    let sensitive =
+      n.type === "Identifier"
+        ? reference && (sensitiveName(n.name) || (!context && env.sensitive(n.name)))
+        : sensitiveNode(n);
+    if (sensitive) {
       found = true;
       if (!context) operations.set(statement ?? n, [scope, ordinal]);
     }
-    const fn =
-      n.type === "FunctionDeclaration" ||
-      n.type === "FunctionExpression" ||
-      n.type === "ArrowFunctionExpression";
     for (const key in n) {
       const child = n[key];
       if (!child || typeof child !== "object") continue;
-      const guard =
-        condition ||
-        key === "test" ||
-        (n.type === "LogicalExpression" && key === "left") ||
-        (n.type === "ReturnStatement" && key === "argument");
       if (Array.isArray(child)) {
-        for (let i = 0; i < child.length; i++)
-          visit(child[i], guard, statement, !statement && key === "body" ? i : ordinal, scope, n);
-        if (!context && key === "body" && child.some((item) => operations.has(item))) {
-          // Also detect a mutation crossing the guard while its index stays
-          // fixed. Changes to arguments of unrelated calls carry no weight.
-          let guards = 0;
-          for (const item of child) {
-            if (operations.has(item)) guards++;
-            else {
-              const expression = item.expression;
-              const call =
-                expression?.type === "AwaitExpression" ? expression.argument : expression;
-              if (call?.type === "CallExpression")
-                order.push([shape([scope, call.callee]), guards]);
-            }
-          }
+        for (let i = 0; i < child.length; i++) {
+          const index = !statement && key === "body" ? i : ordinal;
+          if (visit(child[i], env, statement, index, scope, n, key)) sensitive = true;
         }
+        if (!context && key === "body" && child.some((item) => operations.has(item)))
+          recordOrder(child, scope);
       } else if (fn && key === "body") {
-        const owner = n.id?.name ?? name(parent?.key) ?? name(parent?.id);
-        visit(child, false, child.type === "BlockStatement" ? undefined : child, 0, owner, n);
-      } else visit(child, guard, statement, ordinal, scope, n);
+        // Preserve wrappers such as await Promise.all(...map(callback)).
+        // Inner statements are compared separately, so sibling edits in the
+        // callback do not change the wrapper.
+        let owner = n.id?.name ?? name(parent?.key) ?? name(parent?.id);
+        if (!context && statement && n.type !== "FunctionDeclaration") {
+          if (!wrappers.has(statement)) wrappers.set(statement, shape(statement, true));
+          owner = [scope, ordinal, wrappers.get(statement), owner];
+        }
+        visit(child, env, child.type === "BlockStatement" ? undefined : child, 0, owner, n, key);
+      } else if (visit(child, env, statement, ordinal, scope, n, key)) {
+        sensitive = true;
+        if (
+          !context &&
+          ((n.type === "VariableDeclarator" && key === "init") ||
+            (n.type === "AssignmentExpression" && key === "right"))
+        )
+          for (const id of patternNames(n.id ?? n.left)) env.mark(id);
+      }
     }
+    return sensitive;
   }
-  visit(program);
+  visit(program, localScope());
   if (context) return { imports: [...imports], sensitive: found, dynamic };
   const surface = api.finish();
-  if (unmapped) surface.push(original);
-  if (typescript && /\bexport\s+(type|interface|declare)\b/.test(original)) {
-    // Strip mode preserves offsets. A transformed module has no corresponding
-    // span for an erased declaration, so compare its original text.
-    const erased = transformed
-      ? original
-      : original
-          .split("")
-          .map((ch, i) => (ch === source[i] ? " " : ch))
-          .join("");
-    if (/\bexport\s+(type|interface|declare)\b/.test(erased))
-      surface.push(erased.replace(/\s+/g, " ").trim());
-  }
+  if (types) types.erased(surface, unmapped, api);
   return {
     imports: [...imports].sort(),
     operations: [...operations].map(([node, i]) => shape([i, node])),
@@ -337,15 +523,13 @@ if (process.argv[2] === "--parse-risk" && process.argv[1] === fileURLToPath(impo
   runParser();
 
 async function runParser() {
-  const {
-    default: { parse },
-  } = await import("node:internal/deps/acorn/acorn/dist/acorn");
+  const { default: acorn } = await import("node:internal/deps/acorn/acorn/dist/acorn");
   const sources = JSON.parse(readFileSync(0, "utf8"));
   process.stdout.write(
     JSON.stringify(
       sources.map(([source, ts]) => {
         try {
-          return syntax(parse, source, ts, process.argv[3] === "--context");
+          return syntax(acorn, source, ts, process.argv[3] === "--context");
         } catch (error) {
           return { error: error instanceof RangeError ? "resource-limit" : "syntax" };
         }
@@ -488,7 +672,7 @@ function graph(files, context, dependencies, floor, report) {
     risks = new Map();
   const consumers = new Set(),
     gaps = new Map(),
-    unparsed = new Map();
+    unparsed = new Set();
   for (const { path } of context) if (!files.has(path)) files.set(path, new Set());
   function edge(from, to) {
     if (!edges.has(from)) edges.set(from, new Set());
@@ -557,13 +741,7 @@ function graph(files, context, dependencies, floor, report) {
     }
     if ((ast?.sensitive || ast?.operations?.length) && !testPath.test(path)) consumers.add(path);
     for (const spec of ast?.imports ?? []) if (spec.startsWith(".")) link(path, spec);
-    // Components are scanned only for static edges. A sensitive path already
-    // establishes the maximum risk. Otherwise flag only matched dependencies.
-    if (ast?.unparsed && pathTier(path) < 3)
-      for (const target of edges.get(path) ?? []) {
-        if (!unparsed.has(target)) unparsed.set(target, new Set());
-        unparsed.get(target).add(path);
-      }
+    if (ast?.unparsed) unparsed.add(path);
   }
   function packageEntries(path, source) {
     try {
@@ -595,7 +773,21 @@ function graph(files, context, dependencies, floor, report) {
       queue.push(to);
     }
   }
-  return { risks, syntaxOf, gaps, unparsed };
+  // Include edges supplied by the caller, even without component source.
+  // One deterministic witness per vertex bounds storage and traversal on
+  // shared barrels and cycles. Sensitive paths already propagate Tier 3.
+  for (const path of edges.keys()) if (component.test(path)) unparsed.add(path);
+  const witnesses = new Map();
+  const pending = [...unparsed].filter((path) => pathTier(path) < 3).sort();
+  for (const path of pending) witnesses.set(path, path);
+  for (const from of pending) {
+    for (const to of edges.get(from) ?? []) {
+      if (witnesses.has(to)) continue;
+      witnesses.set(to, witnesses.get(from));
+      pending.push(to);
+    }
+  }
+  return { risks, syntaxOf, gaps, unparsed: witnesses };
 }
 
 function crossedGuard(before, after) {
@@ -613,7 +805,7 @@ function assessChange(change, { risks, syntaxOf, unparsed }, floor, report) {
   report.add(base, "path", { path });
   if (change.modeChanged) report.add(2, "file-mode", { path });
   if (floor(path) > 1) report.add(floor(path), "override", { path });
-  for (const consumer of unparsed.get(path) ?? []) report.missing("unparsed-consumer", consumer);
+  if (unparsed.has(path)) report.missing("unparsed-consumer", unparsed.get(path));
   if (risks.has(path)) report.add(risks.get(path), "dependency", { path });
   if (js.test(path)) {
     const a = syntaxOf(path, before),
@@ -833,6 +1025,43 @@ function* readBatches(root, files) {
   }
 }
 
+// Components are not parsed as JS. Lex just enough to skip comments and
+// quoted examples, keeping import(/* ... */ "./file") a static edge.
+function componentImports(path, source) {
+  if (/\.mdx$/i.test(path)) {
+    // MDX prose and fenced examples are not script. Keep ESM blocks only.
+    source = source.replace(/^(?:```|~~~)[^\n]*\n[\s\S]*?^(?:```|~~~).*$/gm, "");
+    source = [...source.matchAll(/^(?:import|export)(?=\s|[{*'"])[^\n]*(?:\n(?!\s*$).*)*/gm)]
+      .map(([block]) => block)
+      .join("\n");
+  }
+  const tokens =
+    /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]/g;
+  const imports = [];
+  let previous,
+    call = false,
+    literal,
+    dynamic = false;
+  for (const [token] of source.matchAll(tokens)) {
+    if (token.startsWith("//") || token.startsWith("/*")) continue;
+    const quoted = token.startsWith("'") || token.startsWith('"');
+    if (call) {
+      if (literal === undefined && quoted) {
+        literal = token.slice(1, -1);
+        continue;
+      }
+      if (literal !== undefined && (token === ")" || token === ",")) imports.push(literal);
+      else dynamic = true;
+      call = false;
+      literal = undefined;
+    }
+    if (token === "(" && (previous === "import" || previous === "require")) call = true;
+    if (quoted && (previous === "from" || previous === "import")) imports.push(token.slice(1, -1));
+    previous = token;
+  }
+  return { imports, unparsed: true, dynamic: dynamic || call };
+}
+
 function scanContext(root, files) {
   const context = [];
   for (const batch of readBatches(root, files)) {
@@ -842,14 +1071,7 @@ function scanContext(root, files) {
       if (error) {
         context.push({ path, ast: { error } });
       } else if (component.test(path) || (!nodeModule.stripTypeScriptTypes && /ts$/i.test(path))) {
-        // Static relative ESM (including re-exports) and CommonJS references.
-        // Older Node 22 can still discover edges in unchanged TS this way.
-        const imports = [];
-        for (const match of source.matchAll(
-          /\b(?:from|import|require)\s*(?:\(\s*)?["'](\.[^"'\r\n]+)["']/g,
-        ))
-          imports.push(match[1]);
-        context.push({ path, ast: { imports, unparsed: true } });
+        context.push({ path, ast: componentImports(path, source) });
       } else if (/[\x00\ufffd]/.test(source)) {
         context.push({ path, ast: { error: "file" } });
       } else if (manifest.test(path)) {
