@@ -137,7 +137,15 @@ const covers = (rule, item) =>
   item.scope.paths.every((path) => rule.scope.paths.some((parent) => within(path, parent)));
 
 // Read-only review queue. A candidate is not a lesson: briefs never include it.
-function candidates(p, input, rows) {
+const automaticTopic = "topics/verified.md";
+
+function sameAutomaticLesson(entry, item) {
+  const { path, rule } = entry;
+  return path === automaticTopic && rule.candidateId && rule.key === item.key &&
+    rule.value === item.value && same(rule.scope, item.scope) && same(rule.caseIds, item.caseIds);
+}
+
+function candidates(p, input, rows, refresh = false) {
   fields(input, ["projectCaseIds"]);
   const notes = lessonNotes(p);
   const active = activeLessons(p, notes);
@@ -158,7 +166,10 @@ function candidates(p, input, rows) {
     // candidate nor one that contradicts it.
     const states = (rule) =>
       rule.key === item.key && rule.value === item.value && covers(rule, item);
-    const published = verified.some(({ rule }) => states(rule));
+    const published = verified.some((entry) =>
+      states(entry.rule) && !(refresh && sameAutomaticLesson(entry, item) &&
+        entry.rule.candidateId !== item.id),
+    );
     // Only an occurrence recorded after the retired evidence can reopen a rule. One
     // published from another source has no recorded order, so it stays retired. A missing
     // or unrelated incident leaves the order unknown, so the candidate returns for review.
@@ -248,9 +259,9 @@ export function promoteReviewed(p, board, rows) {
   });
   if (!local.length) return;
   const retired = retiredLessons(p, lessonNotes(p));
-  const path = "topics/verified.md";
+  const path = automaticTopic;
   const published = [];
-  for (const item of candidates(p, {}, rows).candidates) {
+  for (const item of candidates(p, {}, rows, true).candidates) {
     const row = local.find((r) => evidenceFor(r.id) === item.evidence);
     if (
       !row ||
@@ -269,7 +280,15 @@ export function promoteReviewed(p, board, rows) {
       continue;
     const { updates } = incidents(p, "read", { id: row.id });
     const review = updates.at(-1);
-    if (review?.lesson !== row.lesson || !review.resolved || !review.verification) continue;
+    if (review?.lesson !== row.lesson) continue;
+    if (!review.resolved || !review.verification) {
+      // A reviewer may reaffirm an already verified lesson without reattaching
+      // its unchanged passing control. Do not promote drafts this way.
+      const reaffirmed = activeLessons(p).some((entry) =>
+        sameAutomaticLesson(entry, item) && entry.rule.evidence === item.evidence);
+      if (!reaffirmed || !updates.some((prior) => prior.resolved &&
+        prior.lesson === row.lesson && same(prior.verification, row.verification))) continue;
+    }
     const { key, value, scope, evidence, caseIds } = item;
     const saved = publish(
       p,
@@ -417,7 +436,16 @@ function publish(p, action, { path, revision, ...data }, candidateId) {
     ),
     "Conflicting lesson. Review the prior rule or narrow the scope.",
   );
-  const next = current + (current && !current.endsWith("\n") ? "\n" : "") + marker(rule) + "\n";
+  const previous = candidateId && active.find((entry) => sameAutomaticLesson(entry, rule));
+  let next;
+  if (previous) {
+    const lines = current.split("\n");
+    check(lines[previous.line - 1] === marker(previous.rule), "Review the edited lesson before refresh");
+    lines[previous.line - 1] = marker(rule);
+    next = lines.join("\n");
+  } else {
+    next = current + (current && !current.endsWith("\n") ? "\n" : "") + marker(rule) + "\n";
+  }
   let visible = false;
   memoryHealth([{ path, content: next }], (item) => {
     if (marker(item) === marker(rule)) visible = true;
