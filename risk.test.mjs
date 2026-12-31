@@ -405,3 +405,159 @@ test("unsupported scripts and components fail closed individually, even under a 
     }
   }
 });
+
+test("stored decisions retain enforcement, aliases, destructuring and reassignment in scope", () => {
+  const pair = (path, setup, before, after) => {
+    const wrap = (body) => `async function remove(u){${setup}${body} await db.remove()}`;
+    return [path, wrap(before), wrap(after)];
+  };
+  const check = "const ok=await checkPermission(u);";
+  const branch = "if(!ok) throw Error();";
+  checkPairs(
+    "sensitive-operation",
+    [
+      pair("drop.js", check, branch, ""),
+      pair("invert.js", check, branch, "if(ok) throw Error();"),
+      pair("log.js", check, branch, "if(!ok) log(u);"),
+      pair("session.js", "const session=await auth();", "if(!session)return;", "if(false)return;"),
+      pair("user.js", "const user=await authenticate(u);", "if(!user)return;", ""),
+      pair("object.js", "const {allowed: ok}=await authorize(u);", branch, ""),
+      pair("array.js", "let ok; [ok]=await authorize(u);", branch, ""),
+      pair("assigned.js", "let ok; ok=await authorize(u);", branch, ""),
+      pair("overwrite.js", "let ok=await authorize(u);", branch, "ok=true;" + branch),
+      pair("alias.js", check + "const valid=ok;", "if(!valid)return;", ""),
+      pair("return.js", check, "return ok;", "return true;"),
+      pair("logical.js", check, "ok && run();", "run();"),
+    ],
+    [
+      pair("plain.js", "const ok=await lookup(u);", branch, ""),
+      pair("shadow.js", check, "{let ok=true; if(ok)run()}", "{let ok=true; if(ok)skip()}"),
+      pair("local.js", check, "function f(ok){return ok}", "function f(ok){return false}"),
+      pair("after.js", check + branch, "run(1);", "run(2);"),
+    ],
+  );
+});
+
+test("a call crossing a fixed-position guard changes risk even when its arguments change", () => {
+  const guard = "await requireRole(u);";
+  const wrap = (s) => "async function remove(u,db){" + s + "}";
+  const cross = (path, action) => [
+    path,
+    wrap("const id=u.id;" + guard + action),
+    wrap(action.replace("id", "u.id") + guard),
+  ];
+  checkPairs(
+    "sensitive-operation",
+    [
+      cross("simple.js", "remove();"),
+      cross("bound.js", "const result=await db.remove(id);"),
+      cross("assigned.js", "result=await db.remove(id);"),
+      cross("new.js", "const result=new Job(id);"),
+      cross("return.js", "return await db.remove(id);"),
+      cross("construct.js", "return new Job(id);"),
+    ],
+    [
+      [
+        "args.js",
+        wrap(guard + "const r=await db.remove(1)"),
+        wrap(guard + "const r=await db.remove(2)"),
+      ],
+      ["same.js", wrap(guard + "a();b()"), wrap(guard + "b();a()")],
+    ],
+  );
+});
+
+test("sensitive values and callback wrappers retain middleware and batch enforcement", () => {
+  const batch = "Promise.all(items.map(i=>requireRole(user,i.role)))";
+  const block = "Promise.all(items.map(function(i){requireRole(user,i.role); log(1)}))";
+  const middleware = "import {requireAuth} from './mw.js';";
+  checkPairs(
+    "sensitive-operation",
+    [
+      [
+        "custom.js",
+        middleware + "usersRouter.post('/',requireAuth,f)",
+        middleware + "usersRouter.post('/',f)",
+      ],
+      ["handler.js", "fastify.post('/',{preHandler:requireAuth},f)", "fastify.post('/',{},f)"],
+      ["array.js", "export const chain=[requireAuth,log]", "export const chain=[log]"],
+      ["value.js", "const gate=requireAuth", "const gate=noop"],
+      ["returned.js", "function f(){return requireAuth}", "function f(){return noop}"],
+      ["batch.js", "await " + batch, batch],
+      ["catch.js", "await " + block, "try{await " + block + "}catch{}"],
+      ["condition.js", "if(active)await " + batch, "if(false)await " + batch],
+    ],
+    [
+      ["ordinary.js", "await " + batch + "; log(1)", "await " + batch + "; log(2)"],
+      ["inside.js", "await " + block, "await " + block.replace("log(1)", "log(2)")],
+      ["unused.js", middleware + "run()", "run()"],
+      [
+        "bare.js",
+        "export {requireAuth} from './mw.js';run(1)",
+        "export {requireAuth} from './mw.js';run(2)",
+      ],
+    ],
+  );
+});
+
+test("erased public TypeScript contracts exclude private declarations and implementation bodies", () => {
+  const cases = [
+    "export function parse(s:string):void; export function parse(s:any){}",
+    "export default interface P {a:string}",
+    "export abstract class C {abstract get(a:string):void}",
+    "export abstract class C {x=1; abstract get(a:string):void}",
+    "export abstract class C {run(){} abstract get(a:string):void}",
+    "export class C {run(){} get(a:string):void; get(a:any){}}",
+    "type P={a:string}; export {type P}",
+    "export {type P as Options}; interface P {a:string}",
+    "interface P {a:string}; const x=1; export {x, type P}",
+    "export type {P}; type P={a:string}",
+    "export interface P {a:string}",
+  ];
+  const controls = [
+    "interface P {a:string}; export const x=1",
+    "type Private={a:string}; export interface Public {a:boolean}",
+    "export interface P {a:boolean}; export function f(){let x:string}",
+    "export default interface P {a:boolean}; export const f=()=>{let x:string}",
+    "export abstract class C {run(){let x:string} abstract get(a:boolean):void}",
+    "export class C {constructor(public n:number){} run(){let x:string}}",
+    "export function f(){type Local={a:string}; return 1}",
+    "function f(x:string){} export const x=1",
+  ];
+  const pairs = (label, list) =>
+    list.flatMap((code, i) =>
+      ["", "enum E {A} "].map((prefix, j) => [
+        label + i + "-" + j + ".ts",
+        prefix + code,
+        prefix + code.replace("string", "number"),
+      ]),
+    );
+  checkPairs("export-contract", pairs("public", cases), pairs("private", controls));
+});
+
+test("caller component edges propagate incomplete evidence through cycles once per target", () => {
+  const dependencies = [
+    { from: "Page.tsx", to: "index.ts" },
+    { from: "index.ts", to: "helper.js" },
+    { from: "helper.js", to: "index.ts" },
+    { from: "helper.js", to: "util.js" },
+    { from: "auth/login.vue", to: "other.js" },
+  ];
+  const tasks = ["util.js", "other.js", "unrelated.js"].map((path) =>
+    task(path, change(path, "run(2)", "run(1)")),
+  );
+  const result = classifyRisk({ tasks, dependencies });
+  assert.deepEqual(
+    result.tasks.map((t) => [t.id, t.tier, t.complete]),
+    [
+      ["other.js", 3, true],
+      ["unrelated.js", 2, true],
+      ["util.js", 3, false],
+    ],
+  );
+  assert.deepEqual(
+    result.tasks[2].reasons.filter((r) => r.reason === "unparsed-consumer"),
+    [{ tier: 3, signal: "incomplete", reason: "unparsed-consumer", path: "Page.tsx" }],
+  );
+  assert.deepEqual(classifyRisk({ tasks, dependencies: dependencies.toReversed() }), result);
+});

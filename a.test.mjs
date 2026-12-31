@@ -377,3 +377,148 @@ test("Git and parser batches preserve decisive consumers beyond 64 MiB", (t) => 
   );
   assert.ok(result.tasks[0].reasons.some((r) => r.signal === "dependency" && r.tier === 3));
 });
+
+test("pinned Git changes distinguish enforcement, erased exports and ordinary implementations", (t) => {
+  const { commit, risk } = fixture(t);
+  const wrap = (code) => "export async function remove(u){" + code + "}";
+  const guard = "await requireRole(u);";
+  const batch = "Promise.all(items.map(i=>requireRole(u,i.role)))";
+  const operations = {
+    "src/stored.js": [
+      "const ok=await authorize(u); if(!ok)return 403;",
+      "const ok=await authorize(u);",
+    ],
+    "src/binding.js": [
+      "const {allowed}=await checkPermission(u); if(!allowed)throw Error();",
+      "const {allowed}=await checkPermission(u); if(!allowed)log(u);",
+    ],
+    "src/order.js": [
+      "const id=u.id;" + guard + "const r=await db.remove(id);",
+      "const r=await db.remove(u.id);" + guard,
+    ],
+    "src/custom.js": ["usersRouter.post('/',requireAuth,f)", "usersRouter.post('/',f)"],
+    "src/pre.js": ["fastify.post('/',{preHandler:requireAuth},f)", "fastify.post('/',{},f)"],
+    "src/chain.js": ["const chain=[requireAuth,log]", "const chain=[log]"],
+    "src/batch.js": ["await " + batch, batch],
+  };
+  const contracts = {
+    "src/parse.ts": "export function parse(s:string):void; export function parse(s:any){}",
+    "src/store.ts": "export abstract class Store {n=1; run(){} abstract get(a:string):void}",
+    "src/default.ts": "export default interface Options {value:string}",
+    "src/list.ts": "interface P {a:string}; export {type P}",
+    "src/transform.ts": "enum E {A} type P={a:string}; export {type P as Options}",
+  };
+  const side = (i) => ({
+    ...Object.fromEntries(Object.entries(operations).map(([p, pair]) => [p, wrap(pair[i])])),
+    ...Object.fromEntries(
+      Object.entries(contracts).map(([p, s]) => [p, i ? s.replace("string", "number") : s]),
+    ),
+  });
+  const control = (type, n) => ({
+    "src/plain.ts": `interface Local {a:${type}} export class C {run(){let x:${type}}}`,
+    "src/other.js": wrap(guard + `run(${n})`),
+  });
+  const base = commit({
+    ...side(0),
+    ...control("string", 1),
+    "package.json": '{"main":"./dist/index.js","types":"./dist/index.d.ts"}',
+    "src/index.ts": "export * from './parse.js'",
+  });
+  const head = commit(side(1));
+  const other = commit(control("number", 2));
+  const result = risk([
+    { id: "changes", base, head },
+    { id: "control", base: head, head: other },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[1].tier, 2);
+  for (const [signal, files] of [
+    ["sensitive-operation", operations],
+    ["export-contract", contracts],
+  ]) {
+    assert.deepEqual(
+      result.tasks[0].reasons
+        .filter((r) => r.signal === signal && r.tier === 3)
+        .map((r) => r.path)
+        .sort(),
+      Object.keys(files).sort(),
+    );
+  }
+});
+
+test("Git attributes direct and indirect unparsed consumers only to reachable changes", (t) => {
+  const { commit, risk } = fixture(t);
+  const components = {
+    "Page.tsx": "import {f} from './util'",
+    "View.jsx": "export {g} from /* path */ './helper.js'",
+    "Panel.vue": "<script>const x=require(/* path */ './view')</script>",
+    "Card.svelte": "<script>import(/* lazy */ './card')</script>",
+    "Page.mdx": "import X from './article'\n\nTry `import(name)` and require(path).",
+    "Direct.tsx": "import './direct'",
+    "Supplied.tsx": "render()",
+  };
+  const files = (n) =>
+    Object.fromEntries(
+      ["util/f", "g", "v", "c", "m", "direct", "supplied"].map((id) => [
+        id + ".ts",
+        `export const f=()=>${n}`,
+      ]),
+    );
+  const base = commit({
+    ...files(1),
+    ...components,
+    "util/index.ts": "export * from './f.js'; export * from '../loop.js'",
+    "loop.ts": "export * from './util'",
+    "helper.js": "import {f} from './g'; export const g=()=>f()",
+    "view.ts": "export * from './v'",
+    "card.js": "export * from './c'",
+    "article.js": "export * from './m'",
+    "bridge.ts": "export * from './supplied'",
+    "Other.tsx": "// import './other'\n/* require(name) */\nconst example=\"import(name)\"",
+    "other.ts": "run(1)",
+  });
+  const head = commit(files(2));
+  const other = commit({ "other.ts": "run(2)" });
+  const result = risk(
+    [
+      { id: "affected", base, head },
+      { id: "other", base: head, head: other },
+    ],
+    { dependencies: [{ from: "Supplied.tsx", to: "bridge.ts" }] },
+  );
+  assert.deepEqual(
+    result.tasks.map((r) => [r.tier, r.complete]),
+    [
+      [3, false],
+      [2, true],
+    ],
+  );
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.reason === "unparsed-consumer")
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(components).sort(),
+  );
+});
+
+test("nonliteral component imports and requires leave a Git context gap", (t) => {
+  const { commit, risk } = fixture(t);
+  const base = commit({
+    "src/auth/login.tsx": "const load = name => import(/* lazy */ name)",
+    "src/Display.vue": "<script>const component = require(path)</script>",
+    "src/Widget.jsx": "const load = () => import('./views/' + name)",
+    "src/Copy.mdx": "Use import(name) or require(path) in your app.",
+    "src/f.js": "run(1)",
+  });
+  const head = commit({ "src/f.js": "run(2)" });
+  const result = risk([{ id: "a", base, head }]);
+  assert.deepEqual([result.tier, result.complete], [3, false]);
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.reason === "dynamic-import")
+      .map((r) => r.path)
+      .sort(),
+    ["src/Display.vue", "src/Widget.jsx", "src/auth/login.tsx"],
+  );
+});
