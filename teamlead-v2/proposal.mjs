@@ -84,6 +84,13 @@ function assignments(s, tasks) {
       check(role === "implementation", "Only implementations have a reviewWorkflow");
       a.reviewWorkflow = validateWorkflow(item.reviewWorkflow);
     }
+    if (item.deliveryGroup !== undefined) {
+      check(
+        role === "implementation" && text(item.deliveryGroup) && /^[\w-]+$/.test(item.deliveryGroup),
+        "Supply a deliveryGroup identifier on implementations only",
+      );
+      a.deliveryGroup = item.deliveryGroup;
+    }
     if (item.writePaths !== undefined) a.writePaths = validateWritePaths(item.writePaths);
     check(
       Object.keys(item).every((k) => Object.hasOwn(a, k)),
@@ -95,9 +102,64 @@ function assignments(s, tasks) {
     // must preserve the workflow already approved for a started task.
     if (a.reviewWorkflow === undefined && old?.assignment?.reviewWorkflow !== undefined)
       a.reviewWorkflow = old.assignment.reviewWorkflow;
+    if (a.deliveryGroup === undefined && old?.assignment?.deliveryGroup !== undefined)
+      a.deliveryGroup = old.assignment.deliveryGroup;
     check(!old || same(old.assignment, a), "Cannot replace started task " + id);
     return structuredClone(a);
   });
+}
+
+// Amendments may omit started assignments. Never split a started atomic
+// change by omitting, moving or adding one of its other members.
+function validateGroups(s, tasks) {
+  const retained = s.tasks.filter((t) => !unstarted(t)).map((t) => t.assignment);
+  if (![...tasks, ...retained].some((a) => a?.deliveryGroup)) return;
+  const all = new Map([...tasks, ...retained].filter(Boolean).map((a) => [a.id, a]));
+  const groups = new Map();
+  for (const a of all.values()) {
+    if (!a.deliveryGroup) continue;
+    const members = groups.get(a.deliveryGroup) ?? [];
+    members.push(a);
+    groups.set(a.deliveryGroup, members);
+  }
+  for (const [group, members] of groups) {
+    const first = members[0];
+    check(
+      members.every((a) =>
+        ["repository", "branch", "host", "reviewWorkflow"].every((k) => a[k] === first[k])),
+      "Use one destination and review workflow per deliveryGroup",
+    );
+    if (retained.some((a) => a?.deliveryGroup === group)) {
+      const prior = s.tasks.filter((t) => t.assignment?.deliveryGroup === group);
+      check(
+        same(new Set(prior.map((t) => t.id)), new Set(members.map((a) => a.id))),
+        "Cannot change a started deliveryGroup",
+      );
+    }
+  }
+  // Contracting groups can introduce cycles even in an ordered task list.
+  const unit = (a) => a.deliveryGroup ? "group:" + a.deliveryGroup : a.id;
+  const edges = new Map();
+  for (const a of all.values()) {
+    const from = unit(a);
+    const deps = edges.get(from) ?? new Set();
+    for (const id of a.deps) {
+      if (!all.has(id)) continue;
+      const to = unit(all.get(id));
+      if (from !== to) deps.add(to);
+    }
+    edges.set(from, deps);
+  }
+  const visiting = new Set();
+  function visit(id) {
+    if (!edges.has(id)) return;
+    check(!visiting.has(id), "Cyclic deliveryGroup dependencies");
+    visiting.add(id);
+    for (const dep of edges.get(id)) visit(dep);
+    visiting.delete(id);
+    edges.delete(id);
+  }
+  for (const id of edges.keys()) visit(id);
 }
 
 export function propose(s, e, defaultWorkflow = () => "project") {
@@ -113,6 +175,7 @@ export function propose(s, e, defaultWorkflow = () => "project") {
       task.reviewWorkflow = mode === "project" && reviewed.has(task.id) ? "teamlead" : mode;
     }
   }
+  validateGroups(s, tasks);
   const p = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
   if (e.limits !== undefined || s.budget !== undefined) {
     // Replacing the unstarted queue must not silently drop a session limit.
@@ -149,7 +212,9 @@ export function decideProposal(s, e) {
     // An amendment replaces only the unstarted queue. Keep live attempts and their evidence intact.
     const retained = s.tasks.filter((t) => !unstarted(t));
     const started = new Set(retained.map((t) => t.id));
-    for (const assignment of assignments(s, p.tasks)) {
+    const approved = assignments(s, p.tasks);
+    validateGroups(s, approved);
+    for (const assignment of approved) {
       const { id, title, deps } = assignment;
       if (started.has(id)) continue;
       retained.push({
@@ -192,7 +257,7 @@ export function authorizeReservation(s, e) {
       e.base === a.base &&
       (e.host ?? s.environment) === a.host &&
       same(routing(e.target), a.target) &&
-      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps", "reviewWorkflow"].every(
+      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps", "reviewWorkflow", "deliveryGroup"].every(
         (k) => e[k] === undefined || same(e[k], a[k]),
       ),
     "Reservation differs from approved assignment",
@@ -212,4 +277,43 @@ export function authorizeReservation(s, e) {
       same(last.target, a.target),
     "Stale or mismatched attempt",
   );
+}
+
+// T3 reports option pairs, including provider defaults that were not requested.
+function matchesOptions(actual, requested) {
+  if (actual == null) return true;
+  if (typeof actual !== "object") return false;
+  const pairs = Array.isArray(actual)
+    ? actual
+    : Object.entries(actual).map(([id, value]) => ({ id, value }));
+  const observed = new Map();
+  for (const pair of pairs) {
+    if (
+      !text(pair?.id) ||
+      observed.has(pair.id) ||
+      !(text(pair.value) || typeof pair.value === "boolean")
+    )
+      return false;
+    observed.set(pair.id, pair.value);
+  }
+  return Object.entries(requested).every(([id, value]) => observed.get(id) === value);
+}
+
+export function approvedTask(board, task) {
+  const assignment = board.proposal.tasks.find((a) => a.id === task.id);
+  const attempt = task.attempts.at(-1);
+  check(
+    assignment &&
+      same(assignment, task.assignment) &&
+      same(assignment.deps, task.deps) &&
+      assignment.title === task.title &&
+      assignment.base === attempt.base &&
+      assignment.host === attempt.host &&
+      (!assignment.driverKind || assignment.driverKind === attempt.driverKind) &&
+      same(assignment.target, attempt.target) &&
+      (attempt.executedModel == null || attempt.executedModel === assignment.target.model) &&
+      matchesOptions(attempt.actualOptions, assignment.target.options),
+    "Result differs from the approved assignment",
+  );
+  return assignment;
 }

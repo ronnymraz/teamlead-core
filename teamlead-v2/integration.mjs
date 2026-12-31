@@ -345,6 +345,13 @@ export function integrationStatus(board, id) {
       "Obtain a clean review of this SHA from an approved review task that depends on this implementation and uses another provider." +
         (priorObjections.length ? " Ask it to revisit every prior objection." : ""),
     );
+  if (t.increment?.pr)
+    return result(
+      "preflight",
+      "Reconcile the recorded pull request and its exact head before any further action.",
+    );
+  if (t.assignment.deliveryGroup)
+    return result("preflight", "Check the whole delivery group before integrating any member.");
   return result(
     "preflight",
     workflow === "pull-request"
@@ -544,7 +551,8 @@ function simulate(worker, destination, base, commit, head, transfer) {
 
 // A single-parent copy can be checked against the independently simulated tree.
 // This neither proves ancestry nor approves the different destination commit.
-export function verifyTransfer(worker, integration, { base, expectedHead }) {
+export function verifyTransfer(worker, integration, { base, expectedHead, kind = "transfer" }) {
+  check(["transfer", "squash"].includes(kind), "Unknown transfer kind");
   check(
     worker && worker.repo !== integration.repo && sha(worker.commit) && sha(integration.commit),
     "Supply a separate worker checkout",
@@ -558,9 +566,15 @@ export function verifyTransfer(worker, integration, { base, expectedHead }) {
     "Transfer parent changed",
   );
   const { mode, tree } = simulate(worker.repo, repo, base, worker.commit, expectedHead, true);
-  check(mode === "transfer", "Need separate transfer history");
+  if (kind === "squash") {
+    check(
+      mode === "merge" && integration.commit !== worker.commit &&
+        tree !== git(repo, ["rev-parse", expectedHead + "^{tree}"]),
+      "Need a distinct squash of a change with shared history",
+    );
+  } else check(mode === "transfer", "Need separate transfer history");
   const actualTree = git(repo, ["rev-parse", commit + "^{tree}"]);
-  return { base, expectedHead, commit, tree, actualTree, matches: tree === actualTree };
+  return { kind, base, expectedHead, commit, tree, actualTree, matches: tree === actualTree };
 }
 
 // Only explicitly supplied paths are opened. The board and previous deliveries are data.
