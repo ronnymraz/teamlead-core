@@ -30,7 +30,7 @@ import {
   validateVerdict,
 } from "./review-policy.mjs";
 import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
-import { applyIncrement } from "./increments.mjs";
+import { applyIncrement, verifiedPrResult } from "./increments.mjs";
 import { approveRetirement } from "./retirement.mjs";
 import { validateLandingApproval } from "./landing.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -515,7 +515,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       if (reviewed && snapshot.integration?.commit !== e.commit)
         check(s.tasks.some((candidate) => candidate.assignment?.leadIntegration &&
           candidate.commit === snapshot.integration?.commit && candidate.deps.includes(t.id) &&
-          candidate.pins[t.id] === t.commit && integrationStatus(s, candidate.id).ready),
+          candidate.pins[t.id] === t.commit && integrationStatus(s, candidate.id).ready) ||
+          verifiedPrResult(s, t, snapshot),
           "Check, independently review and evaluate the exact lead integration commit first.");
       t.delivery = { ...e, snapshot };
       break;

@@ -41,13 +41,17 @@ const fix = (baseline, remedy = "Read both rows") => ({
   reproduction: "second row missing", control: "one row works",
 });
 
-function team({ limit, leadIntegration } = {}) {
+function team({ limit, leadIntegration, effort, upstream, pr } = {}) {
   let board = start({ ...binding, goal: "verify export", limit });
   let head = first;
   const env = {
     catalog, verifyBase: () => {},
     destination: () => ({ head, branch: "main", repository: "/fixture", dirty: false }),
   };
+  if (effort) {
+    env.catalog = structuredClone(catalog);
+    env.catalog.providers[2].models[0].options = [{ id: "thought_level", values: ["high"] }];
+  }
   const get = (id) => board.tasks.find((t) => t.id === id);
   const last = (id) => get(id).attempts.at(-1);
   const send = (op, data = {}) => {
@@ -57,7 +61,17 @@ function team({ limit, leadIntegration } = {}) {
     return e;
   };
   send("init");
-  const assignments = [leadIntegration ? { ...author, leadIntegration } : author, review, evaluation];
+  const assignments = structuredClone([leadIntegration ? { ...author, leadIntegration } : author, review, evaluation]);
+  if (pr) {
+    assignments[0].reviewWorkflow = "pull-request";
+    assignments[0].writePaths = ["export"];
+    env.destination = () => ({ head: base, branch: "main" });
+  }
+  if (effort) assignments[2].target.options.thought_level = effort;
+  if (upstream) {
+    assignments[0].deps = ["U"];
+    assignments.unshift(task("U", "implementation", "codex"));
+  }
   const proposal = send("propose", { tasks: assignments }).key;
   send("approve", { proposal, reason: "approved exact assignments" });
   const reserve = (id, extra = {}) => send("reserve", {
@@ -81,6 +95,15 @@ function team({ limit, leadIntegration } = {}) {
     send("check", { ...exact(), pass: true, proof: "compared rows" });
     send("accept", { ...exact(), reason: "verified" });
   };
+  const acceptUpstream = () => {
+    const result = { id: "U", attempt: last("U").key, commit: get("U").commit };
+    send("check", { ...result, pass: true, proof: "tested upstream" });
+    send("accept", { ...result, reason: "ready" });
+  };
+  if (upstream) {
+    run("U", "c".repeat(40));
+    acceptUpstream();
+  }
   if (leadIntegration) send("integration-result", { id: "W", proposal, result: "combined", commit: head });
   else run("W", first);
   verify();
@@ -108,10 +131,10 @@ function team({ limit, leadIntegration } = {}) {
     return send("change", { ...exact(), commit, correction });
   };
   return {
-    get board() { return board; }, get, env, send, reserve, launch, finish, judge, verify, evaluate,
+    get board() { return board; }, get, env, send, reserve, launch, finish, run, acceptUpstream, judge, verify, evaluate,
     report, exact, change, status: () => integrationStatus(board, "W"),
     restart: () => { board = JSON.parse(JSON.stringify(board)); },
-    ready: () => readiness(board, [], { catalog }).ready,
+    ready: () => readiness(board, [], { catalog: env.catalog }).ready,
   };
 }
 
@@ -299,4 +322,94 @@ test("a legacy numeric limit changes only with explicit permission and exact ext
   assert.equal(f.status().remaining, "unlimited");
   f.send("permission", { limit: null, reason: "revoked" });
   assert.equal(f.status().remaining, 0);
+});
+
+test("Antigravity can report its approved thought level without changing the model", () => {
+  for (const [executedModel, level, valid] of [
+    ["gemini-4-neon-high", "high", true],
+    ["gemini-4-neon", "high", true],
+    ["gemini-4-neon-low", "high", false],
+    ["gemini-4-neon-high", "low", false],
+    ["gemini-4-pro-high", "high", false],
+  ]) {
+    const f = team({ effort: "high" });
+    f.judge();
+    f.evaluate([], {}, { executedModel, actualOptions: [{ id: "thought_level", value: level }] });
+    assert.equal(f.get("R").evaluation.status, valid ? "complete" : "unavailable");
+    assert.equal(f.status().ready, valid);
+    assert.equal(f.get("E").attempts[0].executedModel, executedModel);
+    if (valid) assert.equal(statusSnapshot(f.board).tasks.items[2].model.matches, true);
+  }
+  const f = team();
+  f.judge();
+  f.evaluate([], {}, { executedModel: "gemini-4-neon-high" });
+  assert.equal(f.status().ready, false);
+});
+
+test("an upstream change preserves evaluation of the pinned report but requires fresh downstream work", () => {
+  for (const phase of ["pending", "reserved", "running", "complete"]) {
+    const f = team({ upstream: true });
+    f.judge();
+    if (phase !== "pending") f.reserve("E");
+    if (phase === "running" || phase === "complete") f.launch("E");
+    if (phase === "complete") f.finish("E", first, f.report());
+    f.send("change", { id: "U", attempt: f.get("U").attempts[0].key, commit: "d".repeat(40) });
+    f.acceptUpstream();
+    f.restart();
+    assert.equal(f.get("W").stale, true);
+    if (phase !== "complete") {
+      assert.throws(() => f.reserve("W"), /evaluation/);
+      if (phase === "pending") {
+        assert.ok(f.ready().includes("E"));
+        f.reserve("E");
+      }
+      if (phase !== "running") f.launch("E");
+      f.finish("E", first, f.report());
+    }
+    assert.equal(f.get("R").evaluation.status, "complete");
+    assert.equal(f.status().ready, false);
+    assert.ok(f.ready().includes("W"));
+    f.run("W", first);
+    f.verify();
+    assert.equal(f.status().ready, false);
+    f.judge();
+    assert.equal(f.status().action, "evaluate");
+    f.evaluate([]);
+    assert.equal(f.status().ready, true);
+  }
+});
+
+test("only a verified transfer of the reviewed head on the published PR can skip a lead result", () => {
+  const f = team({ pr: true });
+  f.judge();
+  f.evaluate([]);
+  const intent = f.send("increment", {
+    ...f.exact(), proposal: f.board.proposal.key, proposalDigest: f.board.proposal.digest,
+    status: "intent", authority: "open-pr", reason: "approved", proof: "preflight",
+    expectedBranch: "main", expectedHead: base, prHead: first,
+  });
+  const commit = "c".repeat(40);
+  const snapshot = {
+    commit: first, integration: { commit, head: "d".repeat(40) },
+    destination: { repo: "/published", branch: "main", containsIntegration: true },
+    transfer: { kind: "squash", base, commit, matches: true },
+  };
+  const capture = (data) => {
+    f.env.captureDelivery = () => data;
+    f.send("delivery", f.exact());
+  };
+  assert.throws(() => capture(snapshot), /lead integration/);
+  f.send("increment", { ...f.exact(), status: "pr-open", intentKey: intent.key, prHead: first,
+    prUrl: "https://forge.example.invalid/test/pull/1", proof: "confirmed" });
+  for (const patch of [
+    { destination: null },
+    { destination: { ...snapshot.destination, containsIntegration: false } },
+    { destination: { ...snapshot.destination, branch: "other" } },
+    { transfer: { ...snapshot.transfer, matches: false } },
+    { transfer: { ...snapshot.transfer, kind: "transfer" } },
+    { transfer: { ...snapshot.transfer, groupHead: base } },
+    { transfer: { ...snapshot.transfer, commit: base } },
+  ]) assert.throws(() => capture({ ...snapshot, ...patch }), /lead integration/);
+  capture(snapshot);
+  assert.equal(f.get("W").delivery.snapshot.integration.commit, commit);
 });

@@ -58,7 +58,7 @@ function fixture(t, { path = "code", allowed = "code", diverge, workflow } = {})
   const binding = { environment: "host", project: integrationRepo, lead: "owner-thread" };
   const board = start({ ...binding, goal: "land a reviewed change" });
   const catalog = {
-    providers: ["codex", "claude"].map((driverKind) => ({
+    providers: ["codex", "claude", "antigravity"].map((driverKind) => ({
       driverKind,
       providerInstanceId: driverKind,
       canRunChildTask: true,
@@ -72,32 +72,44 @@ function fixture(t, { path = "code", allowed = "code", diverge, workflow } = {})
       { catalog, verifyBase: () => {}, destination: () => ({ head: expectedHead, branch: "main" }) },
     );
   send("init", "init");
-  const tasks = ["W", "R"].map((id, i) => ({
+  const tasks = [
+    { id: "W", role: "implementation", deps: [] },
+    { id: "R", role: "review", deps: ["W"] },
+    { id: "E", role: "evaluation", deps: ["R"] },
+  ].map(({ id, role, deps }, i) => ({
     id,
     title: id,
-    role: i ? "review" : "implementation",
-    deps: i ? ["W"] : [],
+    role,
+    deps,
     repository: integrationRepo,
     base,
     branch: "main",
     checks: "test",
     why: "fixture",
     scope: "inspect or change code",
-    writePaths: [allowed],
+    ...(id === "W" && { writePaths: [allowed] }),
     target: {
       providerInstanceId: catalog.providers[i].providerInstanceId,
       model: "model",
       options: { reasoningEffort: "high" },
     },
   }));
-  if (workflow) {
-    tasks.pop();
-    tasks[0].reviewWorkflow = workflow;
-  }
+  tasks[0].reviewWorkflow = workflow ?? "teamlead";
+  if (tasks[0].reviewWorkflow !== "teamlead") tasks.splice(1);
   send("propose", "plan", { tasks });
   send("approve", "dispatch", { proposal: "plan", reason: "owner approved dispatch" });
   const result = { id: "W", attempt: "W-run", commit };
+  const input = {
+    ...result,
+    workerRepo,
+    integrationRepo,
+    expectedHead,
+    expectedBranch: "main",
+    approvalKey: "once",
+  };
   for (const { id, target } of tasks) {
+    // Exercise landing before the approved review has run.
+    if (workflow === "teamlead" && id === "R") break;
     send("reserve", id + "-run", {
       id,
       base,
@@ -108,6 +120,7 @@ function fixture(t, { path = "code", allowed = "code", diverge, workflow } = {})
     });
     const session = board.history[0].at;
     send("launch", id + "-launch", { id, attempt: id + "-run", proposal: "plan", session });
+    const evaluation = board.tasks[1]?.evaluation;
     send("reconcile", id + "-done", {
       id,
       attempt: id + "-run",
@@ -126,30 +139,32 @@ function fixture(t, { path = "code", allowed = "code", diverge, workflow } = {})
         hasPendingChildRuns: false,
       },
       commit,
-      result: "reviewed",
+      executedModel: target.model,
+      result: id === "E" ? JSON.stringify({
+        review: evaluation.review,
+        reviewerAttempt: evaluation.reviewerAttempt,
+        evidenceDigest: evaluation.evidenceDigest,
+        commit,
+        priorities: [],
+        proof: "Verified the clean review",
+      }) : "reviewed",
     });
     if (id === "W") {
       send("check", "tests", { ...result, pass: true, proof: "tested" });
       send("accept", "local", { ...result, reason: "ready for review" });
+    } else if (id === "R") {
+      send("review", "reviewed", {
+        ...result,
+        reviewerAttempt: "R-run",
+        reviewer: "R-thread",
+        proof: "verified",
+        findings: [],
+        reject: false,
+        reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
+      });
+      assert.throws(() => landingRequest(board, input), /Await independent evaluation/);
     }
   }
-  if (!workflow) send("review", "reviewed", {
-    ...result,
-    reviewerAttempt: "R-run",
-    reviewer: "R-thread",
-    proof: "verified",
-    findings: [],
-    reject: false,
-    reviewEvidence: { version: 1, verdict: "approve", items: [], checksNotRun: [] },
-  });
-  const input = {
-    ...result,
-    workerRepo,
-    integrationRepo,
-    expectedHead,
-    expectedBranch: "main",
-    approvalKey: "once",
-  };
   if (diverge) {
     assert.throws(() => landingRequest(board, input), /Recheck/);
     send("increment", "rechecked", {
@@ -240,6 +255,8 @@ test("proposal, session, revision, result, checks and independent review must st
     (b) => (b.tasks[0].reviews[0].commit = input.expectedHead),
     (b) => (b.tasks[1].attempts[0].driverKind = "codex"),
     (b) => (b.tasks[1].attempts[0].resultRev = b.revision),
+    (b) => (b.tasks[2].attempts[0].result = "{}"),
+    (b) => (b.tasks[0].evaluations = []),
   ]) {
     const copy = structuredClone(board);
     change(copy);

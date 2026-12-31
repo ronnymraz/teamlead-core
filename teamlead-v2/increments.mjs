@@ -1,7 +1,7 @@
 import { isDeepStrictEqual as same } from "node:util";
 import { deliveryReport } from "./delivery.mjs";
 import { hash, requireThat as check } from "./files.mjs";
-import { integrationStatus } from "./integration.mjs";
+import { cleanPrMerge, integrationStatus } from "./integration.mjs";
 import { approvedTask } from "./proposal.mjs";
 import { workflowOf } from "./workflow.mjs";
 
@@ -14,6 +14,29 @@ const binding = (t) => ({
   commit: t.commit ?? null,
   resultRev: last(t)?.resultRev ?? null,
 });
+
+// A published PR result is an observation. It grants no permission to
+// publish a local integration or to substitute unrelated changes.
+export function verifiedPrResult(board, task, snapshot) {
+  const pr = task.increment?.pr;
+  const { integration, destination, transfer } = snapshot;
+  if (!["pr-open", "merged"].includes(pr?.status) ||
+      destination?.containsIntegration !== true || destination.branch !== task.assignment.branch ||
+      (pr.status === "merged" && (pr.integrationCommit !== integration.commit ||
+        pr.destinationRepo !== destination.repo))) return false;
+  const members = units(board).find((group) => group.includes(task));
+  if (!members || !same(members.map(binding), pr.members) ||
+      !members.every((member) => same(member.increment?.pr, pr) &&
+        integrationStatus(board, member.id).ready)) return false;
+  // A synthetic group head may have extra edits. It still needs its own review.
+  const head = members.find((member) => member.commit === pr.prHead);
+  if (!head || !integrationStatus(board, head.id).review) return false;
+  if (transfer) return ["squash", "rebase"].includes(transfer.kind) &&
+    transfer.matches === true && transfer.commit === integration.commit &&
+    transfer.base === task.assignment.base && (transfer.groupHead ?? task.commit) === pr.prHead;
+  return integration.containsWorker === true &&
+    cleanPrMerge(integration, task.assignment.base, pr.prHead);
+}
 
 function approvedProposal(board) {
   const p = board.proposal;
