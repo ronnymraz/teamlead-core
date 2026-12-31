@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual as same } from "node:util";
+import * as nodeModule from "node:module";
 import { devNull } from "node:os";
 import { delimiter, isAbsolute, posix } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,20 +16,37 @@ const tier = (n) => [1, 2, 3].includes(n);
 const level = (n) => ["", "low", "standard", "high"][n];
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const js = /\.[cm]?[jt]s$/i;
+const component = /\.(tsx|jsx|vue|svelte|mdx)$/i;
+const importable = (path) => js.test(path) || component.test(path) || /\.json$/i.test(path);
 const manifest = /(^|\/)package\.json$/i;
 const testPath = /(^|\/)(__tests__|tests?|specs?|fixtures)(\/|$)|\.(test|spec)\./i;
-const sensitive =
-  /(^|[^a-z0-9])(auth(n|z|entication|orization)?|oauth2?|permissions?|acl|rbac|billing|payments?|stripe|migrations?|orchestrat(or|ion)|public[-_]?api)(?=$|[^a-z0-9])/i;
 const words = (s) => s.replace(/([a-z0-9])([A-Z])/g, "$1-$2");
+const auth =
+  /(^|[^a-z0-9])auth(n|z|enticat(e[ds]?|ing|ion|ors?)|oriz(e[ds]?|ing|ation|ers?))?(?=$|[^a-z0-9])/i;
+const sensitive = (s) =>
+  auth.test(s) ||
+  /(^|[^a-z0-9])(oauth2?|permissions?|acl|rbac|billing|payments?|stripe|migrations?|orchestrat(or|ion)|public[-_]?api)(?=$|[^a-z0-9])/i.test(
+    s,
+  );
+
+function inert(path) {
+  const name = posix.basename(path);
+  return (
+    /^(readme|license|authors|contributing|changelog|notice)(\.txt)?$/i.test(name) ||
+    /\.(md|markdown|rst|adoc)$/i.test(name) ||
+    /(^|\/)(docs?|copy|locales?|i18n)\/.*\.(txt|po|properties)$/i.test(path) ||
+    /^(\.editorconfig|\.prettier(ignore|rc))$/i.test(name)
+  );
+}
 
 function pathTier(path) {
   const name = posix.basename(path);
   if (
-    sensitive.test(words(path)) ||
+    sensitive(words(path)) ||
     /(^|\/)(api|core|routes?|openapi|proto|\.github\/(workflows|actions)|\.circleci|\.buildkite|ci)(\/|\.|$)/i.test(
       path,
     ) ||
-    /(^|\/)teamlead-v2\/[^/]+\.mjs$/i.test(path) ||
+    /(^|\/)teamlead-v2\/([^/]+\.mjs|(SKILL|EVENTS)\.md)$/i.test(path) ||
     /(^|\/)(\.gitlab-ci\.ya?ml|jenkinsfile|azure-pipelines\.ya?ml|\.travis\.yml|action\.ya?ml|codeowners|\.npmrc|\.gitattributes|\.gitmodules|\.env(\..*)?)$/i.test(
       path,
     ) ||
@@ -38,86 +56,107 @@ function pathTier(path) {
   if (
     testPath.test(path) ||
     manifest.test(path) ||
-    /^(readme|license|authors|contributing|changelog|notice)(\.txt)?$/i.test(name) ||
-    /\.(md|markdown|rst|adoc)$/i.test(name) ||
-    /(^|\/)(docs?|copy|locales?|i18n)\/.*\.(txt|json|po|properties|ya?ml)$/i.test(path) ||
-    /^(\.editorconfig|\.prettier(ignore|rc(\.json)?)|\.markdownlint\.json)$/i.test(name) ||
-    /(^|\/)scripts\/(docs?|format|lint|test|dev|generate-docs)([./_-]|$)/i.test(path)
+    inert(path) ||
+    /(^|\/)(docs?|copy|locales?|i18n)\/.*\.(json|ya?ml)$/i.test(path) ||
+    /^(\.prettierrc|\.markdownlint)\.json$/i.test(name) ||
+    (js.test(path) &&
+      /(^|\/)scripts\/(docs?|format|lint|test|dev|generate-docs)([./_-]|$)/i.test(path))
   )
     return 1;
   return 2;
 }
 
-// A single parser process per assessment. Only Node's own bundled Acorn is eligible.
-// No resolving parsers, config, imports, plugins or loaders from the inspected checkout.
-function syntax(source, typescript) {
-  const { parse } = process.getBuiltinModule("internal/deps/acorn/acorn/dist/acorn");
-  const original = source;
-  if (typescript) source = process.getBuiltinModule("module").stripTypeScriptTypes(source);
-  const program = parse(source, {
-    ecmaVersion: "latest",
-    sourceType: "module",
-    allowHashBang: true,
-  });
-  const imports = new Set();
-  const operations = [];
-  const surface = [];
-  // Type-only declarations disappear before Acorn sees them. Compare the
-  // erased spans as well, preserving type-only imports in the dependency graph.
-  if (typescript && source !== original) {
-    const erased = original
-      .split("")
-      .map((ch, i) => (ch === source[i] ? " " : ch))
-      .join("");
-    if (/\bexport\s+(type|interface|declare)\b/.test(erased))
-      surface.push(erased.replace(/\s+/g, " ").trim());
-    for (const match of erased.matchAll(/\bfrom\s+["']([^"']+)["']/g)) imports.add(match[1]);
+const name = (n) => n?.name ?? n?.value ?? n?.property?.name ?? n?.property?.value;
+const sensitiveName = (id) =>
+  typeof id === "string" &&
+  (sensitive(words(id)) || /^(verifyToken|checkPermission|requireRole|isAdmin|hasRole)$/.test(id));
+
+function sensitiveNode(n, condition) {
+  switch (n.type) {
+    case "CallExpression":
+    case "NewExpression": {
+      const method = name(n.callee);
+      const owner = name(n.callee.object);
+      return (
+        sensitiveName(method) ||
+        sensitiveName(owner) ||
+        /^(eval|execSync|spawnSync)$/.test(method) ||
+        (/^(app|router|server|api)$/.test(owner) &&
+          /^(get|put|post|patch|delete|all|use|route)$/.test(method))
+      );
+    }
+    case "Identifier":
+      return condition && sensitiveName(n.name);
+    case "VariableDeclarator":
+    case "FunctionDeclaration":
+    case "FunctionExpression":
+      return sensitiveName(name(n.id));
+    case "Property":
+    case "PropertyDefinition":
+    case "MethodDefinition":
+      return (
+        sensitiveName(name(n.key)) ||
+        /^(privileged|allowAnonymous|requireAuth|security|publicApi)$/.test(name(n.key))
+      );
+    case "AssignmentExpression":
+      return sensitiveName(name(n.left));
+    default:
+      return false;
   }
-  let dynamic = false;
-  const name = (n) => n?.name ?? n?.value ?? n?.property?.name ?? n?.property?.value;
-  const shape = (n) =>
-    JSON.stringify(n, (key, value) =>
-      ["start", "end", "raw"].includes(key)
-        ? undefined
-        : typeof value === "bigint"
-          ? String(value)
-          : value,
-    );
+}
+
+function shape(n) {
+  return JSON.stringify(n, (key, value) =>
+    ["start", "end", "raw", "loc"].includes(key)
+      ? undefined
+      : typeof value === "bigint"
+        ? String(value)
+        : value,
+  );
+}
+
+// Resolve exported identifiers after collecting all module bindings, including
+// declarations following an export list. Visit each reachable binding once.
+function contracts(program, header) {
+  const bindings = new Map(),
+    referenced = new Set(),
+    surface = [];
+  for (const node of program.body) {
+    const d = node.declaration ?? node;
+    if (d.id?.name) bindings.set(d.id.name, d);
+    for (const v of d.declarations ?? []) if (v.id.name) bindings.set(v.id.name, v);
+  }
   function signature(d) {
     if (!d) return null;
-    const result = [d.type, d.id, d.params, d.async, d.generator];
-    if (d.declarations)
-      result.push(
-        d.kind,
-        d.declarations.map((v) => [v.id, signature(v.init)]),
-      );
+    const result = [d.type, d.name, d.id, d.params, d.async, d.generator];
+    if (d.type === "Identifier") referenced.add(d.name);
+    if (d.declarations) result.push(d.kind, d.declarations.map(signature));
+    if (d.type === "VariableDeclarator") result.push(header(d, d.init), signature(d.init));
+    if (d.params) result.push(header(d, d.body));
     if (d.type === "ClassDeclaration" || d.type === "ClassExpression")
       result.push(
         d.superClass,
-        d.body.body.map((m) => [m.kind, m.key, m.static, m.value?.params]),
+        header(d, d.body.body[0] ?? d.body),
+        d.body.body.map((m) => {
+          const v = m.value;
+          const method = m.type === "MethodDefinition";
+          return [
+            m.kind,
+            m.key,
+            m.static,
+            header(m, method ? v.body : v),
+            method ? [v.params, v.async, v.generator] : signature(v),
+          ];
+        }),
       );
-    if (d.type === "ObjectExpression") result.push(d.properties.map((p) => p.key ?? p.argument));
-    // Strip mode preserves offsets. Include types erased from exported signatures.
-    if (typescript && d.params) {
-      const header = original.slice(d.start, d.body.start);
-      if (header !== source.slice(d.start, d.body.start)) result.push(header.replace(/\s+/g, " "));
-    }
+    if (d.type === "ObjectExpression")
+      result.push(d.properties.map((p) => [p.key, signature(p.value ?? p.argument)]));
     return result;
   }
-  function visit(n, condition) {
-    if (!n || typeof n !== "object") return;
-    if (
-      n.type === "ImportExpression" ||
-      n.type === "ImportDeclaration" ||
-      (n.type?.startsWith("Export") && n.source) ||
-      (n.type === "CallExpression" && n.callee.name === "require")
-    ) {
-      const spec = n.source ?? n.arguments[0];
-      if (typeof spec?.value === "string") imports.add(spec.value);
-      else dynamic = true;
-    }
-    if (n.type?.startsWith("Export")) {
+  function record(n) {
+    if (n.type.startsWith("Export")) {
       surface.push(shape([n.type, signature(n.declaration), n.specifiers, n.source]));
+      if (!n.source) for (const s of n.specifiers ?? []) referenced.add(s.local.name);
     }
     if (n.type === "AssignmentExpression" && n.left.type === "MemberExpression") {
       const owner = n.left.object;
@@ -128,55 +167,187 @@ function syntax(source, typescript) {
       )
         surface.push(shape([n.left, signature(n.right)]));
     }
-    if (n.type === "CallExpression" || n.type === "NewExpression") {
-      const method = name(n.callee);
-      const owner = name(n.callee.object);
-      if (
-        sensitive.test(words(String(method))) ||
-        sensitive.test(words(String(owner))) ||
-        /^(authorize|authenticate|verifyToken|checkPermission|requireRole|eval|execSync|spawnSync)$/.test(
-          method,
-        ) ||
-        (/^(app|router|server|api)$/.test(owner) &&
-          /^(get|put|post|patch|delete|all|use|route)$/.test(method))
-      )
-        operations.push(shape(condition ?? n));
+  }
+  function finish() {
+    for (const id of referenced)
+      if (bindings.has(id)) surface.push(shape([id, signature(bindings.get(id))]));
+    return surface;
+  }
+  return { record, finish };
+}
+
+// A transform rewrites offsets. Map declaration boundaries back to original
+// lines using only the in-memory map emitted by Node, never a project map.
+function originalPosition(source, original) {
+  const data = source.slice(source.lastIndexOf("base64,") + 7);
+  const map = new nodeModule.SourceMap(JSON.parse(Buffer.from(data, "base64").toString()));
+  const lines = [0];
+  for (const match of original.matchAll(/\r\n?|\n|\u2028|\u2029/g))
+    lines.push(match.index + match[0].length);
+  return ({ line, column }) => {
+    const entry = map.findEntry(line - 1, column);
+    if (entry.generatedLine !== line - 1 || entry.generatedColumn !== column) return null;
+    const offset = lines[entry.originalLine] + entry.originalColumn;
+    return Number.isInteger(offset) && offset <= original.length ? offset : null;
+  };
+}
+
+function syntax(parse, original, typescript, context) {
+  let source = original,
+    transformed = false;
+  if (typescript) {
+    if (!nodeModule.stripTypeScriptTypes) return { error: "typescript-unavailable" };
+    try {
+      source = nodeModule.stripTypeScriptTypes(original);
+    } catch {
+      source = nodeModule.stripTypeScriptTypes(original, {
+        mode: "transform",
+        sourceMap: !context,
+      });
+      transformed = true;
     }
+  }
+  const program = parse(source, {
+    ecmaVersion: "latest",
+    sourceType: "module",
+    allowHashBang: true,
+    locations: transformed && !context,
+  });
+  const imports = new Set();
+  // Preserve erased type imports. Context needs edges only, never type text.
+  if (typescript && source !== original)
+    for (const match of original.matchAll(/\bfrom\s+["']([^"']+)["']/g))
+      if (transformed || !source.startsWith(match[0], match.index)) imports.add(match[1]);
+  const position = transformed && !context && originalPosition(source, original);
+  let unmapped = false;
+  function header(node, end) {
+    if (!typescript) return null;
+    if (position) {
+      const a = position(node.loc.start),
+        b = position(end?.loc.start ?? node.loc.end);
+      // Generated nodes may have no original boundary. Compare conservatively.
+      if (a === null || b === null || b <= a) {
+        unmapped = true;
+        return null;
+      }
+      return original.slice(a, b).replace(/\s+/g, " ");
+    }
+    let stop = end?.start ?? node.end;
+    // Acorn ends a semicolon-free, uninitialized field at the identifier.
+    if (!end && node.type === "PropertyDefinition")
+      while (stop < source.length && /\s/.test(source[stop])) stop++;
+    const text = original.slice(node.start, stop);
+    return text === source.slice(node.start, stop) ? null : text.replace(/\s+/g, " ");
+  }
+  const api = !context && contracts(program, header);
+  const operations = new Map(),
+    order = [];
+  let dynamic = false,
+    found = false;
+  function visit(n, condition = false, statement, ordinal = 0, scope, parent) {
+    if (!n?.type) return;
     if (
-      condition &&
-      n.type === "Identifier" &&
-      (sensitive.test(words(n.name)) ||
-        /^(isAdmin|isAuthenticated|hasRole|isAuthorized)$/.test(n.name))
-    )
-      operations.push(shape(condition));
+      n.type === "ImportExpression" ||
+      n.type === "ImportDeclaration" ||
+      (n.type.startsWith("Export") && n.source) ||
+      (n.type === "CallExpression" && n.callee.name === "require")
+    ) {
+      const spec = n.source ?? n.arguments[0];
+      if (typeof spec?.value === "string") imports.add(spec.value);
+      else dynamic = true;
+    }
+    if (api) api.record(n);
+    // Snapshot the outer statement and its position in the containing block.
+    // This retains await, guards, branches and catches, but excludes siblings'
+    // bodies. Entering a function starts a separate statement sequence.
     if (
-      n.type === "Property" &&
-      /^(permissions?|privileged|allowAnonymous|requireAuth|auth|authorization|security|publicApi)$/.test(
-        name(n.key),
-      )
+      !statement &&
+      (n.type.endsWith("Statement") || n.type === "VariableDeclaration") &&
+      n.type !== "BlockStatement"
     )
-      operations.push(shape(n));
-    for (const [key, child] of Object.entries(n)) {
+      statement = n;
+    if (sensitiveNode(n, condition)) {
+      found = true;
+      if (!context) operations.set(statement ?? n, [scope, ordinal]);
+    }
+    const fn =
+      n.type === "FunctionDeclaration" ||
+      n.type === "FunctionExpression" ||
+      n.type === "ArrowFunctionExpression";
+    for (const key in n) {
+      const child = n[key];
+      if (!child || typeof child !== "object") continue;
       const guard =
+        condition ||
         key === "test" ||
         (n.type === "LogicalExpression" && key === "left") ||
         (n.type === "ReturnStatement" && key === "argument");
-      visit(child, condition ?? (guard ? child : undefined));
+      if (Array.isArray(child)) {
+        for (let i = 0; i < child.length; i++)
+          visit(child[i], guard, statement, !statement && key === "body" ? i : ordinal, scope, n);
+        if (!context && key === "body" && child.some((item) => operations.has(item))) {
+          // Also detect a mutation crossing the guard while its index stays
+          // fixed. Changes to arguments of unrelated calls carry no weight.
+          let guards = 0;
+          for (const item of child) {
+            if (operations.has(item)) guards++;
+            else {
+              const expression = item.expression;
+              const call =
+                expression?.type === "AwaitExpression" ? expression.argument : expression;
+              if (call?.type === "CallExpression")
+                order.push([shape([scope, call.callee]), guards]);
+            }
+          }
+        }
+      } else if (fn && key === "body") {
+        const owner = n.id?.name ?? name(parent?.key) ?? name(parent?.id);
+        visit(child, false, child.type === "BlockStatement" ? undefined : child, 0, owner, n);
+      } else visit(child, guard, statement, ordinal, scope, n);
     }
   }
   visit(program);
-  return { imports: [...imports].sort(), operations, surface: surface.sort(), dynamic };
+  if (context) return { imports: [...imports], sensitive: found, dynamic };
+  const surface = api.finish();
+  if (unmapped) surface.push(original);
+  if (typescript && /\bexport\s+(type|interface|declare)\b/.test(original)) {
+    // Strip mode preserves offsets. A transformed module has no corresponding
+    // span for an erased declaration, so compare its original text.
+    const erased = transformed
+      ? original
+      : original
+          .split("")
+          .map((ch, i) => (ch === source[i] ? " " : ch))
+          .join("");
+    if (/\bexport\s+(type|interface|declare)\b/.test(erased))
+      surface.push(erased.replace(/\s+/g, " ").trim());
+  }
+  return {
+    imports: [...imports].sort(),
+    operations: [...operations].map(([node, i]) => shape([i, node])),
+    order,
+    surface: surface.sort(),
+    dynamic,
+  };
 }
 
-if (import.meta.main && process.argv[2] === "--parse-risk") {
+// Only Node's own bundled Acorn is eligible. Do not resolve parsers, config,
+// imports, plugins or loaders from the inspected checkout.
+if (process.argv[2] === "--parse-risk" && process.argv[1] === fileURLToPath(import.meta.url))
+  runParser();
+
+async function runParser() {
+  const {
+    default: { parse },
+  } = await import("node:internal/deps/acorn/acorn/dist/acorn");
   const sources = JSON.parse(readFileSync(0, "utf8"));
   process.stdout.write(
     JSON.stringify(
       sources.map(([source, ts]) => {
         try {
-          return syntax(source, ts);
-        } catch {
-          return null;
+          return syntax(parse, source, ts, process.argv[3] === "--context");
+        } catch (error) {
+          return { error: error instanceof RangeError ? "resource-limit" : "syntax" };
         }
       }),
     ),
@@ -184,25 +355,54 @@ if (import.meta.main && process.argv[2] === "--parse-risk") {
 }
 
 const limits = { timeout: 30000, maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "ignore"] };
-function parseSources(sources) {
-  if (!sources.length) return [];
-  try {
-    return JSON.parse(
-      execFileSync(
+const resourceLimit = (error) =>
+  ["ETIMEDOUT", "ENOBUFS", "ERR_BUFFER_TOO_LARGE", "ERR_STRING_TOO_LONG"].includes(error.code) ||
+  !!error.signal;
+
+// The byte budget only bounds process I/O. It never assigns a risk tier.
+function* batches(items, cost) {
+  let batch = [],
+    bytes = 0;
+  for (const item of items) {
+    const size = cost(item);
+    if (batch.length && bytes + size > 8 * 1024 * 1024) {
+      yield batch;
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(item);
+    bytes += size;
+  }
+  if (batch.length) yield batch;
+}
+
+function parseSources(sources, context = false) {
+  const results = [];
+  for (const batch of batches(sources, ([source]) => Buffer.byteLength(source) + 64)) {
+    try {
+      const output = execFileSync(
         process.execPath,
-        ["--expose-internals", fileURLToPath(import.meta.url), "--parse-risk"],
+        [
+          "--expose-internals",
+          fileURLToPath(import.meta.url),
+          "--parse-risk",
+          ...(context ? ["--context"] : []),
+        ],
         {
           ...limits,
           cwd: import.meta.dirname,
           env: { SystemRoot: process.env.SystemRoot },
-          input: JSON.stringify(sources),
+          input: JSON.stringify(batch),
           encoding: "utf8",
         },
-      ),
-    );
-  } catch {
-    return []; // Parser unavailable. Every requested result will be marked incomplete.
+      );
+      for (const ast of JSON.parse(output)) results.push(ast);
+    } catch (error) {
+      const reason = resourceLimit(error) ? "resource-limit" : "parser";
+      for (let i = 0; i < batch.length; i++) results.push({ error: reason });
+    }
   }
+  return results;
 }
 
 const configRisk =
@@ -281,12 +481,15 @@ function evidence() {
 
 // Union the old and new edges from every task. A removed import or a later task
 // editing a different file must not erase an earlier reason for a specialist.
-function graph(files, dependencies, floor, report) {
+function graph(files, context, dependencies, floor, report) {
   const edges = new Map(),
     sources = [],
     ids = new Map(),
     risks = new Map();
-  const consumers = new Set();
+  const consumers = new Set(),
+    gaps = new Map(),
+    unparsed = new Map();
+  for (const { path } of context) if (!files.has(path)) files.set(path, new Set());
   function edge(from, to) {
     if (!edges.has(from)) edges.set(from, new Set());
     edges.get(from).add(to);
@@ -311,8 +514,22 @@ function graph(files, dependencies, floor, report) {
   function link(path, spec) {
     const target = posix.join(posix.dirname(path), spec.split(/[?#]/)[0]);
     const base = target.replace(/\.[cm]?js$/, "");
-    for (const p of [target, base, base + "/index"]) {
-      for (const ext of ["", ".js", ".ts", ".mjs", ".mts", ".cjs", ".cts", ".json"]) {
+    for (const p of new Set([target, base, posix.join(base, "index")])) {
+      for (const ext of [
+        "",
+        ".js",
+        ".ts",
+        ".mjs",
+        ".mts",
+        ".cjs",
+        ".cts",
+        ".json",
+        ".tsx",
+        ".jsx",
+        ".vue",
+        ".svelte",
+        ".mdx",
+      ]) {
         if (files.has(p + ext)) edge(path, p + ext);
       }
     }
@@ -333,29 +550,40 @@ function graph(files, dependencies, floor, report) {
       for (const item of Object.values(value)) entry(path, item);
     }
   }
+  function connect(path, ast) {
+    if (!ast || ast.error || ast.dynamic) {
+      const reason = ast?.error ?? (ast ? "dynamic-import" : "syntax");
+      gaps.set(reason + ":" + path, { path, reason });
+    }
+    if ((ast?.sensitive || ast?.operations?.length) && !testPath.test(path)) consumers.add(path);
+    for (const spec of ast?.imports ?? []) if (spec.startsWith(".")) link(path, spec);
+    // Components are scanned only for static edges. A sensitive path already
+    // establishes the maximum risk. Otherwise flag only matched dependencies.
+    if (ast?.unparsed && pathTier(path) < 3)
+      for (const target of edges.get(path) ?? []) {
+        if (!unparsed.has(target)) unparsed.set(target, new Set());
+        unparsed.get(target).add(path);
+      }
+  }
+  function packageEntries(path, source) {
+    try {
+      const pkg = JSON.parse(source);
+      if (!record(pkg)) throw Error("Invalid manifest");
+      for (const key of ["exports", "main", "module", "types", "bin"]) entry(path, pkg[key]);
+      for (const target of edges.get(path) ?? []) risks.set(target, 3);
+    } catch {
+      gaps.set("manifest:" + path, { path, reason: "manifest" });
+    }
+  }
   for (const [path, contents] of files) {
     for (const source of contents) {
-      if (manifest.test(path)) {
-        try {
-          const pkg = JSON.parse(source);
-          for (const key of ["exports", "main", "module", "types", "bin"]) entry(path, pkg[key]);
-          for (const target of edges.get(path) ?? []) risks.set(target, 3);
-        } catch {
-          report.missing("manifest", path);
-        }
-      }
-      if (!js.test(path)) continue;
-      const ast = syntaxOf(path, source);
-      if (!ast || ast.dynamic) report.missing(ast ? "dynamic-import" : "syntax", path);
-      if (ast?.operations.length && !testPath.test(path)) {
-        // A sensitive consumer may live in an otherwise ordinary feature directory.
-        // Carry its risk to helpers without treating an unchanged guard as a diff.
-        consumers.add(path);
-      }
-      for (const spec of ast?.imports ?? []) {
-        if (spec.startsWith(".")) link(path, spec);
-      }
+      if (manifest.test(path)) packageEntries(path, source);
+      if (js.test(path)) connect(path, syntaxOf(path, source));
     }
+  }
+  for (const { path, source, ast } of context) {
+    if (source !== undefined) packageEntries(path, source);
+    else connect(path, ast);
   }
   // Carry risk from each consumer down to its transitive dependencies, including cycles.
   const queue = [...edges.keys()];
@@ -367,28 +595,43 @@ function graph(files, dependencies, floor, report) {
       queue.push(to);
     }
   }
-  return { risks, syntaxOf };
+  return { risks, syntaxOf, gaps, unparsed };
 }
 
-function assessChange(change, { risks, syntaxOf }, floor, report) {
+function crossedGuard(before, after) {
+  const positions = new Map();
+  for (const [call, guards] of before) {
+    if (!positions.has(call)) positions.set(call, new Set());
+    positions.get(call).add(guards);
+  }
+  return after.some(([call, guards]) => positions.has(call) && !positions.get(call).has(guards));
+}
+
+function assessChange(change, { risks, syntaxOf, unparsed }, floor, report) {
   const { path, before, after } = change;
   const base = pathTier(path);
   report.add(base, "path", { path });
   if (change.modeChanged) report.add(2, "file-mode", { path });
   if (floor(path) > 1) report.add(floor(path), "override", { path });
+  for (const consumer of unparsed.get(path) ?? []) report.missing("unparsed-consumer", consumer);
   if (risks.has(path)) report.add(risks.get(path), "dependency", { path });
   if (js.test(path)) {
     const a = syntaxOf(path, before),
       b = syntaxOf(path, after);
     if ((before !== null && !a) || (after !== null && !b)) return report.missing("syntax", path);
-    if (!same(a?.operations ?? [], b?.operations ?? []))
+    if (a?.error || b?.error) return; // Already recorded in the graph gaps.
+    if (
+      !same(a?.operations ?? [], b?.operations ?? []) ||
+      (a && b && crossedGuard(a.order, b.order)) ||
+      (before !== after && auth.test(words(posix.basename(path))))
+    )
       report.add(3, "sensitive-operation", { path });
     if (a && !same(a.surface, b?.surface ?? []) && !testPath.test(path))
       report.add(3, "export-contract", { path });
     const old = new Set(a?.imports),
       next = new Set(b?.imports);
     for (const spec of new Set([...old, ...next])) {
-      if (old.has(spec) !== next.has(spec) && sensitive.test(words(spec)))
+      if (old.has(spec) !== next.has(spec) && sensitive(words(spec)))
         report.add(3, "sensitive-import", { path });
     }
   } else if (/\.json$/i.test(path)) {
@@ -403,7 +646,7 @@ function assessChange(change, { risks, syntaxOf }, floor, report) {
       /(?:^|[\s{,.\[])[\s"']*(auth\w*|permissions?|security|privileged|billing|roles|secrets?|scripts|dependencies)["']?\s*[:=\]]/i;
     if (before !== after && (key.test(before) || key.test(after)))
       report.add(3, "config", { path });
-  } else if (/\.(jsx|tsx|py|go|rs|java|php|rb|swift|kt|cpp|c|h|cs)$/i.test(path)) {
+  } else if (!inert(path) || before?.startsWith("#!") || after?.startsWith("#!")) {
     report.missing("unsupported-syntax", path);
   }
 }
@@ -418,7 +661,6 @@ function classify({ tasks, dependencies = [], overrides, complete = true }, cont
     if (!files.has(path)) files.set(path, new Set());
     if (source !== null) files.get(path).add(source);
   }
-  for (const { path, source } of context) collect(path, source);
   if (!Array.isArray(tasks) || !tasks.length) report.missing("tasks");
   else
     for (const task of tasks) {
@@ -447,6 +689,10 @@ function classify({ tasks, dependencies = [], overrides, complete = true }, cont
       }
       for (const change of task.changes) {
         const { path, before, after } = change ?? {};
+        if (change?.error) {
+          local.missing(change.error, path);
+          continue;
+        }
         if (
           !validPath(path) ||
           (before === null && after === null) ||
@@ -463,13 +709,15 @@ function classify({ tasks, dependencies = [], overrides, complete = true }, cont
         changes.push(change);
       }
     }
-  const analysis = graph(files, dependencies, floor, report);
+  const analysis = graph(files, context, dependencies, floor, report);
   const graphComplete = report.result().complete;
   function resolve(task, visiting = new Set()) {
     if (task.result) return task.result;
     const { id, local, changes, deps, base, head } = task;
     visiting.add(id);
     if (!graphComplete) local.missing("context");
+    if (changes.some(({ path }) => importable(path)))
+      for (const { path, reason } of analysis.gaps.values()) local.missing(reason, path);
     for (const change of changes) assessChange(change, analysis, floor, local);
     for (const dep of [...new Set(deps)].sort()) {
       if (!byId.has(dep) || visiting.has(dep)) local.missing("task-dependency");
@@ -543,11 +791,11 @@ function tree(root, commit) {
   )
     throw Error("Expected an immutable commit");
   const entries = new Map();
-  for (const row of git(root, ["ls-tree", "-rz", "--full-tree", commit]).toString().split("\0")) {
+  for (const row of git(root, ["ls-tree", "-rzl", "--full-tree", commit]).toString().split("\0")) {
     if (!row) continue;
-    const [, mode, oid, path] = /^(\d+) \w+ ([0-9a-f]+)\t(.+)$/.exec(row) ?? [];
+    const [, mode, oid, size, path] = /^(\d+) \w+ ([0-9a-f]+) +(\d+|-)\t(.+)$/.exec(row) ?? [];
     if (!validPath(path) || !sha(oid) || entries.has(path)) throw Error("Ambiguous tree entry");
-    entries.set(path, { mode, oid });
+    entries.set(path, { mode, oid, size: Number(size) });
   }
   return entries;
 }
@@ -568,14 +816,63 @@ function blobs(root, ids) {
   return contents;
 }
 
+// Each batch owns its source strings only until the graph summary is built.
+// Blob ids (never paths or rev expressions) are the only cat-file inputs.
+function* readBatches(root, files) {
+  for (const batch of batches(files, (file) => file.size + 96)) {
+    const ids = new Set(batch.map((file) => file.oid));
+    try {
+      const contents = blobs(root, ids);
+      yield batch.map((file) => ({ ...file, source: contents.get(file.oid) }));
+    } catch (error) {
+      yield batch.map((file) => ({
+        ...file,
+        error: resourceLimit(error) ? "resource-limit" : "git-blob",
+      }));
+    }
+  }
+}
+
+function scanContext(root, files) {
+  const context = [];
+  for (const batch of readBatches(root, files)) {
+    const inputs = [],
+      modules = [];
+    for (const { path, source, error } of batch) {
+      if (error) {
+        context.push({ path, ast: { error } });
+      } else if (component.test(path) || (!nodeModule.stripTypeScriptTypes && /ts$/i.test(path))) {
+        // Static relative ESM (including re-exports) and CommonJS references.
+        // Older Node 22 can still discover edges in unchanged TS this way.
+        const imports = [];
+        for (const match of source.matchAll(
+          /\b(?:from|import|require)\s*(?:\(\s*)?["'](\.[^"'\r\n]+)["']/g,
+        ))
+          imports.push(match[1]);
+        context.push({ path, ast: { imports, unparsed: true } });
+      } else if (/[\x00\ufffd]/.test(source)) {
+        context.push({ path, ast: { error: "file" } });
+      } else if (manifest.test(path)) {
+        context.push({ path, source });
+      } else {
+        modules.push(path);
+        inputs.push([source, /ts$/i.test(path)]);
+      }
+    }
+    const parsed = parseSources(inputs, true);
+    modules.forEach((path, i) => context.push({ path, ast: parsed[i] }));
+  }
+  return context;
+}
+
 // Compare tree entries directly: no worktree, rename heuristics, external diff,
 // textconv, smudge filters or project executables. A move is a deletion plus an
 // addition. Both names and both versions participate in the graph.
 function capture(root, tasks) {
   if (!isAbsolute(root)) throw Error("Expected an absolute repository root");
   const trees = new Map(),
-    ids = new Set(),
-    context = [];
+    changed = new Map(),
+    seen = new Set();
   function snapshot(commit) {
     if (!trees.has(commit)) trees.set(commit, tree(root, commit));
     return trees.get(commit);
@@ -588,32 +885,50 @@ function capture(root, tasks) {
     for (const path of new Set([...a.keys(), ...b.keys()])) {
       const old = a.get(path),
         next = b.get(path);
-      const changed = old?.oid !== next?.oid || old?.mode !== next?.mode;
-      if (!changed && !js.test(path) && !manifest.test(path)) continue;
+      if (old?.oid === next?.oid && old?.mode === next?.mode) continue;
       for (const file of [old, next]) {
         if (!file) continue;
         if (!/^100(644|755)$/.test(file.mode)) throw Error("Unsupported tree entry");
-        ids.add(file.oid);
+        changed.set(file.oid, file);
+        seen.add(file.oid + ":" + path);
       }
-      if (changed)
-        changes.push({
-          path,
-          before: old?.oid,
-          after: next?.oid,
-          modeChanged: !!old && !!next && old.mode !== next.mode,
-        });
-      else context.push({ path, source: old.oid });
+      changes.push({
+        path,
+        before: old?.oid,
+        after: next?.oid,
+        modeChanged: !!old && !!next && old.mode !== next.mode,
+      });
     }
     return { id, base, head, deps, changes };
   });
-  const contents = blobs(root, ids);
+  const contents = new Map();
+  for (const batch of readBatches(root, changed.values()))
+    for (const file of batch) contents.set(file.oid, file);
+  let needsContext = false;
   for (const task of ranges)
     for (const change of task.changes) {
-      for (const side of ["before", "after"])
-        change[side] = change[side] ? contents.get(change[side]) : null;
+      if (importable(change.path)) needsContext = true;
+      for (const side of ["before", "after"]) {
+        const file = contents.get(change[side]);
+        if (file?.error) change.error = file.error;
+        change[side] = file?.source ?? null;
+      }
     }
-  for (const data of context) data.source = contents.get(data.source);
-  return { ranges, context };
+
+  function* unchanged() {
+    for (const tree of trees.values()) {
+      for (const [path, file] of tree) {
+        if (testPath.test(path) || !(js.test(path) || component.test(path) || manifest.test(path)))
+          continue;
+        const key = file.oid + ":" + path;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!/^100(644|755)$/.test(file.mode)) throw Error("Unsupported tree entry");
+        yield { path, ...file };
+      }
+    }
+  }
+  return { ranges, context: needsContext ? scanContext(root, unchanged()) : [] };
 }
 
 // root is the trusted local repository. Each task supplies {id, base, head,
@@ -622,7 +937,19 @@ export function classifyGitRisk({ root, tasks, dependencies, overrides } = {}) {
   let captured;
   try {
     captured = capture(root, tasks);
-  } catch {
+  } catch (error) {
+    if (resourceLimit(error) && Array.isArray(tasks))
+      return classify({
+        tasks: tasks.map(({ id, base, head, deps }) => ({
+          id,
+          base,
+          head,
+          deps,
+          changes: [{ error: "resource-limit" }],
+        })),
+        dependencies,
+        overrides,
+      });
     const report = evidence();
     report.missing("git");
     return { ...report.result(), tasks: [] };
