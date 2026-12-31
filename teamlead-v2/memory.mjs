@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual as same } from "node:util";
 import {
   atomic,
   hash,
@@ -12,7 +13,9 @@ import {
 } from "./files.mjs";
 import { selectCases } from "./cases.mjs";
 import { memoryHealth, overlap } from "./health.mjs";
+import { checkStatus } from "./integration.mjs";
 import {
+  attemptIndex,
   attemptResolver,
   caseList,
   eventOrder,
@@ -47,6 +50,7 @@ function validateLesson(p, rule) {
     "project",
     "status",
     "verifiedAt",
+    "candidateId",
   ]);
   check(
     rule.project && rule.project === projectId(p) && rule.status === "active",
@@ -58,6 +62,8 @@ function validateLesson(p, rule) {
   reference(rule.evidence);
   validateScope(rule.scope);
   caseList(rule.caseIds);
+  if (rule.candidateId !== undefined)
+    check(/^[a-f0-9]{64}$/.test(rule.candidateId), "Invalid lesson proof");
   check(Number.isFinite(Date.parse(rule.verifiedAt)), "Missing verification date");
 }
 
@@ -215,7 +221,85 @@ function promote(p, input) {
   });
 }
 
-// History rows for selection, derived from this project's boards. Nothing is saved.
+// Caller holds the project lock. Only a reviewed, resolved incident with an explicit
+// lesson and an exact passing control can supply automatic guidance. Leave draft
+// wording, broader inferred scopes, conflicts and retired rules for human review.
+export function promoteReviewed(p, board, rows) {
+  const session = bindingId(board) + "/" + board.history[0].at;
+  const index = attemptIndex(board.tasks);
+  const local = rows.filter((row) => {
+    if (row.session !== session || !row.lesson || !row.covered) return false;
+    const task = index.get(row.attempt)?.task;
+    const paths = task?.assignment?.writePaths;
+    const result = task?.attempts.at(-1);
+    return (
+      task &&
+      !task.stale &&
+      !task.hold &&
+      ["completed", "accepted"].includes(task.state) &&
+      task.commit === row.fixedRevision &&
+      result.state === "completed" &&
+      result.commit === task.commit &&
+      !["failed", "unavailable"].includes(checkStatus(task)) &&
+      paths &&
+      !row.paths.includes(".") &&
+      row.paths.every((path) => paths.some((parent) => within(path, parent)))
+    );
+  });
+  if (!local.length) return;
+  const retired = retiredLessons(p, lessonNotes(p));
+  const path = "topics/verified.md";
+  const published = [];
+  for (const item of candidates(p, {}, rows).candidates) {
+    const row = local.find((r) => evidenceFor(r.id) === item.evidence);
+    if (
+      !row ||
+      item.conflicts.length ||
+      row.status !== "resolved" ||
+      row.fixedRevision !== row.verification.revision ||
+      row.lesson !== item.value ||
+      row.provider !== item.scope.provider ||
+      !same([...row.paths].sort(), item.scope.paths) ||
+      !same([...row.caseIds].sort(), item.caseIds) ||
+      published.some(
+        (rule) => rule.key === item.key && rule.value === item.value && covers(rule, item),
+      ) ||
+      retired.some((rule) => rule.key === item.key && overlap(rule.scope, item.scope))
+    )
+      continue;
+    const { updates } = incidents(p, "read", { id: row.id });
+    const review = updates.at(-1);
+    if (review?.lesson !== row.lesson || !review.resolved || !review.verification) continue;
+    const { key, value, scope, evidence, caseIds } = item;
+    const saved = publish(
+      p,
+      "lesson",
+      {
+        path,
+        revision: memory(p, "read", path).revision,
+        key,
+        value,
+        scope,
+        evidence,
+        caseIds,
+        verifiedBy: review.reviewer,
+      },
+      item.id,
+    );
+    const topic = memory(p, "read", path);
+    const indexNote = memory(p, "read");
+    const { findings } = memoryHealth([indexNote, topic]);
+    check(
+      topic.revision === saved.revision &&
+        !findings.some((f) => ["missing-index", "unindexed-topic"].includes(f.code)),
+      "Verify published lesson",
+    );
+    published.push(item);
+  }
+}
+
+// Recompute selection rows from the original evidence, including closed boards
+// after their binding starts a new session. Never infer missing complexity labels.
 function outcomes(p, input, rows) {
   fields(input, ["labels"]);
   const boards = [];
@@ -228,7 +312,30 @@ function outcomes(p, input, rows) {
   };
   for (const { id, state } of sessions(p.root, undefined, skip)) {
     const session = bindingId(state) + "/" + state.history[0].at;
-    others.push(...archivedStarts(p, id).map((at) => bindingId(state) + "/" + at));
+    for (const at of archivedStarts(p, id)) {
+      const prior = bindingId(state) + "/" + at;
+      if (prior === session) continue; // Explicit archive before a new init.
+      try {
+        const file = sessionFile(p.root, id, "history/" + at.replaceAll(":", "-") + ".json");
+        const { pageHash, ...board } = JSON.parse(privateText(file, 8 * 1024 * 1024));
+        check(
+          board.version === 2 &&
+            board.phase === "closed" &&
+            bindingId(board) === bindingId(state) &&
+            (pageHash === undefined || pageHash === hash(JSON.stringify(board, null, 2) + "\n")) &&
+            Array.isArray(board.history) &&
+            board.history[0]?.at === at &&
+            board.history.length === board.revision &&
+            Array.isArray(board.tasks) &&
+            (!isAbsolute(board.project) || sameDirectory(board.project, p.root)),
+          "Unverified history",
+        );
+        boards.push({ session: prior, state: board });
+      } catch {
+        unavailable.push(prior);
+        others.push(prior);
+      }
+    }
     if (isAbsolute(state.project) && !sameDirectory(state.project, p.root)) {
       unavailable.push(id);
       others.push(session);
@@ -258,7 +365,7 @@ function sameDirectory(path, root) {
 }
 
 const marker = (rule) => "<!-- tl:lesson " + JSON.stringify(rule) + " -->";
-function publish(p, action, { path, revision, ...data }) {
+function publish(p, action, { path, revision, ...data }, candidateId) {
   check(
     (action === "retire" && path === "MEMORY.md") ||
       (typeof path === "string" && /^topics\/[\w. -]+\.md$/.test(path)),
@@ -297,6 +404,7 @@ function publish(p, action, { path, revision, ...data }) {
   const rule = {
     caseIds: [],
     ...data,
+    ...(candidateId && { candidateId }),
     project: projectId(p, true),
     status: "active",
     verifiedAt: new Date().toISOString(),
@@ -361,6 +469,7 @@ function brief(p, { projectCaseIds, ...query }, rows) {
   const conflicts = new Set();
   const withheld = [];
   const active = activeLessons(p);
+  let proofs;
   for (const { rule, path, line } of active) {
     try {
       validateLesson(p, rule);
@@ -369,6 +478,26 @@ function brief(p, { projectCaseIds, ...query }, rows) {
       continue;
     }
     if (!match(rule.scope)) continue;
+    if (rule.candidateId) {
+      // Never silently continue advising an automatic rule after contradictory
+      // evidence, a reopened case, or a change to the reviewed record.
+      proofs ??= lessonCandidates(rows, attemptResolver(p)).candidates;
+      if (
+        !proofs.some(
+          (item) =>
+            item.id === rule.candidateId &&
+            !item.disputedBy.length &&
+            item.key === rule.key &&
+            item.value === rule.value &&
+            item.evidence === rule.evidence &&
+            same(item.scope, rule.scope) &&
+            same(item.caseIds, rule.caseIds),
+        )
+      ) {
+        withheld.push({ id: path + "#" + line, reason: "changed evidence", caseIds: rule.caseIds });
+        continue;
+      }
+    }
     if (
       active.some(
         ({ rule: other }) =>

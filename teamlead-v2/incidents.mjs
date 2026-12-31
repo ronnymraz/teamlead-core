@@ -179,6 +179,8 @@ const sourceKeys = [
   "evidence",
   "classification",
   "reproduction",
+  "baseline",
+  "control",
   "owner",
   "caseIds",
   "lesson",
@@ -203,6 +205,11 @@ function validateSource(source) {
   }
   check(classes.has(source.classification), "Invalid incident classification");
   reference(source.evidence);
+  // A link to the probe that informed a correction is not a passing verification.
+  if (source.baseline !== undefined || source.control !== undefined) {
+    revision(source.baseline);
+    reference(source.control);
+  }
   caseList(source.caseIds);
 }
 
