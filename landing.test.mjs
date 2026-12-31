@@ -45,7 +45,7 @@ function record(repo, name, content) {
   return git(repo, "rev-parse", "HEAD");
 }
 
-function fixture(t, { path = "code", allowed = "code", diverge } = {}) {
+function fixture(t, { path = "code", allowed = "code", diverge, workflow } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "landing test ")));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const workerRepo = join(dir, "worker");
@@ -90,6 +90,10 @@ function fixture(t, { path = "code", allowed = "code", diverge } = {}) {
       options: { reasoningEffort: "high" },
     },
   }));
+  if (workflow) {
+    tasks.pop();
+    tasks[0].reviewWorkflow = workflow;
+  }
   send("propose", "plan", { tasks });
   send("approve", "dispatch", { proposal: "plan", reason: "owner approved dispatch" });
   const result = { id: "W", attempt: "W-run", commit };
@@ -129,7 +133,7 @@ function fixture(t, { path = "code", allowed = "code", diverge } = {}) {
       send("accept", "local", { ...result, reason: "ready for review" });
     }
   }
-  send("review", "reviewed", {
+  if (!workflow) send("review", "reviewed", {
     ...result,
     reviewerAttempt: "R-run",
     reviewer: "R-thread",
@@ -395,4 +399,21 @@ test("the CLI binds a single landing decision to the owning lead and exact revie
   assert.equal(cli("land", input).outcome, "landed");
   assert.equal(cli("land", input).replay, true);
   assert.equal(head(), input.commit);
+});
+
+test("project workflow requires exact landing consent without manufacturing a verdict", (t) => {
+  const f = fixture(t, { workflow: "project" });
+  assert.equal(f.decision.review, null);
+  assert.equal(f.decision.reviewWorkflow, "project");
+  assert.throws(() => f.run(), /approval/);
+  assert.throws(() => validateLandingApproval(f.board, { ...f.decision, reviewWorkflow: "teamlead" }));
+  assert.equal(f.head(), f.input.expectedHead);
+  f.approve();
+  assert.equal(f.run().outcome, "landed");
+  assert.equal(f.head(), f.input.commit);
+});
+
+test("PR and independent workflows cannot use a project-only fast-forward", (t) => {
+  assert.throws(() => fixture(t, { workflow: "pull-request" }), /pull request workflow/);
+  assert.throws(() => fixture(t, { workflow: "teamlead" }), /clean review/);
 });

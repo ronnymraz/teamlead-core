@@ -1,3 +1,4 @@
+import { workflowOf } from "./workflow.mjs";
 import { reviewIdentity } from "./grok.mjs";
 import { approves, correctionNeeds, openQuestions, reviewDisposition } from "./review-policy.mjs";
 import { spawnSync } from "node:child_process";
@@ -212,6 +213,7 @@ export function integrationStatus(board, id) {
     attempt: a?.key ?? null,
     commit: t.commit ?? null,
     localAccepted,
+    ...(t.assignment?.role === "implementation" && { reviewWorkflow: workflowOf(t.assignment) }),
     check: checkEvent?.key ?? null,
     review: review?.key ?? null,
     objections,
@@ -331,7 +333,13 @@ export function integrationStatus(board, id) {
           ? " failed on this commit. An approval does not override it. Reproduce it. If it still fails, record the failed check on the implementation and correct that. If it passes, record the result on that review."
           : " could not run. Restore it and record the result on that review. Until then, do not record it as passed or failed."),
     );
-  if (!review)
+  const workflow = workflowOf(t.assignment);
+  // Respect any independent review the owner actually scheduled, even if a
+  // later amendment adds it to an implementation using a project workflow.
+  const assignedReview = board.tasks.some(
+    (r) => r.assignment?.role === "review" && r.deps?.includes(id),
+  );
+  if (!review && (workflow === "teamlead" || assignedReview))
     return result(
       "review",
       "Obtain a clean review of this SHA from an approved review task that depends on this implementation and uses another provider." +
@@ -339,7 +347,9 @@ export function integrationStatus(board, id) {
     );
   return result(
     "preflight",
-    "Run Git preflight before integration. Verify the resulting commit and capture delivery separately.",
+    workflow === "pull-request"
+      ? "Run Git preflight, then open the authorized pull request for review. Merge is separate."
+      : "Run Git preflight before integration. Verify the resulting commit and capture delivery separately.",
   );
 }
 
@@ -575,6 +585,7 @@ export function preflight(
   );
   check(sha(expectedHead) && text(expectedBranch), "Pin the integration branch and full HEAD");
   const task = find(board, id);
+  const workflow = workflowOf(task.assignment);
   const base = last(task).base;
   check(sha(base) && base === task.assignment.base, "Assigned base changed");
   const worker = root(workerRepo);
@@ -606,13 +617,19 @@ export function preflight(
     mode,
     fastForward,
     integrationCommit: mode === "contained" ? expectedHead : null,
-    next:
-      mode === "contained"
-        ? "Verify the integrated result and capture delivery."
-        : mode === "transfer"
-          ? "Separate history. Inspect the transfer, then review and test its distinct integration SHA."
-          : fastForward
-            ? "Obtain explicit landing approval and recheck HEAD. Capture delivery separately."
-            : "Prepare, check and independently review the exact destination commit before landing.",
+    next: preflightAdvice(workflow, mode, fastForward),
   };
+}
+
+function preflightAdvice(workflow, mode, fastForward) {
+  if (mode === "contained") return "Verify the integrated result and capture delivery.";
+  if (workflow === "pull-request")
+    return "Follow the project's pull request process. Verify checks and reviews before merging.";
+  if (fastForward)
+    return "Obtain explicit landing approval and recheck HEAD. Capture delivery separately.";
+  if (workflow === "project")
+    return "Verify the exact destination changes and follow the project's review process.";
+  return mode === "transfer"
+    ? "Separate history. Inspect the transfer, then review and test its distinct integration SHA."
+    : "Prepare, check and independently review the exact destination commit before landing.";
 }

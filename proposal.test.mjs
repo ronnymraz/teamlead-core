@@ -328,3 +328,22 @@ test("historical proposals without a digest remain usable without limits", () =>
   authorizeReservation(s, reserve);
   assert.equal(s.budget, undefined);
 });
+
+test("workflow choices bind to the proposal and old approvals keep their original terms", () => {
+  const s = board();
+  propose(s, { key: "p1", tasks: [task, review] }, () => "pull-request");
+  assert.equal(s.proposal.tasks[0].reviewWorkflow, "pull-request");
+  const digest = s.proposal.digest;
+  s.proposal.tasks[0].reviewWorkflow = "project";
+  assert.throws(() => decideProposal(s, { ...decision, proposalDigest: digest }), /contents changed/);
+  assert.throws(() => approved([task, { ...review, reviewWorkflow: "project" }]), /implementations/);
+  const project = approved();
+  assert.equal(project.tasks[0].assignment.reviewWorkflow, "project");
+  assert.throws(() => authorizeReservation(project, { ...reserve, reviewWorkflow: "pull-request" }), /differs/);
+  const legacy = board();
+  propose(legacy, { key: "p1", tasks: [task] });
+  delete legacy.proposal.tasks[0].reviewWorkflow;
+  delete legacy.proposal.digest;
+  decideProposal(legacy, decision);
+  assert.equal(Object.hasOwn(legacy.tasks[0].assignment, "reviewWorkflow"), false);
+});

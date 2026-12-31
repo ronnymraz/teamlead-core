@@ -84,6 +84,7 @@ import * as core from "./controls.mjs";
 import { deliveryReport } from "./delivery.mjs";
 import { hash, requireThat as check } from "./files.mjs";
 import { summary } from "./incidents.mjs";
+import { workflowOf } from "./workflow.mjs";
 import { integrationStatus, remainingCorrections } from "./integration.mjs";
 import { apply } from "./policy.mjs";
 import { authorizeReservation } from "./proposal.mjs";
@@ -661,6 +662,7 @@ function describe(board, raw, t, approved, question) {
   return {
     id: ref(t.id),
     role: known(["implementation", "review"].includes(t.assignment?.role), t.assignment?.role),
+    ...(t.assignment?.role === "implementation" && { reviewWorkflow: workflowOf(t.assignment) }),
     state: oneOf(taskStates, t.state),
     attempt: a
       ? {
@@ -728,6 +730,7 @@ function decisions(board, tasks, history) {
     if (t.blockers.includes("correction-limit")) add("correction-limit", t.id, attempt);
     if (
       t.next === "preflight" &&
+      t.reviewWorkflow !== "pull-request" &&
       t.delivery.integrated !== "verified" &&
       t.delivery.transferred !== "verified" &&
       !(last?.op === "approve-landing" && ref(last.id) === t.id)

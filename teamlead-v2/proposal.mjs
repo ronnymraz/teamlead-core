@@ -1,3 +1,4 @@
+import { validateWorkflow } from "./workflow.mjs";
 import { hash } from "./files.mjs";
 import { limitsDigest, validateLimits } from "./budget.mjs";
 import { isDeepStrictEqual as same } from "node:util";
@@ -79,6 +80,10 @@ function assignments(s, tasks) {
     const target = routing(item.target);
     const a = { id, title, deps, role, scope, checks, base, repository, branch, host, target, why };
     if (item.driverKind !== undefined) {check(text(item.driverKind),"Invalid approved driver");a.driverKind=item.driverKind;}
+    if (item.reviewWorkflow !== undefined) {
+      check(role === "implementation", "Only implementations have a reviewWorkflow");
+      a.reviewWorkflow = validateWorkflow(item.reviewWorkflow);
+    }
     if (item.writePaths !== undefined) a.writePaths = validateWritePaths(item.writePaths);
     check(
       Object.keys(item).every((k) => Object.hasOwn(a, k)),
@@ -86,15 +91,28 @@ function assignments(s, tasks) {
     );
     ids.add(id);
     const old = retained.get(id);
+    // Older clients resubmit the original brief on amendment. Missing input
+    // must preserve the workflow already approved for a started task.
+    if (a.reviewWorkflow === undefined && old?.assignment?.reviewWorkflow !== undefined)
+      a.reviewWorkflow = old.assignment.reviewWorkflow;
     check(!old || same(old.assignment, a), "Cannot replace started task " + id);
     return structuredClone(a);
   });
 }
 
-export function propose(s, e) {
+export function propose(s, e, defaultWorkflow = () => "project") {
   check(s.phase === "open", "Resume before proposing");
   check(text(e.key) && e.key !== s.proposal?.key, "Supply a new proposal key");
   const tasks = assignments(s, e.tasks);
+  const started = new Set(s.tasks.filter((t) => !unstarted(t)).map((t) => t.id));
+  const reviewed = new Set(tasks.filter((t) => t.role === "review").flatMap((t) => t.deps));
+  for (const task of tasks) {
+    if (task.role !== "implementation" || started.has(task.id)) continue;
+    if (!task.reviewWorkflow) {
+      const mode = validateWorkflow(defaultWorkflow());
+      task.reviewWorkflow = mode === "project" && reviewed.has(task.id) ? "teamlead" : mode;
+    }
+  }
   const p = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
   if (e.limits !== undefined || s.budget !== undefined) {
     // Replacing the unstarted queue must not silently drop a session limit.
@@ -174,7 +192,7 @@ export function authorizeReservation(s, e) {
       e.base === a.base &&
       (e.host ?? s.environment) === a.host &&
       same(routing(e.target), a.target) &&
-      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps"].every(
+      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps", "reviewWorkflow"].every(
         (k) => e[k] === undefined || same(e[k], a[k]),
       ),
     "Reservation differs from approved assignment",

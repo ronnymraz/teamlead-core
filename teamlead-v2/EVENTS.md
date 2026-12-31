@@ -24,9 +24,23 @@
 - A permission increase is a ceiling. For already blocked work apply extend separately to the exact authorized targets. A scoped extension ends on acceptance. No later positive review erases an objection. Use resolve with id, attempt, commit, review (event key), original reviewer, proof and reason only for a verified withdrawal. It withdraws that whole review event. A fix needs a changed commit and new checks.
 - On remote dispatch set host to the destination environment ID and observe with taskId and remoteChild {environmentId,threadId}. If a reservation never dispatched, cancel it with state cancelled and a reason documenting confirmation. A lost reply is unknown until proven otherwise.
 
+## Choose the review workflow
+
+Run `tlv2 workflow` to read the current Git setting and its source. To set a personal default use `git config --global teamlead.reviewWorkflow pull-request`. To choose a different default for this checkout use `git config --local teamlead.reviewWorkflow project`. Only change settings at the owner's request. The lead checkout supplies the default. Check each destination's rules and set the implementation's `reviewWorkflow` in `propose.tasks` for a different owner-approved choice. Never change it in a reservation or approval.
+
+Core records the choice in the task digest before approval. A new implementation without a setting follows `project`. Including a dependent review task explicitly requests a TeamLead review. Show the saved proposal to the owner, including any such assignments. An approved review dependency must still be satisfied. Later Git config changes do not alter the proposal, started assignments or their checks. Legacy approvals without this field retain their original TeamLead review requirement.
+
+| Workflow | What happens after the implementation passes its checks and is accepted locally |
+| --- | --- |
+| `project` | Verify the destination and follow the owner's process. No built-in reviewer is added. A local fast-forward still requires its exact one-use decision. |
+| `pull-request` | Run preflight and open the PR when authorized. Use the project's reviewers and checks on the PR. Local landing is disabled. |
+| `teamlead` | Obtain the independent TeamLead verdict described below before preflight. |
+
+Readiness for preflight does not prove a review happened. Keep `review` null when there is no independent TeamLead verdict. Record external evidence with its source and exact commit. Check the project's requirements before merge or publication. A workflow choice cannot clear failed checks, objections, holds, missing permissions or pending evidence.
+
 ## Independent review and integration
 
-Plan a review task that depends on the implementation. Reserve each with a live catalog including driverKind. An implementation needs a passing check and local acceptance to unlock its reviewer. Reconcile the reviewer's inspected SHA as its completed commit. Record each verdict on the implementation as described below. Core checks the exact result, dependency pins, separate child identities and different provider instances and drivers for every verdict, including rejections. Record advisory comments and lead inspections with note or check. They cannot approve, reject or escalate.
+For an independent TeamLead review, plan a review task that depends on the implementation. Reserve each with a live catalog including driverKind. An implementation needs a passing check and local acceptance to unlock its reviewer. Reconcile the reviewer's inspected SHA as its completed commit. Record each verdict on the implementation as described below. Core checks the exact result, dependency pins, separate child identities and different provider instances and drivers for every verdict, including rejections. Record advisory comments and lead inspections with note or check. They cannot approve, reject or escalate.
 
 ### Review verdicts
 
@@ -101,9 +115,9 @@ When a finding does not reproduce, send dispute with id, attempt, commit, review
 
 ### Integration checks
 
-Run `tlv2 integration ID` to see the next action, outstanding objections and remaining corrections. Omit ID to inspect all tasks. After a change, repeat the checks and obtain fresh review. For a retry, reconcile first and check `tlv2 ready`. A blocked task's allowance still applies.
+Run `tlv2 integration ID` to see the next action, outstanding objections and remaining corrections. Omit ID to inspect all tasks. After a change, repeat the checks and any review required by the approved workflow. For a retry, reconcile first and check `tlv2 ready`. A blocked task's allowance still applies.
 
-Before landing, pipe JSON to `tlv2 preflight` with id, attempt, commit, workerRepo, integrationRepo, expectedHead and expectedBranch. Supply trusted absolute local checkout roots and full SHAs. For separate histories add transfer true only after inspecting the mapping. This simulates Git integration in temporary storage. If history or paths cannot be verified, hold the merge. For a copy, squashed result or different final SHA, inspect and independently review the exact destination candidate before landing. Recheck branch, HEAD and cleanliness immediately before acting. A successful simulation never grants permission to publish.
+Before landing, pipe JSON to `tlv2 preflight` with id, attempt, commit, workerRepo, integrationRepo, expectedHead and expectedBranch. Supply trusted absolute local checkout roots and full SHAs. For separate histories add transfer true only after inspecting the mapping. This simulates Git integration in temporary storage. If history or paths cannot be verified, hold the merge. For a copy, squashed result or different final SHA, inspect the exact destination candidate and apply the selected review workflow. Recheck branch, HEAD and cleanliness immediately before acting. A successful simulation never grants permission to publish.
 
 ## Delivery
 
@@ -145,6 +159,6 @@ Read the latest task, review and question together before writing an update. The
 
 ## Local fast-forward
 
-Pipe {id,attempt,commit,workerRepo,integrationRepo,expectedHead,expectedBranch} to `tlv2 landing-request` after successful preflight. Present the exact returned decision to the owner. Only after approval record that standalone approve-landing event unchanged with a fresh key and reason. Immediately pipe the original input plus approvalKey equal to that key to `tlv2 land` from the owning lead. Any intervening revision, changed checkout, stale review or different destination commit requires a fresh check. This path only supports the exact reviewed fast-forward. Transfers require a separate mapped candidate and independent review of its final SHA.
+Pipe {id,attempt,commit,workerRepo,integrationRepo,expectedHead,expectedBranch} to `tlv2 landing-request` after successful preflight. Present the exact returned decision to the owner. Only after approval record that standalone approve-landing event unchanged with a fresh key and reason. Immediately pipe the original input plus approvalKey equal to that key to `tlv2 land` from the owning lead. Any intervening revision, changed checkout, stale review or different destination commit requires a fresh check. This path supports only the exact authorized fast-forward. Transfers require a separate mapped candidate. Verify its final SHA and follow the project's review requirements.
 
 A lost reply permits inspecting the same request with the same key. An unknown result requires manual reconciliation of branch, index, working files and journal before further work. Never repeat a write on uncertainty. Record delivery separately. Installation evidence requires a distinct canonical root and an exact manifest of installed files. A running claim also requires observed reload evidence for the same release.

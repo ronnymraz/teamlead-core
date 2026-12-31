@@ -1,3 +1,4 @@
+import { configuredWorkflow } from "./workflow.mjs";
 import { budgetFields } from "./budget.mjs";
 import { land, landingRequest } from "./landing.mjs";
 import { refreshSupervision, incidentSession, recoveryOptions } from "./supervision.mjs";
@@ -72,6 +73,7 @@ function board(s) {
           " " +
           JSON.stringify(item.target.options ?? {}),
         item.why,
+        ...(item.reviewWorkflow ? ["Review workflow: " + item.reviewWorkflow] : []),
         "Scope: " + item.scope,
         ...(item.writePaths ? ["Write paths: " + item.writePaths.join(", ")] : []),
         "Checks: " + item.checks,
@@ -197,6 +199,7 @@ function run() {
     return sub === "review" ? reviewBrief() : workerBrief();
   }
   const p = project();
+  if (cmd === "workflow") return configuredWorkflow(p.root);
   const verifyBase = (state) => {
     let git;
     return (assignment) => {
@@ -297,7 +300,7 @@ function run() {
     if (cmd === "show") return state ?? { root: p.root, revision: 0 };
     if (cmd === "board") return state ? board(state) : "No team yet.";
     throw Error(
-      "Use sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
+      "Use workflow, sessions, show, board, controls, reconcile, host, cases, brief, triage, ready, integration, preflight, handoff, memory, retention, landing-request, land, select, grok, route, delivery or event",
     );
   }
   const data = JSON.parse(sub ?? stdin());
@@ -360,8 +363,10 @@ function run() {
         assertDispatch(s, e, resources, p);
       }
       if (e.op === "budget") assertBudget(s, e, store.peers);
+      let workflow;
       apply(s, e, {
         catalog,
+        defaultWorkflow: () => (workflow ??= configuredWorkflow(p.root).reviewWorkflow),
         captureDelivery: (input) => captureDelivery({ ...input, primaryRepo: p.root }),
         verifyBase: verifyBase(s),
       });

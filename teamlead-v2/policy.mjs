@@ -128,7 +128,7 @@ export function reservationRoute(catalog, request) {
   check(str(driverKind), "Supply driverKind from the live provider catalog before reserving.");
   return { target, driverKind };
 }
-export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
+export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkflow } = {}) {
   check(str(e.key), "Supply a stable unique event key");
   const seen = s.history.find((h) => h.key === e.key);
   if (seen) {
@@ -174,7 +174,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase } = {}) {
         check(!item.driverKind || item.driverKind === driverKind, "Provider driver changed");
         return { ...item, driverKind };
       });
-      propose(s, { ...e, tasks });
+      propose(s, { ...e, tasks }, defaultWorkflow);
       break;
     }
     case "approve":

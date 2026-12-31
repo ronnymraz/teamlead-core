@@ -39,6 +39,22 @@ Restart provider sessions after installation. In T3 open any project at its Git 
 
 Ask a question or request just a plan to avoid starting workers. Review the proposed settings, scope and limits. Specify provider, effort or exclusions in normal language. To stop say “Halt this work and summarize where we left off.” Pause suspends new assignments. A halt also requests cancellation. Check the board for unresolved work. Only the owner can resume. To leave a final handoff ask to close the session explicitly.
 
+## Choose who reviews your changes
+
+TeamLead follows your project's process by default. Tell the lead how your project works or set a personal default and override it in a specific checkout. For example, use PR reviews across your projects and request a TeamLead reviewer in one repository.
+
+```sh
+git config --global teamlead.reviewWorkflow pull-request
+git config --local teamlead.reviewWorkflow teamlead
+node "$HOME/.agents/skills/teamlead-v2/tl.mjs" workflow
+```
+
+- `project` follows the agreed checks and reviewer choices without adding a TeamLead review.
+- `pull-request` lets you open an authorized PR first. A reviewer such as Devin can then run on the PR. TeamLead leaves merging to the PR workflow.
+- `teamlead` requires an independent review by another provider before integration.
+
+You can override the default for one implementation in the proposal. The approved choice stays with that assignment across restarts. Older approvals keep their original review requirements. A workflow selection grants no permission to publish, merge or install. See [review workflows](teamlead-v2/EVENTS.md#choose-the-review-workflow).
+
 ## Review the team before it starts
 
 The lead proposes a team in chat. Check the starting commit, repositories, task boundaries, order, model choices, effort, reviewer assignments, checks and limits. Ask for changes by task, add or remove an assignment, decline the proposal or approve that specific version. A revision needs a new decision. The lead checks available models against the catalog before dispatch. If an approved model disappears, choose a replacement before work continues.
@@ -55,7 +71,7 @@ Local acceptance lets a reviewer start. To check whether a result is ready to in
 
     node "$HOME/.agents/skills/teamlead-v2/tl.mjs" integration ID
 
-A verified review links a separate provider's review task to the exact commit. An advisory comment cannot clear a rejection. If the result changes, the lead repeats the checks and review. The Git preflight simulates the merge without changing either checkout. It stops on conflicts, changed branches, uncommitted edits or incomplete history. See the [event guide](teamlead-v2/EVENTS.md#independent-review-and-integration) for the inputs and separate delivery check.
+A verified review links a separate provider's review task to the exact commit. An advisory comment cannot clear a rejection. If the result changes, the lead repeats the checks and follows the project's review requirements. The Git preflight simulates the merge without changing either checkout. It stops on conflicts, changed branches, uncommitted edits or incomplete history. See the [event guide](teamlead-v2/EVENTS.md#independent-review-and-integration) for the inputs and separate delivery check.
 
 Before another correction, the lead uses [review priorities](teamlead-v2/EVENTS.md#review-priorities) to decide whether to fix now, defer, investigate or dismiss each concern. New correction requests with named findings must include these judgments, even on older boards. Deferred objections stay visible and continue to prevent integration.
 
@@ -149,6 +165,6 @@ Use a signed-in Cursor provider that advertises Grok Build in T3. Check the curr
 
 Use `controls` for recorded phase and pending runs. Pause stops new scheduling. Halt also requests cancellation. Acknowledgment can arrive before the worker stops. Keep the seat occupied until the native evidence settles. A disconnected linked host must be reconciled at the original primary checkout. There is no independent offline scheduler.
 
-Use the [event guide](teamlead-v2/EVENTS.md) for the one-use launch claim, host registration, and the separately approved local fast-forward. A changed commit needs a fresh review. Landing, installation and runtime reload have distinct evidence. Leave the checkout idle during landing. Git ref and index guards cannot prevent an unrelated program from writing a file concurrently.
+Use the [event guide](teamlead-v2/EVENTS.md) for the one-use launch claim, host registration, and the separately approved local fast-forward. Verify the exact result against the approved workflow. Landing, installation and runtime reload have distinct evidence. Leave the checkout idle during landing. Git ref and index guards cannot prevent an unrelated program from writing a file concurrently.
 
 Use a scoped memory brief to find prior failures and controls. A repeated defect, avoidable intervention or safety issue needs an executable regression and evidence of the fix. Keep exceptions open. See [behavioral checks](evals/behavior/README.md) for paired trials and [endurance checks](endurance/README.md) for recovery exercises. The optional session summary contains only identity, revision, capture time and counts. Private incident details remain in project memory. Review sensitive material before recording it. Filtering is best effort.

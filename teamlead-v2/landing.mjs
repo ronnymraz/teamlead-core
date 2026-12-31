@@ -11,6 +11,7 @@ import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check, safe } from "./files.mjs";
 import { git, inspect, integrationStatus, preflight, root } from "./integration.mjs";
+import { workflowOf } from "./workflow.mjs";
 import { validateWritePaths } from "./proposal.mjs";
 
 const text = (s) => typeof s === "string" && s.trim().length > 0;
@@ -72,15 +73,18 @@ export function landingRequest(board, input) {
     text(attempt) &&
       attempt === status.attempt &&
       commit === status.commit &&
-      text(status.check) &&
-      text(status.review),
+      text(status.check),
     "Stale landing evidence",
   );
   const worker = board.tasks.find((task) => task.id === id);
-  const verdict = worker.reviews.find((e) => e.key === status.review);
-  const reviewer = board.tasks.find((t) => t.attempts.at(-1)?.key === verdict.reviewerAttempt);
   const assignment = approvedTask(board, worker);
-  approvedTask(board, reviewer);
+  const workflow = workflowOf(assignment);
+  check(workflow !== "pull-request", "Use the approved pull request workflow instead of local landing");
+  if (status.review) {
+    const verdict = worker.reviews.find((e) => e.key === status.review);
+    const reviewer = board.tasks.find((t) => t.attempts.at(-1)?.key === verdict.reviewerAttempt);
+    approvedTask(board, reviewer);
+  } else check(workflow === "project", "Stale landing evidence");
   validateWritePaths(assignment.writePaths);
   check(
     sha(assignment.base) &&
@@ -106,6 +110,7 @@ export function landingRequest(board, input) {
     base: assignment.base,
     check: status.check,
     review: status.review,
+    ...(assignment.reviewWorkflow && { reviewWorkflow: workflow }),
     workerRepo,
     integrationRepo,
     expectedHead,
