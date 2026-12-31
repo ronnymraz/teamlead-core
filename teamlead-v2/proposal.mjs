@@ -383,13 +383,51 @@ export function approvedAssignments(s) {
   return approved;
 }
 
+// A change can overwrite the result on the same attempt. Its earlier
+// acceptance must still fall between the pinned and current revisions.
+export function reviewResultLineage(worker, commit, revision) {
+  const result = worker?.attempts.at(-1);
+  if (worker?.state !== "accepted" || worker.assignment.role !== "implementation" ||
+      worker.stale || worker.hold || result?.state !== "completed" ||
+      result.commit !== worker.commit || result.identityMismatch ||
+      !Number.isSafeInteger(revision) || !Number.isSafeInteger(result.resultRev) ||
+      !worker.decisions.some((d) => d.attempt === result.key && d.commit === worker.commit &&
+        d.rev > result.resultRev)) return;
+  if (result.resultRev === revision && worker.commit === commit) return "unchanged";
+  if (result.resultRev > revision && worker.decisions.some((d) =>
+    d.commit === commit && d.rev > revision && d.rev < result.resultRev)) return "superseding";
+}
+
+export function interruptedReviewers(s, original) {
+  return s.tasks.filter((t) => t.id === original || t.replaces?.original === original)
+    .flatMap((t) => t.attempts.filter((v) => v.interruption));
+}
+
+function authorizeReplacement(s, t, approved) {
+  const { id, attempt, key, commit, resultRev, original } = t.replaces;
+  const prior = s.tasks.find((v) => v.id === id)?.attempts.at(-1);
+  const worker = s.tasks.find((v) => v.id === t.deps[0]);
+  check(prior?.interruption && prior.key === attempt && prior.reassigned === key &&
+    reviewResultLineage(worker, commit, resultRev ?? prior.reviewedResult),
+    "Replacement review evidence changed.");
+  const author = approvedTask(s, worker);
+  const judge = approved.find((a) => a.role === "evaluation" && a.deps[0] === t.id);
+  const pair = [t.assignment, judge];
+  check(distinctProviders(author, ...pair) && judge.host === t.assignment.host &&
+    pair.every(({ target }) => !s.exclude?.providers?.includes(target.providerInstanceId) &&
+      !s.exclude?.models?.includes(target.model)) &&
+    interruptedReviewers(s, original).every((v) => distinctProviders(v, ...pair)),
+    "Verify the approved independent replacement pair.");
+}
+
 export function authorizeReservation(s, e) {
   check(s.phase === "open", "Cannot dispatch while suspended");
   const p = s.proposal;
   check(p?.status === "approved" && e.proposal === p.key, "Need exact approved proposal");
   if (s.budget) check(e.session === s.history[0].at, "Confirm the approved limits session");
   const t = s.tasks.find((t) => t.id === e.id);
-  const a = approvedAssignments(s).find((item) => item.id === e.id);
+  const approved = approvedAssignments(s);
+  const a = approved.find((item) => item.id === e.id);
   check(a && same(t?.assignment, a), "Task outside approved proposal");
   check(!a.leadIntegration, "Record the verified lead integration with integration-result. Do not delegate it.");
   check(
@@ -406,13 +444,7 @@ export function authorizeReservation(s, e) {
   const last = t.attempts.at(-1);
   check(!last?.interruption, last?.reassigned ? "Review already reassigned." :
     "Use reassign-review for this confirmed provider interruption.");
-  if (t.replaces && !t.attempts.some((v) => v.launch)) {
-    const prior = s.tasks.find((v) => v.id === t.replaces.id)?.attempts.at(-1);
-    const worker = s.tasks.find((v) => v.id === t.deps[0]);
-    check(prior?.key === t.replaces.attempt && prior.reassigned === t.replaces.key &&
-      worker?.commit === t.replaces.commit && worker.attempts.at(-1)?.resultRev === (t.replaces.resultRev ?? prior.reviewedResult),
-      "Replacement review evidence changed.");
-  }
+  if (t.replaces && !t.attempts.some((v) => v.launch)) authorizeReplacement(s, t, approved);
   if (!last) {
     check(e.attempt === undefined && unstarted(t), "Unexpected prior attempt");
     return;

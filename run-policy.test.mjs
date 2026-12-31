@@ -93,7 +93,11 @@ function fixture(t, initial = {}) {
       native: { taskId: attempt + "t", childThreadId: attempt + "c", childRunId: attempt + "r",
         status, workState: "result_available", hasPendingChildRuns: false }, ...data }, refusal);
   }
-  const run = (id, commit, result, extra) => { reserve(id, extra); launch(id); return finish(id, commit, result); };
+  const run = (id, commit, result, extra) => {
+    reserve(id, extra);
+    launch(id, { capacity: extra?.capacity });
+    return finish(id, commit, result);
+  };
   const exact = () => ({ id: "W", attempt: last("W").key, commit: get("W").commit });
   function accept() {
     send("check", { ...exact(), pass: true, proof: "export passed" });
@@ -113,12 +117,12 @@ function fixture(t, initial = {}) {
     assert.equal(get(reader).evaluation.status, "complete", get(reader).evaluation.reason);
     return review;
   }
-  function judge(id, data, evaluator = "E") {
+  function judge(id, data, evaluator = "E", extra) {
     if (get(id).continuation?.status !== "pending")
       send("queue-continuation", { id, attempt: last(id).key });
     const { taskId, attempt, commit, evidenceDigest } = get(id).continuation;
     run(evaluator, commit ?? base, JSON.stringify({ taskId, attempt, commit, evidenceDigest,
-      proof: "tested a different fixture", reason: "trace identifies a new path", ...data }));
+      proof: "tested a different fixture", reason: "trace identifies a new path", ...data }), extra);
     return get(id).continuation;
   }
   const ready = () => call(["ready"]).ready;
@@ -673,18 +677,115 @@ for (const scenario of ["amend while running", "amend after interruption", "corr
     assert.equal(f.call(["integration", "W"]).ready, true);
   });
 
-test("rotation rejects a stale worker pin independently of the result revision and approval", (t) => {
-  const f = fixture(t);
-  f.approve(); f.run("W", f.base); f.accept();
+function interruptedReview(f) {
+  f.approve(f.team, { unattended: true }); f.run("W", f.base); f.accept();
   f.reserve("R"); f.launch("R"); f.finish("R", null, null, "failed", { interruption: outage });
   f.judge("R", { decision: "redirect", direction: "use an independent provider" });
+  return f.call(["rotation-request"], { id: "R", catalog });
+}
+
+function rotate(f) {
+  const request = interruptedReview(f);
+  f.send(request.op, request);
+  return request.assignments;
+}
+
+for (const reserved of [false, true])
+  test("rotation follows a correction before launch - " + (reserved ? "released reservation" : "planned"), (t) => {
+    const f = fixture(t);
+    const [r, e] = rotate(f);
+    const prior = f.last("R");
+    const replaces = f.get(r.id).replaces;
+    if (reserved) f.reserve(r.id);
+    f.send("check", { ...f.exact(), pass: false, proof: "late regression" });
+    f.judge("W", { decision: "redirect", direction: "read both rows" }, e.id, { capacity: clearCapacity(catalog) });
+    const commit = "b".repeat(40);
+    f.send("change", { ...f.exact(), commit, correction: fix(f.base, []) });
+    if (!reserved) f.reserve(r.id, {}, /Replacement review evidence changed/);
+    f.accept();
+    if (reserved) {
+      f.launch(r.id, {}, /Stale or claimed reservation/);
+      const old = f.last(r.id);
+      assert.equal(old.launch, undefined);
+      f.send("observe", { id: r.id, attempt: old.key, state: "cancelled", reason: "unused stale reservation" });
+    }
+    f.call(["startup"]);
+    assert.deepEqual(f.ready(), [r.id]);
+    f.review([], {}, r.id, e.id);
+    assert.equal(f.get(r.id).pins.W, commit);
+    assert.equal(f.last(r.id).reviewedResult, f.last("W").resultRev);
+    assert.equal(f.get(r.id).attempts.length, reserved ? 2 : 1);
+    assert.deepEqual(f.last("R"), prior);
+    assert.deepEqual(f.get(r.id).replaces, replaces);
+    assert.equal(f.call(["integration", "W"]).ready, true);
+  });
+
+test("rotation requires a new reservation even when the corrected SHA returns to the original", (t) => {
+  const f = fixture(t);
+  const [r, e] = rotate(f);
+  f.reserve(r.id);
+  for (const commit of ["b".repeat(40), f.base]) {
+    f.send("change", { ...f.exact(), commit });
+    f.accept();
+  }
+  assert.equal(f.get(r.id).pins.W, f.exact().commit);
+  assert.notEqual(f.last(r.id).reviewedResult, f.last("W").resultRev);
+  f.launch(r.id, {}, /Replacement review evidence changed/);
+  f.send("observe", { id: r.id, attempt: f.last(r.id).key, state: "cancelled", reason: "unused" });
+  f.review([], {}, r.id, e.id);
+  assert.equal(f.last(r.id).reviewedResult, f.last("W").resultRev);
+  assert.equal(f.call(["integration", "W"]).ready, true);
+});
+
+test("rotation cannot reserve a released replacement for an omitted worker or excluded provider", (t) => {
+  const f = fixture(t);
+  const [r, e] = rotate(f);
+  f.reserve(r.id);
+  f.send("observe", { id: r.id, attempt: f.last(r.id).key, state: "cancelled", reason: "unused" });
+  f.send("propose", { tasks: [f.team[0], r, e], exclude: { providers: [r.target.providerInstanceId] } }, /excluded/);
+  f.approve([r, e]);
+  assert.ok(!f.ready().includes(r.id));
+  f.reserve(r.id, {}, /approved assignment/);
+  f.approve([f.team[0], r, f.spec("E2", "evaluation", "reviewer", [r.id])]);
+  f.reserve(r.id, {}, /independent replacement pair/);
+  f.approve([f.team[0], r, e]);
+  assert.deepEqual(f.ready(), [r.id]);
+});
+
+test("rotation rejects a stale worker pin and an unapproved interrupted attempt independently", (t) => {
+  const f = fixture(t);
+  assert.equal(interruptedReview(f).commit, f.base);
   const request = (error) => f.call(["rotation-request"], { id: "R", catalog }, error);
-  assert.equal(request().commit, f.base);
   const path = join(f.repo, ".teamlead/v2/board.json");
   const board = f.show();
-  board.tasks.find((v) => v.id === "R").pins.W = "c".repeat(40);
+  const reviewer = board.tasks.find((v) => v.id === "R");
+  reviewer.pins.W = "c".repeat(40);
   fs.writeFileSync(path, JSON.stringify(board));
   request(/No eligible/);
+  reviewer.pins.W = f.base;
+  reviewer.attempts.at(-1).base = "c".repeat(40);
+  fs.writeFileSync(path, JSON.stringify(board));
+  request(/No eligible/);
+});
+
+test("rotation rejects a replacement with no matching historical acceptance", (t) => {
+  const f = fixture(t);
+  const [r] = rotate(f);
+  assert.deepEqual(f.ready(), [r.id]);
+  const board = f.show();
+  const original = JSON.stringify(board);
+  board.tasks.find((v) => v.id === r.id).replaces.commit = "c".repeat(40);
+  const path = join(f.repo, ".teamlead/v2/board.json");
+  fs.writeFileSync(path, JSON.stringify(board));
+  f.reserve(r.id, {}, /Replacement review evidence changed/);
+  fs.writeFileSync(path, original);
+  f.send("change", { ...f.exact(), commit: "b".repeat(40) });
+  f.accept();
+  assert.deepEqual(f.ready(), [r.id]);
+  const corrected = f.show();
+  corrected.tasks.find((v) => v.id === "W").decisions.shift();
+  fs.writeFileSync(path, JSON.stringify(corrected));
+  f.reserve(r.id, {}, /Replacement review evidence changed/);
 });
 
 function release(f, refusal) {

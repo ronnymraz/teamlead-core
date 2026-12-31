@@ -99,7 +99,9 @@ On a confirmed provider refusal, safety flag, outage or provider error without a
 
 Complete the automatically queued third-provider progress decision first. For a busy evaluator wait for reconciliation, then queue-continuation. On continue or in-scope redirect run `tlv2 rotation-request` with {id,catalog,capacity} and send its exact reassign-review event standalone with fresh key, live catalog and capacity. Use ready and normal one-use claims for the new reviewer and independent evaluator. No separate owner gate for this replacement. Honor exclusions, limits and controls. Escalate exhausted routes. After restart reconcile by original attempt before taking another action.
 
-An unrelated amendment can retain the exact worker, reviewer and evaluator. Request rotation again against that approval. If a newer worker result has passed checks and been accepted, request a fresh pair for that result. Discard earlier requests even when the SHA repeats. The original interruption and its progress decision remain attached to the failed attempt. Never reuse a verdict on the new result.
+Before reassignment, discard earlier requests after an amendment or a new accepted result, even when the SHA repeats. Request a fresh pair against the current approval. The original interruption and its progress decision remain attached to the failed attempt.
+
+After reassignment, retain the worker and replacement pair in any amendment. If the worker corrects the result before the replacement launches, wait for checks and acceptance. Release any confirmed unused stale reservation with `observe` state `cancelled`, then reserve the replacement against the current result. Never reuse a launch claim or verdict on a new result.
 
 Rotation needs at least four distinct provider identities overall. The author and every interrupted reviewer are excluded from both new roles. Two other eligible providers must be available for the replacement review and its independent evaluation. Aliases do not count. Wait for temporary capacity to return, refresh the catalog and escalate if no eligible route remains.
 

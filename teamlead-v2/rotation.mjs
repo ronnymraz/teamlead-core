@@ -2,7 +2,9 @@ import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check } from "./files.mjs";
 import { selectModel } from "./selection.mjs";
 import { reviewIdentity } from "./grok.mjs";
-import { approvedAssignments, approvedTask, distinctProviders, verifySettings } from "./proposal.mjs";
+import {
+  approvedAssignments, approvedTask, distinctProviders, interruptedReviewers, reviewResultLineage, verifySettings,
+} from "./proposal.mjs";
 import { continuationGate, consumeContinuationDecision, queueContinuationEvaluation } from "./evaluation.mjs";
 import { stated } from "./review-policy.mjs";
 import { protocol } from "./protocol.mjs";
@@ -47,23 +49,16 @@ export function rotationContext(s, r) {
   const worker = s.tasks.find((t) => t.id === r.deps[0]);
   const evaluator = s.tasks.find((t) => t.assignment.role === "evaluation" && t.deps[0] === r.id &&
     approvedAssignments(s).some((v) => same(v, t.assignment)));
-  if (!evaluator || r.assignment.host !== evaluator.assignment.host || worker?.state !== "accepted" ||
-      worker.assignment.role !== "implementation" || worker.stale || worker.hold ||
+  const lineage = reviewResultLineage(worker, r.pins[r.deps[0]], a.reviewedResult);
+  if (!lineage || !evaluator || r.assignment.host !== evaluator.assignment.host ||
       [...worker.reviews, ...(worker.clarifications ?? [])].some((v) => v.reviewerAttempt === a.key) ||
       !distinctProviders(worker.assignment, r.assignment, evaluator.assignment)) return;
   try {
     approvedTask(s, r);
     approvedTask(s, worker);
   } catch { return; }
-  const result = last(worker);
-  if (result?.state !== "completed" || result.commit !== worker.commit || result.identityMismatch ||
-      !Number.isSafeInteger(a.reviewedResult) || !Number.isSafeInteger(result.resultRev) ||
-      !worker.decisions.some((d) => d.attempt === result.key && d.commit === worker.commit &&
-        d.rev > result.resultRev)) return;
-  const unchanged = worker.commit === r.pins[worker.id] && result.resultRev === a.reviewedResult && !r.stale;
-  const superseding = result.resultRev > a.reviewedResult &&
-    worker.decisions.some((d) => d.commit === r.pins[worker.id] && d.rev > a.reviewedResult && d.rev < result.resultRev);
-  if (unchanged || superseding) return { worker, evaluator, superseding };
+  if (lineage === "unchanged" && r.stale) return;
+  return { worker, evaluator, superseding: lineage === "superseding" };
 }
 
 export function rotationGuidance(context) {
@@ -85,8 +80,7 @@ export function rotationRequest(s, { id, catalog, capacity }) {
   const blocked = continuationGate(s, r);
   check(!blocked, blocked);
   const original = r.replaces?.original ?? id;
-  const interrupted = s.tasks.filter((t) => t.id === original || t.replaces?.original === original)
-    .flatMap((t) => t.attempts.filter((v) => v.interruption));
+  const interrupted = interruptedReviewers(s, original);
   const tried = interrupted.map((v) => reviewIdentity(v.driverKind));
   const exclude = { ...s.exclude, providers: [...(s.exclude?.providers ?? []),
     ...interrupted.map((v) => v.target.providerInstanceId),
