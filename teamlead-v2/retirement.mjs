@@ -329,7 +329,16 @@ export function retirement(
       key === approvalKey &&
         text(reason) &&
         approved.rev === board.history.indexOf(record) &&
-        same(approved, retirementRequest({ ...board, revision: approved.rev }, input)),
+        approved.op === "approve-retirement" &&
+        approved.environment === board.environment &&
+        approved.project === board.project &&
+        approved.lead === board.lead &&
+        approved.session === sessionOf(board) &&
+        approved.id === id &&
+        approved.attempt === attempt &&
+        approved.commit === commit &&
+        approved.childThreadId === task.attempts.find((a) => a.key === attempt)?.childThreadId &&
+        same(approved.checkouts, checkouts),
       "Retirement differs from approval",
     );
     check(checkouts[0].primary === project.root, "Different primary project");
@@ -370,12 +379,19 @@ export function retirement(
           claim.attempt === attempt &&
           claim.commit === commit &&
           claim.approvalKey === approvalKey &&
+          ["pending", "removed", "retained"].includes(claim.status) &&
           Array.isArray(claim.identities) &&
           claim.identities.length === checkouts.length,
         "Conflicting retirement claim",
       );
       return report(prior, claim);
     }
+    // Only a new settlement depends on live eligibility. A recorded claim is
+    // observation-only and stays bound to its original approval and exact refs.
+    check(
+      same(approved, retirementRequest({ ...board, revision: approved.rev }, input)),
+      "Retirement differs from approval",
+    );
     check(
       auth.status === "authorized" && board.history.at(-1) === record,
       "Renew approval after board changes",

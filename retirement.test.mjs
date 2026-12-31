@@ -419,3 +419,26 @@ test("an unlisted repository or a changed primary before settlement still vetoes
   assert.equal(run({ preview: false }).status, "retained");
   assert.deepEqual(journals(), []);
 });
+
+test("later delivery evidence cannot strand a claimed removal or authorize a second settlement", (t) => {
+  const { run, checkouts, project, input } = fixture(t);
+  const [checkout] = checkouts;
+  assert.equal(run({ preview: false }).action.action, "settle");
+  const store = writer(project.root, selectBoard(project.root, "owner"), {});
+  const board = store.state;
+  const { id, attempt, commit } = input;
+  apply(board, {
+    environment: board.environment, project: board.project, lead: board.lead,
+    session: board.history[0].at, rev: board.revision, key: "new-capture", op: "delivery",
+    id, attempt, commit, workerRepo: checkout.worker, integrationRepo: checkout.primary,
+  }, { captureDelivery });
+  store.save(board, "test");
+  const verify = (patch) => run({ preview: false }, patch);
+  assert.equal(verify().status, "pending");
+  assert.equal(verify().action, undefined);
+  cleanup(checkout);
+  assert.equal(verify({ checkouts: [{ ...checkout, branch: "different" }] }).status, "retained");
+  assert.equal(verify({ approvalKey: "other" }).status, "retained");
+  assert.equal(verify().status, "removed");
+  assert.equal(verify().action, undefined);
+});
