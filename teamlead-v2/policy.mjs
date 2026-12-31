@@ -122,7 +122,7 @@ export function start(e) {
 }
 // Every start or change on a blocked result uses one correction, including one whose worker
 // later reports that nothing reproduced. A retry after a failed launch keeps its correction.
-function charge(s, t, e, attempt) {
+function charge(s, t, e, attempt, released) {
   const gate = evaluationGate(s, t);
   check(!gate, gate);
   check(!t.evaluation || t.evaluation.status === "complete", "Finish the queued evaluation first.");
@@ -133,8 +133,13 @@ function charge(s, t, e, attempt) {
   const consume = () => {
     if (!needsDecision) return;
     const plan = continuationPlan(s, t);
-    if (plan?.direction) check((e.op === "reserve" ? e.strategy : e.correction?.remedy) === plan.direction,
+    if (plan?.direction) check([e.strategy, e.correction?.remedy].some((v) => str(v) && plain(v) === plain(plan.direction)),
       "Use the exact evaluated strategy or remedy. Re-evaluate a different direction.");
+    // A strategy can describe reproduction while the remedy holds the
+    // evaluated direction. Do not let a release substitute either field.
+    if (released && released.retry.evidenceDigest === plan?.evidenceDigest)
+      check(e.strategy === released.strategy && e.correction?.remedy === released.retry.remedy,
+        "Reuse the exact evaluated strategy and remedy or obtain a fresh decision.");
     consumeContinuationDecision(s, t, e.key);
   };
   if (needsDecision) {
@@ -163,12 +168,13 @@ function charge(s, t, e, attempt) {
 // Retain only the fields needed to undo a confirmed unused hold.
 function reserveCharge(s, t, e) {
   const subject = retrySubject(t);
-  const retry = protocol(s) && attemptEvidence(s, subject).needed
-    ? { state: subject.state, corrections: t.corrections, carry: t.carry } : undefined;
+  const evidence = protocol(s) && attemptEvidence(s, subject);
+  const retry = evidence.needed ? { state: subject.state, corrections: t.corrections, carry: t.carry,
+    evidenceDigest: evidence.evidenceDigest, remedy: e.correction?.remedy } : undefined;
   if (subject === t) charge(s, t, e, e.key);
   else {
     const board = { ...s, tasks: s.tasks.map((other) => other === t ? subject : other) };
-    charge(board, subject, e, e.key);
+    charge(board, subject, e, e.key, current(t));
     t.corrections = subject.corrections;
     t.remedies = subject.remedies;
     t.carry = subject.carry;

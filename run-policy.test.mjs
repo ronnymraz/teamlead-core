@@ -725,12 +725,13 @@ test("unused correction retains full obligations and charges exactly once at the
   const f = fixture(t, { limit: 1 });
   f.approve(); f.run("W", f.base); f.accept();
   f.review([priority("rows")], { decision: "continue", nextStrategy: "read both rows", reason: "confirmed" });
-  const retry = { strategy: "read both rows", correction: fix(f.base, ["rows"]) };
+  const retry = { strategy: "reproduce the missing row", correction: fix(f.base, ["rows"]) };
   f.reserve("W", retry); release(f);
   assert.deepEqual(f.ready(), ["W"]);
   f.reserve("W", { strategy: retry.strategy }, /Supply correction/);
   f.reserve("W", { ...retry, correction: fix(f.base, []) }, /correction.findings/);
   f.reserve("W", { ...retry, strategy: "rewrite index" }, /exact evaluated/);
+  f.reserve("W", { strategy: "read both rows", correction: fix(f.base, ["rows"], "rewrite index") }, /exact evaluated/);
   f.reserve("W", { strategy: "rewrite index", correction: fix(f.base, ["rows"], "rewrite index") }, /exact evaluated/);
   f.run("W", "b".repeat(40), "corrected", retry);
   const w = f.get("W");
