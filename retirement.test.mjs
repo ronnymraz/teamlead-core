@@ -371,3 +371,47 @@ test("the CLI records why an unsafe checkout was retained without issuing settle
   assert.equal(saved.status, "retained");
   assert.equal(saved.reason, result.reason);
 });
+
+test("retirement observes the approved ancestry after later landings and local edits", (t) => {
+  const { run, checkouts } = fixture(t);
+  const [c] = checkouts;
+  assert.equal(run({ preview: false }).action.action, "settle");
+  writeFileSync(join(c.primary, "later"), "new work");
+  git(c.primary, ["add", "--", "later"]);
+  git(c.primary, ["-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "later"]);
+  writeFileSync(join(c.primary, "later"), "unsaved");
+  const pending = run({ preview: false });
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.action, undefined);
+  cleanup(c);
+  assert.equal(run({ preview: false }).status, "removed");
+  const tree = git(c.primary, ["rev-parse", "HEAD^{tree}"]);
+  const unrelated = git(c.primary, ["-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit-tree", tree, "-m", "unrelated"]);
+  git(c.primary, ["update-ref", "refs/heads/main", unrelated]);
+  assert.equal(run({ preview: false }).status, "retained");
+});
+
+test("a sibling registered with this repository never joins a single checkout's claim", (t) => {
+  const { run, checkouts } = fixture(t);
+  const [c] = checkouts;
+  const other = join(c.worker, "../other");
+  git(c.primary, ["worktree", "add", "-qb", "other", other]);
+  writeFileSync(join(other, "code"), "unsaved");
+  assert.equal(run().status, "ready");
+  assert.equal(run({ preview: false }).action.action, "settle");
+  cleanup(c);
+  assert.equal(run({ preview: false }).status, "removed");
+  assert.ok(existsSync(join(other, "code")));
+});
+
+test("an unlisted repository or a changed primary before settlement still vetoes the claim", (t) => {
+  const { run, checkouts, journals } = fixture(t);
+  const [c] = checkouts;
+  const extra = join(c.worker, "../other");
+  git(c.primary, ["init", "--template=", "-qb", "main", extra]);
+  assert.match(run({ preview: false }).reason, /Unlisted/);
+  rmSync(extra, { recursive: true });
+  writeFileSync(join(c.primary, "code"), "unsaved");
+  assert.equal(run({ preview: false }).status, "retained");
+  assert.deepEqual(journals(), []);
+});

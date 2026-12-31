@@ -58,12 +58,14 @@ function worktrees(primary) {
 function directRef(primary, branch, head) {
   const ref = "refs/heads/" + branch;
   git(primary, ["check-ref-format", ref]);
+  const tip = git(primary, ["show-ref", "--verify", "--hash", ref]);
   check(
     git(primary, ["symbolic-ref", "-q", ref], { allowOne: true }) === null &&
-      git(primary, ["show-ref", "--verify", "--hash", ref]) === head &&
+      sha(tip) && (head === undefined || tip === head) &&
       !stat(git(primary, ["rev-parse", "--path-format=absolute", "--git-path", ref + ".lock"])),
     "Branch moved, locked or indirect",
   );
+  return tip;
 }
 
 // Git status alone can miss ignored files, empty directories and stat-cache hits.
@@ -117,7 +119,7 @@ function pristine(worker, head) {
   check(!files.size, "Missing tracked files");
 }
 
-function observe({ primary, worker, branch, head, finalBranch, finalHead }) {
+function observe({ primary, worker, branch, head, finalBranch, finalHead }, afterClaim) {
   check(root(primary) === primary, "Primary path changed");
   const common = join(primary, ".git");
   check(
@@ -128,8 +130,17 @@ function observe({ primary, worker, branch, head, finalBranch, finalHead }) {
       !stat(join(common, "config.lock")),
     "Need the original primary checkout and independent object store",
   );
-  inspect(primary, finalHead, finalBranch);
-  directRef(primary, finalBranch, finalHead);
+  // The claim authorizes settlement at one exact clean checkout. Later verification
+  // observes refs only. Unrelated edits or subsequent landings must not mask removal.
+  if (!afterClaim) inspect(primary, finalHead, finalBranch);
+  const tip = directRef(primary, finalBranch, afterClaim ? undefined : finalHead);
+  if (afterClaim) {
+    check(
+      git(primary, ["rev-parse", "--is-shallow-repository"]) === "false" &&
+        git(primary, ["merge-base", "--is-ancestor", finalHead, tip], { allowOne: true }) !== null,
+      "Final branch no longer contains the approved integration",
+    );
+  }
   directRef(primary, branch, head);
   check(
     git(primary, ["merge-base", "--is-ancestor", head, finalHead], { allowOne: true }) !== null,
@@ -185,18 +196,29 @@ function observe({ primary, worker, branch, head, finalBranch, finalHead }) {
 
 // Absence is positive evidence only if both the path and registration disappeared,
 // and the original branch and pinned integration remain intact in each primary.
-export function inspectWorkspace(checkouts) {
+export function inspectWorkspace(checkouts, { afterClaim = false } = {}) {
   validateCheckouts(checkouts);
   const parent = dirname(checkouts[0].worker);
   if (stat(parent)) {
     check(realpathSync(parent) === parent, "Workspace path changed");
     const names = new Set(checkouts.map((c) => basename(c.worker)));
+    // A single-repository thread shares its parent with other worktrees.
+    // Ignore only exact sibling directories registered in the same repository.
+    // Paired task folders and unregistered paths still require a full inventory.
+    const siblings = new Set();
+    if (checkouts.length === 1) {
+      for (const row of worktrees(checkouts[0].primary).slice(1))
+        if (dirname(row.path) === parent) siblings.add(row.path);
+    }
     check(
-      readdirSync(parent).every((name) => names.has(name)),
+      readdirSync(parent, { withFileTypes: true }).every(
+        (entry) => names.has(entry.name) ||
+          (entry.isDirectory() && siblings.has(join(parent, entry.name))),
+      ),
       "Unlisted workspace member",
     );
   }
-  const identities = checkouts.map(observe);
+  const identities = checkouts.map((item) => observe(item, afterClaim));
   check(
     identities.every(Boolean) || identities.every((v) => v === null),
     "Partially removed workspace",
