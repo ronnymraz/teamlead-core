@@ -508,7 +508,37 @@ export function inspect(repo, expected, branch) {
     );
 }
 
-function simulate(worker, destination, base, commit, head, transfer, member) {
+// Verify a linear rewrite one commit at a time. A matching final tree alone
+// cannot rule out extra commits, reordered changes, or an intermediate revert.
+function verifyReplay(repo, alternatives, base, source, parent, tip) {
+  const range = (from, to) => {
+    const log = git(repo, ["rev-list", "--reverse", "--parents", from + ".." + to], { alternatives });
+    check(log, "Empty rebase range");
+    let previous = from;
+    const steps = log.split("\n").map((line) => {
+      const [commit, before, ...extra] = line.split(" ");
+      check(before === previous && !extra.length, "Need a linear rebase from the pinned parent");
+      previous = commit;
+      return { commit, before };
+    });
+    check(previous === to, "Rebase tip changed");
+    return steps;
+  };
+  const expected = range(base, source);
+  const actual = range(parent, tip);
+  check(expected.length === actual.length, "Rebase length changed");
+  for (const [i, step] of expected.entries()) {
+    const next = actual[i];
+    const tree = git(repo, [
+      "merge-tree", "--write-tree", "--no-messages", "--merge-base=" + step.before,
+      next.before, step.commit,
+    ], { alternatives, allowOne: true });
+    check(sha(tree) && tree === git(repo, ["rev-parse", next.commit + "^{tree}"], { alternatives }),
+      "Rebased commit differs from the approved change");
+  }
+}
+
+function simulate(worker, destination, base, commit, head, transfer, member, rebaseTip) {
   // Merge-tree writes objects and can run merge drivers. Give it a fresh repository
   // with only read access through alternates and no checkout configuration.
   const objects = [
@@ -547,6 +577,10 @@ function simulate(worker, destination, base, commit, head, transfer, member) {
     }
     if (ancestor(commit, head)) return { mode: "contained" };
     const shared = ancestor(base, head);
+    if (rebaseTip) {
+      check(shared, "Rebase requires a shared base");
+      verifyReplay(temp, alternatives, base, commit, head, rebaseTip);
+    }
     check(
       shared || transfer === true,
       "Destination does not contain the assigned base. Verify a separate transfer explicitly.",
@@ -577,11 +611,12 @@ function simulate(worker, destination, base, commit, head, transfer, member) {
   }
 }
 
-// A single-parent copy can be checked against the independently simulated tree.
+// Compare a copy or verified linear replay with the independently simulated tree.
 // This neither proves ancestry nor approves the different destination commit.
 export function verifyTransfer(worker, integration, { base, expectedHead, kind = "transfer" }, groupHead) {
-  check(groupHead === undefined || (kind === "squash" && sha(groupHead)), "Invalid group head");
-  check(["transfer", "squash"].includes(kind), "Unknown transfer kind");
+  const rebase = kind === "rebase";
+  check(groupHead === undefined || ((kind === "squash" || rebase) && sha(groupHead)), "Invalid group head");
+  check(["transfer", "squash", "rebase"].includes(kind), "Unknown transfer kind");
   check(
     worker && worker.repo !== integration.repo && sha(worker.commit) && sha(integration.commit),
     "Supply a separate worker checkout",
@@ -590,19 +625,19 @@ export function verifyTransfer(worker, integration, { base, expectedHead, kind =
   for (const { repo } of [worker, integration])
     check(git(repo, ["rev-parse", "--is-shallow-repository"]) === "false", "Need complete history");
   const { repo, commit } = integration;
-  check(
+  if (!rebase) check(
     git(repo, ["rev-list", "--parents", "-n", "1", commit]) === commit + " " + expectedHead,
     "Transfer parent changed",
   );
   const { mode, tree } = simulate(
     worker.repo, repo, base, groupHead ?? worker.commit, expectedHead, true,
-    groupHead ? worker.commit : undefined,
+    groupHead ? worker.commit : undefined, rebase ? commit : undefined,
   );
-  if (kind === "squash") {
+  if (kind === "squash" || rebase) {
     check(
       mode === "merge" && integration.commit !== worker.commit &&
         tree !== git(repo, ["rev-parse", expectedHead + "^{tree}"]),
-      "Need a distinct squash of a change with shared history",
+      "Need a distinct squash or rebase of a change with shared history",
     );
   } else check(mode === "transfer", "Need separate transfer history");
   const actualTree = git(repo, ["rev-parse", commit + "^{tree}"]);

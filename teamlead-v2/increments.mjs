@@ -52,9 +52,9 @@ function destination(t, evidence) {
 
 // Trust only a previously observed PR head for this exact group of results.
 // Caller-supplied transfer metadata cannot select a different aggregate.
-export function squashGroupHead(board, task) {
+export function deliveryGroupHead(board, task) {
   const pr = task.increment?.pr;
-  if (!task.assignment.deliveryGroup || pr?.status !== "pr-open") return;
+  if (!task.assignment.deliveryGroup || !["pr-open", "merged"].includes(pr?.status)) return;
   const group = units(board).find((members) => members.includes(task));
   if (group?.length > 1 && same(group.map(binding), pr.members) &&
       group.every((member) => same(member.increment?.pr, pr))) return pr.prHead;

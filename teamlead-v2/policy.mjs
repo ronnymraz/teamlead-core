@@ -30,7 +30,7 @@ import {
   validateVerdict,
 } from "./review-policy.mjs";
 import { propose, decideProposal, authorizeReservation } from "./proposal.mjs";
-import { applyIncrement, squashGroupHead } from "./increments.mjs";
+import { applyIncrement, deliveryGroupHead } from "./increments.mjs";
 import { approveRetirement } from "./retirement.mjs";
 import { validateLandingApproval } from "./landing.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -508,7 +508,8 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         destinationBranch: e.destinationBranch,
         assignedBase: a.base,
         transfer: e.transfer,
-        groupHead: e.transfer?.kind === "squash" ? squashGroupHead(s, t) : undefined,
+        groupHead: ["squash", "rebase"].includes(e.transfer?.kind)
+          ? deliveryGroupHead(s, t) : undefined,
         installation: e.installation,
         runtime: e.runtime,
       });
