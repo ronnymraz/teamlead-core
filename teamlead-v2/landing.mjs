@@ -11,49 +11,12 @@ import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { hash, requireThat as check, safe } from "./files.mjs";
 import { git, inspect, integrationStatus, preflight, root } from "./integration.mjs";
+import { planIncrements } from "./increments.mjs";
 import { workflowOf } from "./workflow.mjs";
-import { validateWritePaths } from "./proposal.mjs";
+import { approvedTask, validateWritePaths } from "./proposal.mjs";
 
 const text = (s) => typeof s === "string" && s.trim().length > 0;
 const sha = (s) => typeof s === "string" && /^[a-f0-9]{40}$/.test(s);
-
-// T3 reports option pairs, including provider defaults that were not requested.
-function matchesOptions(actual, requested) {
-  if (actual == null) return true;
-  if (typeof actual !== "object") return false;
-  const pairs = Array.isArray(actual)
-    ? actual
-    : Object.entries(actual).map(([id, value]) => ({ id, value }));
-  const observed = new Map();
-  for (const pair of pairs) {
-    if (
-      !text(pair?.id) ||
-      observed.has(pair.id) ||
-      !(text(pair.value) || typeof pair.value === "boolean")
-    )
-      return false;
-    observed.set(pair.id, pair.value);
-  }
-  return Object.entries(requested).every(([id, value]) => observed.get(id) === value);
-}
-
-function approvedTask(board, task) {
-  const assignment = board.proposal.tasks.find((a) => a.id === task.id);
-  const attempt = task.attempts.at(-1);
-  check(
-    assignment &&
-      same(assignment, task.assignment) &&
-      same(assignment.deps, task.deps) &&
-      assignment.title === task.title &&
-      assignment.base === attempt.base &&
-      assignment.host === attempt.host &&
-      same(assignment.target, attempt.target) &&
-      (attempt.executedModel == null || attempt.executedModel === assignment.target.model) &&
-      matchesOptions(attempt.actualOptions, assignment.target.options),
-    "Result differs from the approved assignment",
-  );
-  return assignment;
-}
 
 // The caller displays this exact action before collecting a separate owner decision.
 export function landingRequest(board, input) {
@@ -80,6 +43,14 @@ export function landingRequest(board, input) {
   const assignment = approvedTask(board, worker);
   const workflow = workflowOf(assignment);
   check(workflow !== "pull-request", "Use the approved pull request workflow instead of local landing");
+  // The journal authorizes one fast-forward of one worker. It cannot
+  // authorize part of an atomic group or supersede a claimed PR.
+  if (assignment.deliveryGroup || worker.increment?.pr || worker.deps.length) {
+    const plan = planIncrements(board, { head: expectedHead, branch: expectedBranch });
+    const row = plan.tasks.find((r) => r.id === id);
+    check(row.members.length === 1, "Cannot land one member of an atomic deliveryGroup");
+    check(row.ready, row.reason);
+  }
   if (status.review) {
     const verdict = worker.reviews.find((e) => e.key === status.review);
     const reviewer = board.tasks.find((t) => t.attempts.at(-1)?.key === verdict.reviewerAttempt);

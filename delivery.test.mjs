@@ -457,3 +457,35 @@ test("a partial transfer cannot be linked by moving the assigned base", (t) => {
     );
   }
 });
+
+test("a shared-history squash must match the simulated tree on the exact destination parent", (t) => {
+  const init = fixture(t);
+  const workerRepo = init("worker");
+  const base = record(workerRepo, "source");
+  const integrationRepo = init("main");
+  cpSync(workerRepo, integrationRepo, { recursive: true });
+  record(workerRepo, "first");
+  const commit = record(workerRepo, "second");
+  const expectedHead = record(integrationRepo, "independent");
+  const transfer = { base, expectedHead, kind: "squash" };
+  const capture = (patch = {}) => captureDelivery({
+    workerRepo, integrationRepo, commit, assignedBase: base, transfer, ...patch,
+  });
+  const write = (name) => {
+    writeFileSync(join(integrationRepo, name), name);
+    git(integrationRepo, "add", "--", name);
+  };
+  write("first");
+  git(integrationRepo, "commit", "-qm", "partial");
+  assert.equal(report(task(capture())).transferred, false);
+  write("second");
+  git(integrationRepo, "commit", "-q", "--amend", "-m", "squash");
+  const result = report(task(capture()));
+  assert.equal(result.transferred, true);
+  assert.equal(result.integrated, null);
+  assert.equal(result.pushed, null);
+  assert.equal(result.snapshot.transfer.kind, "squash");
+  assert.throws(() => capture({ transfer: { base, expectedHead } }), /separate transfer/);
+  assert.throws(() => capture({ transfer: { ...transfer, expectedHead: base } }), /parent/);
+  assert.throws(() => capture({ transfer: { ...transfer, base: commit } }), /assigned base/);
+});

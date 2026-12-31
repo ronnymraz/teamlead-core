@@ -347,3 +347,24 @@ test("workflow choices bind to the proposal and old approvals keep their origina
   decideProposal(legacy, decision);
   assert.equal(Object.hasOwn(legacy.tasks[0].assignment, "reviewWorkflow"), false);
 });
+
+test("atomic delivery membership is approved, immutable after start and acyclic", () => {
+  const first = { ...task, deliveryGroup: "api" };
+  const second = { ...task, id: "client", deps: ["build"], deliveryGroup: "api" };
+  const s = approved([first, second]);
+  assert.throws(() => authorizeReservation(s, { ...reserve, deliveryGroup: "elsewhere" }));
+  s.tasks[0].state = "running";
+  s.tasks[0].attempts = [{ key: "run" }];
+  for (const tasks of [[task], [first, { ...second, deliveryGroup: "other" }],
+    [first, second, { ...first, id: "extra" }]]) {
+    assert.throws(() => propose(s, { key: "p2", tasks }), /started deliveryGroup/);
+  }
+  propose(s, { key: "p2", tasks: [task, second] });
+  assert.equal(s.proposal.tasks[0].deliveryGroup, "api");
+  for (const tasks of [
+    [first, { ...review, deliveryGroup: "api" }],
+    [first, { ...second, reviewWorkflow: "pull-request" }],
+    [first, { ...second, branch: "other" }],
+    [first, { ...task, id: "mid", deps: ["build"] }, { ...second, deps: ["mid"] }],
+  ]) assert.throws(() => approved(tasks), /deliveryGroup/);
+});
