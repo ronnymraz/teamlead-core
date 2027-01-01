@@ -153,7 +153,7 @@ async function choose(at, run, base, landing) {
     const ready = (other) =>
       ["landed", "dropped"].includes(other.state) || members.some((member) => member.id === other.id);
     if (!needed.every(ready)) continue;
-    const result = merge(repo, commit, change.head, text.mergeMessage(run, change));
+    const result = merge(repo, commit, change.head, text.mergeMessage(run, change), change.base);
     if (result.conflicts) {
       const others = members.length ? "changes that landed or are about to land" : "what is now on the base branch";
       await sendBack(at, change, members, commit, `It conflicts with ${others} in ${result.conflicts.join(", ")}.`);

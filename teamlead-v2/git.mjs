@@ -54,11 +54,14 @@ export function resetTo(dir, commit) {
  * Merges head into base and returns { commit } or { conflicts }.
  * When head already contains base the result is head itself. The same inputs always give the same commit,
  * so an interrupted landing can be worked out again instead of being remembered.
+ * After a squash the base lacks the commits that head started from, but not their content. Then `start` is compared with.
  */
-export function merge(repo, base, head, message) {
+export function merge(repo, base, head, message, start) {
   if (contains(repo, head, base)) return { commit: head };
   if (contains(repo, base, head)) return { commit: base };
-  const result = tryGit(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", base, head);
+  const shared = start && !contains(repo, base, start) && tryGit(repo, "merge-base", base, head).out;
+  const from = shared && contains(repo, head, start) && contains(repo, start, shared) ? [`--merge-base=${start}`] : [];
+  const result = tryGit(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", ...from, base, head);
   const [tree, ...files] = result.out.split("\n");
   if (result.code === 1) return { conflicts: [...new Set(files.filter(Boolean))] };
   if (result.code) fail(`Git could not merge ${short(head)} into ${short(base)}: ${result.err}`);

@@ -144,6 +144,23 @@ describe("hunt landing", { concurrency: 4 }, () => {
     assert.match(out, /Ready for the owner/);
   });
 
+  test("after a squash merge a dependent change that edits the same lines lands without a false conflict", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.squash = true));
+    const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
+    await pass(workers.a, { "a.txt": "one\ntwo\n" });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    w.github((state) => (state.checks = []));
+    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    await pass(b, { "a.txt": "one\nTWO\n" });
+    const out = await w.lead.tl("go");
+    assert.doesNotMatch(out, /conflicts/);
+    assert.match(out, /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "one\nTWO");
+  });
+
   test("a pre-push hook sees the commit that lands and not the owner's unfinished edits", async (t) => {
     const w = world(t, { github: true });
     const { workers } = await begin(w, [change("a")]);
