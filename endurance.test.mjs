@@ -895,6 +895,68 @@ test("failed output never removes a replacement after target or parent swap", (t
   assert.equal(fs.readFileSync(fresh, "utf8"), "{}");
 });
 
+function standaloneWatchdog(child, tmp, start = performance.now()) {
+  // The CLI reports progress only after a whole wave. In the meantime each
+  // team publishes a session/revision stamp. Seeing the same stamp is not work.
+  const revisions = new Map();
+  let lastProgress = start;
+  return (now = performance.now()) => {
+    const stamps = "*/primary/.teamlead/v2/{revision.txt,sessions/*/revision.txt}";
+    for (const path of fs.globSync(stamps, { cwd: tmp })) {
+      let stamp;
+      try {
+        stamp = fs.readFileSync(join(tmp, path), "utf8");
+      } catch (error) {
+        if (error.code === "ENOENT") continue; // Fixture cleanup raced the poll.
+        throw error;
+      }
+      if (stamp !== revisions.get(path)) {
+        revisions.set(path, stamp);
+        lastProgress = now;
+      }
+    }
+    if (now - lastProgress >= 45_000) child.kill("SIGKILL");
+  };
+}
+
+for (const advancing of [true, false]) {
+  test(`standalone watchdog ${advancing ? "allows slow progress" : "kills a stalled child"}`, {
+    skip: process.platform === "win32",
+  }, async (t) => {
+    const tmp = fs.mkdtempSync(join(tmpdir(), "tl-watchdog-"));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const board = join(tmp, "fixture/primary/.teamlead/v2");
+    fs.mkdirSync(board, { recursive: true });
+    // Advance the watchdog clock only after the child acknowledges each write.
+    const child = spawn(process.execPath, ["-e", `
+      process.stdin.on("data", revision => {
+        require("node:fs").writeFileSync("revision.txt", "session/" + revision);
+        process.stdout.write("1");
+      });
+    `], { cwd: board, timeout: 45_000, killSignal: "SIGKILL" });
+    const closed = once(child, "close");
+    const check = standaloneWatchdog(child, tmp, 0);
+    try {
+      for (const seconds of [0, 20, 40]) {
+        const ready = once(child.stdout, "data");
+        child.stdin.write(String(advancing ? seconds + 1 : 1));
+        const [ack] = await Promise.race([ready, closed]);
+        assert.equal(String(ack), "1");
+        check(seconds * 1000);
+        assert.equal(child.killed, false);
+      }
+      // Both children now block on stdin. Only one has advanced since t=0.
+      check(60_000);
+      assert.equal(child.killed, !advancing);
+      if (advancing) child.stdin.end();
+      assert.deepEqual(await closed, advancing ? [0, null] : [null, "SIGKILL"]);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed;
+    }
+  });
+}
+
 for (const action of ["late refusal", "SIGINT", "SIGTERM"]) {
   test(`standalone CLI cleans up after ${action}`, { skip: process.platform === "win32" }, async (t) => {
     const sandbox = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "tl-interrupt-")));
@@ -903,13 +965,16 @@ for (const action of ["late refusal", "SIGINT", "SIGTERM"]) {
     fs.mkdirSync(tmp);
     t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
     const script = fileURLToPath(new URL("./endurance/run.mjs", import.meta.url));
+    // Leave room for a slow first wave to enter the actual pacing delay.
+    const elapsedSeconds = 300;
     const args = action === "SIGTERM"
-      ? ["--mode", "elapsed", "--seconds", "60", "--interval-ms", "30000"]
+      ? ["--mode", "elapsed", "--seconds", String(elapsedSeconds), "--interval-ms", "30000", "--max-waves", "2"]
       : ["--waves", "1"];
     const child = spawn(process.execPath, [script, ...args, "--out", out], {
       env: { PATH: process.env.PATH, TMPDIR: tmp, HOME: sandbox },
-      timeout: 45000, killSignal: "SIGKILL",
     });
+    const watchdog = setInterval(standaloneWatchdog(child, tmp), 1000);
+    child.once("close", () => clearInterval(watchdog));
     let stdout = "", stderr = "";
     child.stdout.on("data", (data) => (stdout += data));
     child.stderr.on("data", (data) => (stderr += data));
@@ -917,12 +982,20 @@ for (const action of ["late refusal", "SIGINT", "SIGTERM"]) {
     try {
       // Synchronize with real fixture creation or the elapsed pacing interval.
       while (child.exitCode === null && child.signalCode === null) {
-        const running = fs.readdirSync(tmp).some((dir) =>
-          fs.existsSync(join(tmp, dir, "primary/.teamlead/v2/board.json")));
-        if (action === "SIGTERM" ? stderr.includes('"progress"') : running) break;
+        if (action === "SIGTERM") {
+          const line = stderr.match(/^\{"progress":.*\}\n/m);
+          if (line) {
+            const { progress } = JSON.parse(line[0]);
+            assert.equal(progress.wave, 0);
+            assert.ok(progress.wallMs < elapsedSeconds * 1000, stderr);
+            break;
+          }
+        } else if (fs.readdirSync(tmp).some((dir) =>
+          fs.existsSync(join(tmp, dir, "primary/.teamlead/v2/board.json")))) break;
         await delay(20);
       }
       assert.equal(child.exitCode, null, stderr);
+      assert.equal(child.signalCode, null, stderr);
       if (action === "late refusal") fs.writeFileSync(out, "late sentinel", { flag: "wx" });
       else assert.ok(child.kill(action));
       const [code, signal] = await closed;
