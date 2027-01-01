@@ -1,0 +1,278 @@
+// State on disk: one JSON file per run under <main checkout>/.teamlead/runs.
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { homedir, uptime } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe } from "./status.mjs";
+
+export const VERSION = 3;
+export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
+/** Where the agent ran this command. With -C the working folder becomes the project that holds the run. */
+export let startedIn = null;
+try {
+  startedIn = process.cwd();
+} catch {
+  // T3 has removed that folder since.
+}
+
+/** An expected failure. The CLI prints its message without a stack and exits 1. */
+export class Problem extends Error {}
+export function fail(message) {
+  throw new Problem(message);
+}
+export const hash = (text) => createHash("sha256").update(text).digest("hex");
+export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+export const now = () => new Date().toISOString();
+/** Text as one word for a shell. */
+export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+const cli = `node ${quote(fileURLToPath(new URL("tl.mjs", import.meta.url)))}`;
+/** A TeamLead command as the reader should type it. */
+export const tl = (rest) => `${cli} ${rest}`;
+/** The command that changes a setting. It names the repository, because a run can include several. */
+export const tlConfig = (repo, rest) => tl(`-C ${quote(repo)} config ${rest}`);
+
+/** This agent's T3 thread, or null. Cursor's shell does not carry it, so its own conversation id stands in. */
+export function thisThread() {
+  const { T3CODE_THREAD_ID, CURSOR_CONVERSATION_ID } = process.env;
+  return T3CODE_THREAD_ID || (CURSOR_CONVERSATION_ID ? `cursor:${CURSOR_CONVERSATION_ID}` : null);
+}
+
+export function read(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export function atomic(file, text) {
+  fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}`;
+  try {
+    fs.writeFileSync(temp, text, { flag: "wx", mode: 0o600, flush: true });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+/** Whether a process recorded at a given time still runs. Process ids restart when the machine does. */
+export function alive(pid, since) {
+  if (since < Date.now() - uptime() * 1000 - 5000) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+/** Runs fn while holding a lock directory. Waits for other holders and clears dead ones. */
+export async function locked(lock, fn, { wait = 30_000, busy } = {}) {
+  fs.mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+  const marker = [process.pid, Date.now(), randomUUID()].join("@");
+  const pending = fs.mkdtempSync(lock + "-");
+  try {
+    fs.writeFileSync(join(pending, marker), "");
+    for (const end = Date.now() + wait; !take(pending, lock);) {
+      if (Date.now() >= end) fail(busy ?? `Another TeamLead command holds ${lock}. Run this again.`);
+      await sleep(20 + Math.random() * 40);
+    }
+  } finally {
+    fs.rmSync(pending, { recursive: true, force: true });
+  }
+  try {
+    return await fn();
+  } finally {
+    fs.rmSync(join(lock, marker), { force: true });
+    try {
+      fs.rmdirSync(lock);
+    } catch {
+      // A waiting process already replaced the empty directory with its own.
+    }
+  }
+}
+
+// A directory can only be renamed over an empty one, so exactly one waiting process wins.
+// A dead holder is cleared by removing its own marker, never a directory another process may have just taken.
+function take(pending, lock) {
+  for (const holder of entries(lock)) {
+    const [pid, since] = holder.split("@");
+    if (alive(Number(pid), Number(since))) return false;
+    fs.rmSync(join(lock, holder), { force: true });
+  }
+  try {
+    fs.renameSync(pending, lock);
+    return true;
+  } catch (error) {
+    if (["ENOTEMPTY", "EEXIST", "ENOENT"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+/** The names in a folder, or none when it does not exist. */
+export function entries(dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/**
+ * The main checkout of the repository that contains cwd, or null outside one and for a bare repository.
+ * Reads Git's own pointer files, so hooks never run Git in an unknown folder.
+ */
+export function mainCheckout(cwd) {
+  for (let dir = fs.realpathSync(cwd); ; dir = dirname(dir)) {
+    const pointer = join(dir, ".git");
+    const stat = fs.statSync(pointer, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) return dir;
+    if (stat?.isFile()) {
+      const gitDir = resolve(
+        dir,
+        read(pointer)
+          .replace(/^gitdir:\s*/, "")
+          .trim(),
+      );
+      const common = read(join(gitDir, "commondir"));
+      const shared = resolve(gitDir, common?.trim() ?? "");
+      if (basename(shared) === ".git") return dirname(shared);
+      // A submodule's Git folder lies elsewhere and names its checkout. A bare repository has none.
+      const config = ["config", "config.worktree"].map((name) => read(join(shared, name)) ?? "").join("\n");
+      const checkout = config.match(/^\s*worktree\s*=\s*(.+)$/m)?.[1];
+      return checkout ? resolve(shared, checkout.trim()) : null;
+    }
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+const RUN_ID = /^[a-z0-9][a-z0-9-]{0,60}$/;
+const MAX_BYTES = 900_000; // The dashboard reads at most 1 MiB per file.
+
+export const runsFolder = (root) => join(root, ".teamlead", "runs");
+
+/** Only one command at a time changes the runs of a project. */
+function exclusively(root, fn) {
+  for (const part of [".teamlead", ".teamlead/runs"])
+    if (fs.lstatSync(join(root, part), { throwIfNoEntry: false })?.isSymbolicLink())
+      fail(`${join(root, part)} is a symbolic link. TeamLead only writes inside the project.`);
+  return locked(join(runsFolder(root), ".lock"), fn);
+}
+
+const RUN_FILE = /^(?!index\.json$)[a-z0-9][a-z0-9-]{0,60}\.json$/;
+const row = ({ id, goal, lead, phase, label, createdAt, updatedAt }) => ({
+  id,
+  goal,
+  lead,
+  phase,
+  label,
+  createdAt,
+  updatedAt,
+});
+const newestFirst = (rows) => rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+/** JSON from a file, or null when it is missing or damaged. */
+function parsed(file) {
+  try {
+    return JSON.parse(read(file));
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+/**
+ * One row per run, newest first. The files of the runs decide which ones exist, so deleting one gives a broken run up.
+ * The list only saves reading each of them. A command that was killed may not have added its run to it.
+ */
+export function listRuns(root) {
+  const dir = runsFolder(root);
+  const list = parsed(join(dir, "index.json"));
+  const known = new Map((Array.isArray(list) ? list : []).map((row) => [row.id + ".json", row]));
+  const runs = entries(dir)
+    .filter((name) => RUN_FILE.test(name))
+    .map((name) => known.get(name) ?? parsed(join(dir, name)));
+  return newestFirst(runs.filter((run) => run?.createdAt).map(row));
+}
+
+export function loadRun(root, id) {
+  if (!RUN_ID.test(id)) fail(`"${id}" is not a run name.`);
+  const file = join(runsFolder(root), id + ".json");
+  const text = read(file);
+  if (text === null) fail(`There is no run "${id}" in ${root}.`);
+  const giveUp = `Tell the owner. If they give the run up, delete ${file}. Branches and commits stay.`;
+  let run;
+  try {
+    run = JSON.parse(text);
+  } catch (error) {
+    fail(`Run ${id} cannot be read: ${error.message}. ${giveUp}`);
+  }
+  if (run.version !== VERSION)
+    fail(`Run ${id} has state version ${run.version}. This TeamLead reads version ${VERSION}. ${giveUp}`);
+  return run;
+}
+
+/** Runs in progress. One that cannot be read stops the thread that leads it, and nobody else. */
+export const openRuns = (root) =>
+  listRuns(root)
+    .filter((row) => row.phase !== "done")
+    .flatMap((row) => {
+      try {
+        return [loadRun(root, row.id)];
+      } catch (error) {
+        if (!(error instanceof Problem) || row.lead === thisThread()) throw error;
+        return [];
+      }
+    })
+    .filter((run) => run.phase !== "done"); // The list can be older than the run when a command was killed.
+
+/** Loads a run, lets edit change it and saves it, all under the project's lock. */
+export const update = (root, id, edit) =>
+  exclusively(root, async () => {
+    const run = loadRun(root, id);
+    const result = await edit(run);
+    save(root, run);
+    return result;
+  });
+
+export const createRun = (root, run) =>
+  exclusively(root, () => {
+    if (openRuns(root).some((entry) => entry.lead === run.lead))
+      fail("Another plan from this thread was saved a moment ago. Send the plan again to replace it.");
+    if (read(join(runsFolder(root), run.id + ".json"))) fail(`Run ${run.id} already exists.`);
+    save(root, run);
+  });
+
+function save(root, run) {
+  const dir = runsFolder(root);
+  run.updatedAt = now();
+  describe(run);
+  const text = JSON.stringify(run, null, 1) + "\n";
+  if (Buffer.byteLength(text) > MAX_BYTES)
+    fail(`Run ${run.id} is too large to save. Put the remaining changes in a new run.`);
+  if (!fs.existsSync(join(dir, ".gitignore"))) atomic(join(dir, ".gitignore"), "*\n");
+  const rows = newestFirst([...listRuns(root).filter(({ id }) => id !== run.id), row(run)]);
+  // Chats in this project only check for a TeamLead role while this file exists. It is made first and removed last,
+  // so a command that is killed in between never hides a run.
+  const open = rows.filter((row) => row.phase !== "done").map((row) => row.id);
+  if (open.length) atomic(join(dir, "active"), open.join("\n") + "\n");
+  atomic(join(dir, run.id + ".json"), text);
+  atomic(join(dir, "index.json"), JSON.stringify(rows, null, 1) + "\n");
+  if (!open.length) fs.rmSync(join(dir, "active"), { force: true });
+  for (const repo of Object.keys(run.places).filter((repo) => !projectsOf(repo).includes(root)))
+    atomic(links(repo), [...projectsOf(repo).slice(1), root].join("\n") + "\n");
+}
+
+/** Lists the other projects whose runs change a repository. */
+const links = (repo) => join(CACHE, "projects", hash(repo).slice(0, 16));
+
+/** The projects whose runs change a repository: itself first, then others that planned work in it. */
+export const projectsOf = (repo) => [
+  repo,
+  ...(read(links(repo)) ?? "").split("\n").filter((root) => root && root !== repo && fs.existsSync(root)),
+];

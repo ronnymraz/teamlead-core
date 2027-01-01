@@ -1,0 +1,234 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
+const SKILL = ".agents/skills/teamlead-v2";
+const RECORD = ".agents/teamlead-v2-install.json";
+
+/** A home folder with someone's own settings in it. */
+function person(t) {
+  const home = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "teamlead-home-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const at = (path) => join(home, path);
+  const env = { PATH: process.env.PATH, HOME: home };
+  const me = {
+    home,
+    at,
+    env,
+    read: (path) => (fs.existsSync(at(path)) ? fs.readFileSync(at(path), "utf8") : null),
+    write(path, text) {
+      fs.mkdirSync(dirname(at(path)), { recursive: true });
+      fs.writeFileSync(at(path), text);
+    },
+    run: (...args) => execFileSync(process.execPath, [installer, ...args], { env, encoding: "utf8" }),
+    refuses(pattern, ...args) {
+      const result = spawnSync(process.execPath, [installer, ...args], { env, encoding: "utf8" });
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, pattern);
+      assert.doesNotMatch(result.stderr, /at .*\.mjs:\d+/);
+    },
+    /** Every file below home with its text. */
+    all: () =>
+      Object.fromEntries(
+        fs
+          .readdirSync(home, { recursive: true, withFileTypes: true })
+          .filter((entry) => entry.isFile())
+          .map((entry) => join(entry.parentPath, entry.name))
+          .sort()
+          .map((path) => [path.slice(home.length + 1), fs.readFileSync(path, "utf8")]),
+      ),
+  };
+  me.write(
+    ".claude/settings.json",
+    JSON.stringify(
+      { model: "x", hooks: { SessionStart: [{ hooks: [{ type: "command", command: "mine" }] }] } },
+      null,
+      2,
+    ) + "\n",
+  );
+  return me;
+}
+
+/** Turns an installation into one of an older release that had another set of files. */
+function older(me) {
+  const record = JSON.parse(me.read(RECORD));
+  const put = (path, text) => {
+    me.write(path, text);
+    record.files[me.at(path)] = createHash("sha256").update(text).digest("hex");
+  };
+  put(`${SKILL}/gone.mjs`, "// A module that the new release no longer has.\n");
+  put(`${SKILL}/tl.mjs`, "// The old command.\n");
+  put(`${SKILL}/SKILL.md`, "The old skill.\n");
+  me.write(RECORD, JSON.stringify({ ...record, configs: [] }, null, 2) + "\n");
+  return me.all();
+}
+
+describe("installing", { concurrency: 6 }, () => {
+  test("installs for every provider, works from there, and can be removed without a trace", (t) => {
+    const me = person(t);
+    const before = me.all();
+    assert.match(me.run(), /TeamLead is installed[\s\S]*t3_mcp_server_update and \{"name":"teamlead"/);
+    for (const folder of [SKILL, ".claude/skills/teamlead-v2", ".gemini/config/skills/teamlead-v2"])
+      assert.ok(me.read(`${folder}/SKILL.md`).includes(`node '${me.at(SKILL)}/tl.mjs'`), folder);
+    assert.match(me.read(".gemini/config/rules/teamlead-v2.md"), /^---\ntrigger: always_on\n---\n\nTeamLead check/);
+    assert.match(execFileSync(process.execPath, [me.at(SKILL + "/tl.mjs"), "help"], { encoding: "utf8" }), /tl plan/);
+    const claude = JSON.parse(me.read(".claude/settings.json"));
+    assert.equal(claude.model, "x");
+    assert.equal(claude.hooks.SessionStart.length, 2);
+    const [{ hooks }] = claude.hooks.UserPromptSubmit;
+    const event = JSON.stringify({ hook_event_name: "UserPromptSubmit", cwd: me.home });
+    assert.equal(execFileSync("sh", ["-c", hooks[0].command], { input: event, encoding: "utf8" }), "{}\n");
+    assert.match(me.read(".codex/hooks.json"), /hook\.mjs' codex/);
+    assert.match(me.run("status"), /up to date/);
+    assert.match(me.run(), /already up to date/);
+    me.run("remove");
+    assert.deepEqual({ ...me.all(), ".codex/hooks.json": undefined }, { ...before, ".codex/hooks.json": undefined });
+    assert.match(me.run("status"), /not installed/);
+  });
+
+  test("an update deletes what the new release dropped, and rollback brings the old version back", (t) => {
+    const me = person(t);
+    me.run();
+    const fresh = me.all();
+    const old = older(me);
+    assert.match(me.run("status"), /Another version/);
+    assert.match(me.run(), /Undo with: node install\.mjs rollback/);
+    assert.equal(me.read(`${SKILL}/gone.mjs`), null);
+    assert.equal(me.read(`${SKILL}/tl.mjs`), fresh[`${SKILL}/tl.mjs`]);
+    me.run("rollback");
+    assert.deepEqual(me.all(), old);
+    me.refuses(/no earlier version/, "rollback");
+    me.run();
+    assert.equal(me.read(`${SKILL}/SKILL.md`), fresh[`${SKILL}/SKILL.md`]);
+  });
+
+  test("an interrupted update is completed, and rollback still returns to the old version", (t) => {
+    const me = person(t);
+    me.run();
+    const fresh = me.all();
+    const old = older(me);
+    me.run();
+    // As if the process had stopped halfway: one file new, one still to be deleted, the record not yet written.
+    me.write(RECORD, old[RECORD]);
+    me.write(`${SKILL}/SKILL.md`, old[`${SKILL}/SKILL.md`]);
+    me.write(`${SKILL}/gone.mjs`, old[`${SKILL}/gone.mjs`]);
+    fs.rmSync(me.at(`${SKILL}/git.mjs`));
+    me.run();
+    assert.equal(me.read(`${SKILL}/gone.mjs`), null);
+    assert.equal(me.read(`${SKILL}/git.mjs`), fresh[`${SKILL}/git.mjs`]);
+    me.run("rollback");
+    assert.deepEqual(me.all(), old);
+  });
+
+  test("a file that was edited by hand stops everything before anything changes", (t) => {
+    const me = person(t);
+    me.write(`${SKILL}/tl.mjs`, "someone else's\n");
+    me.refuses(/were not written by TeamLead[\s\S]*tl\.mjs/);
+    fs.rmSync(me.at(SKILL), { recursive: true });
+    me.run();
+    older(me);
+    me.write(`${SKILL}/gone.mjs`, "my own notes\n");
+    const before = me.all();
+    me.refuses(/edited since[\s\S]*gone\.mjs/);
+    me.refuses(/edited since[\s\S]*gone\.mjs/, "remove");
+    assert.deepEqual(me.all(), before);
+    assert.match(me.run("status"), /were edited:\n.*gone\.mjs/);
+  });
+
+  test("a wrong command explains itself", (t) => {
+    person(t).refuses(/Use: node install\.mjs \[status\|rollback\|remove\]/, "upgrade");
+  });
+
+  const SETTINGS = [".claude/settings.json", ".codex/hooks.json"];
+
+  test("rollback also brings back the hook commands of the old version", (t) => {
+    const me = person(t);
+    me.run();
+    for (const path of SETTINGS) me.write(path, me.read(path).replaceAll(process.execPath, "/old/node"));
+    const old = older(me);
+    me.run();
+    for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /\/old\/node/);
+    me.run("rollback");
+    assert.deepEqual(me.all(), old);
+  });
+
+  test("settings behind a link stay behind it, and hooks keep their order", (t) => {
+    const me = person(t);
+    fs.rmSync(me.at(".claude/settings.json"));
+    me.write("dotfiles/claude.json", '{"model":"x"}\n');
+    fs.symlinkSync("../dotfiles/claude.json", me.at(".claude/settings.json"));
+    me.run();
+    const settings = JSON.parse(me.read("dotfiles/claude.json"));
+    assert.match(settings.hooks.SessionStart[0].hooks[0].command, /hook\.mjs' claude/);
+    settings.hooks.SessionStart.push({ hooks: [{ type: "command", command: "mine" }] });
+    me.write("dotfiles/claude.json", JSON.stringify(settings, null, 2) + "\n");
+    const before = me.read("dotfiles/claude.json");
+    older(me);
+    me.run();
+    assert.equal(me.read("dotfiles/claude.json"), before, "an update with the same hooks changes nothing");
+    me.run("remove");
+    assert.ok(fs.lstatSync(me.at(".claude/settings.json")).isSymbolicLink());
+    assert.deepEqual(JSON.parse(me.read("dotfiles/claude.json")), {
+      model: "x",
+      hooks: { SessionStart: [{ hooks: [{ type: "command", command: "mine" }] }] },
+    });
+  });
+
+  test("settings that are empty are filled, and ones with a mistake in them are named and left alone", (t) => {
+    const me = person(t);
+    me.write(".claude/settings.json", "");
+    me.write(".codex/hooks.json", '{"hooks": {},}');
+    const before = me.all();
+    me.refuses(/hooks\.json is not valid JSON\. Correct it first\./);
+    assert.deepEqual(me.all(), before);
+    me.write(".codex/hooks.json", "{}");
+    me.run();
+    assert.match(me.read(".claude/settings.json"), /hook\.mjs/);
+  });
+
+  test("settings behind a link that leads nowhere are left alone", (t) => {
+    const me = person(t);
+    fs.rmSync(me.at(".claude/settings.json"));
+    fs.symlinkSync("../gone.json", me.at(".claude/settings.json"));
+    const before = me.all();
+    me.refuses(/settings\.json.*link/);
+    assert.deepEqual(me.all(), before);
+  });
+
+  test("a provider folder that moved stops rollback and removal before anything changes", (t) => {
+    const me = person(t);
+    me.run();
+    older(me);
+    me.run();
+    const before = me.all();
+    me.env.CODEX_HOME = me.at("elsewhere");
+    for (const command of ["install", "rollback", "remove"]) me.refuses(/Restore CODEX_HOME/, command);
+    assert.deepEqual(me.all(), before);
+  });
+
+  test("hooks start Node through a link that outlives an upgrade, and one that is gone is noticed and repaired", (t) => {
+    const me = person(t);
+    const link = me.at("bin/node"); // Homebrew keeps one to its newest version on the PATH.
+    fs.mkdirSync(dirname(link));
+    fs.symlinkSync(process.execPath, link);
+    me.env.PATH = `${dirname(link)}:${me.env.PATH}`;
+    me.run();
+    for (const path of SETTINGS) {
+      assert.ok(me.read(path).includes(`'${link}' `), path);
+      me.write(path, me.read(path).replaceAll(link, "/Cellar/node/24.1.0/bin/node"));
+    }
+    const files = [...SETTINGS].reverse().map(me.at).join("\n");
+    assert.ok(me.run("status").includes(`start a Node that was removed:\n${files}\nRepair them with`));
+    const out = me.run();
+    assert.match(out, /already up to date[\s\S]*t3_mcp_server_update and \{"name":"teamlead"/);
+    assert.ok(out.includes(`"command":"${link}"`), "the recovery tool has to start it the same way");
+    assert.match(me.run("status"), /up to date/);
+    for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /Cellar/);
+  });
+});

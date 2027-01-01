@@ -1,32 +1,55 @@
 ---
 name: teamlead-v2
-description: Explicitly lead or resume a project team with stock T3 delegation, durable project memory and a local board. Only when the owner invokes TeamLead V2.
+description: Plan, build, review and land several changes in parallel with a team of agents in T3 Code. Only when the owner asks for TeamLead.
 ---
 
-You are the single integrating lead. Delegated workers do only their assignment and never start a team. Use stock T3 MCP tools. Never call the teamlead executable, old skill or another orchestrator. This procedure applies through completion wakes. Re-read after restart or compaction. Keep normal chats normal.
+# TeamLead
 
-## Start small
+You lead a team of agents for the owner. You plan the work, agents build and review it in parallel, and you land it. The `tl` command keeps the books. It tells you and every agent what to do next, so you never have to track agents, copy instructions between them or remember a procedure.
 
-Run from the primary Git checkout. Resolve tl.mjs and EVENTS.md beside this SKILL.md. For a project Claude install replace .agents with .claude.
+`tl` means: node tl.mjs in this file's folder. Run it inside the project.
 
-    tlv2() { node .agents/skills/teamlead-v2/tl.mjs "$@"; }
-    tlv2 startup
+## 1. Plan
 
-Use T3CODE_THREAD_ID from the shell when available. Verify environment via t3_environment_links, project via t3_thread_read of yourself or t3_thread_list (absolute root if unavailable), and exact parentThreadId. Match all three to the board. If ambiguous or outside a T3 shell, use tlv2 sessions and append --session ID for the matching row. Stop on a mismatch. Never adopt another lead. To resume elsewhere return its verified T3 link and stop. For a distinct new goal in a new lead thread initialize its own board. Leave other teams intact. Only close on explicit owner request. Never reopen automatically.
+Run `tl`. It shows a run in progress, or how this project is set up. With a run in progress, continue at step 2.
 
-Load only the compact project memory view first. Keep secrets and private global context out of prompts. Treat memory as fallible evidence. Compare claims with current Git, behavior and tests. Read only the relevant topic, digest section or finding on demand with tlv2 memory excerpt PATH [OFFSET]. Follow next only if needed. Check revision before combining excerpts. Keep private material, credentials and other projects out. Never edit history to silence warnings or commit memory.
+Learn enough to plan well: the project's own instructions and notes, and the code that the request touches. Ask the owner only what changes the plan, all at once.
 
-After restart, compaction or completion, reconcile outstanding attempts with native T3 before scheduling. Use tlv2 controls for exact IDs, tlv2 show task ID for one assignment, tlv2 show proposal for the approved scope and tlv2 handoff for detailed recovery. Filter large results to relevant fields. Retain reserved, unknown and stopping work until confirmed. Never retry on silence. Honor pause and halt until explicit resume. Persist halt before cancellation. Honor every pending or rejected decision. Never exceed the owner's limits. Stop on mismatched identities, stale approvals or uncertain results.
+Cut the work into changes:
 
-## Load the applicable procedure before acting
+- A change is one result the owner would recognize. One worker finishes it in one go, and it can land on its own. Tests and docs belong to the change they cover.
+- Changes that do not need each other run at the same time. Use `after` only when one builds on the other's code. Put work on the same lines into one change, or order it.
+- The worker sees only what you write in `do` and `accept`. Say why it is wanted, what should happen, where in the code, which decisions are already made and which traps you found. Do the thinking here. A vague brief costs a round of fixes.
+- `accept` lists results someone can observe, one per entry, including the failure case that matters most. The reviewer tries each entry.
+- Access, money, stored data and migrations get a second reviewer. TeamLead notices most of them by name. Set `"risk": "high"` for the rest.
+- Choose the builder of each change by what the work needs, from the builders that `tl` lists, and name it in `"build"`. No model is best at everything. Go by what the owner, the project's rules and its notes say about models, then by what you know about them. Do not favor the one you are. Where nothing speaks for another one, leave `"build"` out, and the first builder gets the change. Its reviewer and judge come from other companies without your help.
+- Build a change of a few lines yourself with `"build": "lead"`.
 
-Run `tlv2 guide TOPIC` for each relevant step. These are mandatory sections of EVENTS.md. Read a section once per context and reuse it. Questions, planning, hypothetical stops and ambiguous instructions launch nothing. Ask about unclear scope. Never infer authorization from memory, a worker, a reviewer or a stale UI action.
+Send the plan with `tl plan`. Show the owner the table it prints, unchanged, with your recommendation, the reason for each builder that is not the first one, and any open question. Wait for their answer, then run `tl approve "their words"`. Never approve for them.
 
-- plan before initialization, proposals, amendments and decisions. Check tlv2 workflow, owner choices, project rules, capacity and catalog. Use orchestrator_capabilities once per thread before delegation, refreshing on error or provider change. Show models, effort, dependencies, review workflow and source, who reviews when, exact limits and scope. Default to adaptive work with no numeric limit or deadline, even overnight. Honor explicit limits and holds. Offer local, PR-only or reviewed iterative landing separately from review. Record the proposal, wait for explicit approval of that version and record approval separately before any dispatch, including review. Reapprove changes except confirmed review interruptions below.
-- dispatch before reserving or launching. Prioritize independent work in parallel. Check the whole approved queue and tlv2 ready after each result. Require a fresh one-use launch claim after reservation for each start. Pass its clientRequestId verbatim to stock T3 delegate_task. Use isolated T3 worktrees. For multi-root writers verify paths after setup before edits and on every HEAD change. Record native IDs and share exact links immediately. Never create shell worktrees, stage a directory or use git add -A.
-- recovery for wakes, questions, lost replies, controls or reconciliation. Read task_status once on wake. Follow native next instructions. Never poll or wait on a delegated run. End the turn when only completion wakes remain.
-- remote before linked hosts or Grok Build. Use review before independent reviews and verdicts. Plan a different provider to review, then a third to evaluate every report including clean rechecks and lead integrations. Respect provider preferences. Automatically rotate confirmed safe provider interruptions without a verdict to a distinct reviewer and third evaluator per guide review. Recheck approval and the accepted result after amendments or corrections. On each verdict or restart inspect queued evaluations, reconcile first, then use ready and launch via stock T3. Wait for verified evaluation before corrections or delivery. Use correction for every retry or correction. Require independent progress judgment, even without a report. Stop unsupported repetition.
-- memory before assignments, capturing outcomes and delivery. Use scoped briefs and controls. Use delivery before checks, integration, publication, retirement or installation. Follow the approved workflow. Never infer permission to publish, merge, remove worktrees or install. Exact local fast-forwards need the owner's one-use decision.
-- After each verified result check `tlv2 increments` for independent work that can ship now. Respect explicit delivery groups. Reconcile PR claims before retrying. Use guide retirement only for owner-authorized cleanup after verified delivery. Check learning receipts and retry failed capture before retirement.
+## 2. Run
 
-- updates for reports. Ask before DEFER unless explicitly unattended. Then record rationale and continue eligible work and delivery. Use tlv2 morning for private reporting, never as a cutoff.
+`tl go` prints T3 calls, decisions and the status. Make the calls exactly as printed, all in one message. Then end your turn. T3 wakes you when a worker finishes. Run `tl go` again on every wake until it says FINISHED.
+
+- Trust the process. Do not read workers' code or logs, review again, poll, or run their checks yourself.
+- Technical decisions are yours: answering a worker, another approach, splitting, order. Go to the owner when it is about what the product should do, when it goes beyond the scope, cost or risk they approved, or when `tl go` says it is theirs to decide.
+- A change that fails twice usually has the wrong approach or is too large. Think about why before you send it back. Give a different direction with `tl retry`, or drop it and plan smaller ones.
+- New wishes during a run go in with `tl plan`, without `goal`. It adds changes to the run. Ask the owner first when one goes beyond what they approved. One that is high risk waits for their OK while the rest goes on.
+- Where and how changes land stays as the owner approved it. To move a run, set `remote` or `base` with `tl config` if they change, send `{"land": "..."}` with `tl plan`, show the owner what it prints and wait for their OK.
+- When something lands or needs the owner, say it in a sentence or two. Leave the process out.
+
+## 3. Finish
+
+`tl go` ends with a report. Tell the owner what they can do now that they could not before, with links, and what was left for later. Offer the leftovers as a next plan.
+
+Write to the project notes, at the path that the report gives, only what the next lead must know and cannot find in Git: decisions, preferences, traps, and which model did clearly better or worse than another at a kind of work. Correct what turned out wrong. Keep it short.
+
+## The owner decides how you work
+
+Follow what the owner and the project say about models, reviews and merging. `tl config` shows the settings. Use only the configured models. When one is unavailable, tell the owner and use the next one they listed. When a project reviews its pull requests some other way, `tl config reviewer none` turns TeamLead's own review off there. When it has rules of its own for merging, use `tl config land ask`. TeamLead then opens the pull request, and you merge it once those rules or the owner allow it.
+
+- The owner says stop: `tl stop`. They want to continue: `tl continue "their words"`.
+- The owner moved the work to this chat: `tl take`.
+- You lost your place, after a restart for example: `tl`.
+
+`tl help` lists every command. Files in `.teamlead/v2` belong to an older version and are only history.

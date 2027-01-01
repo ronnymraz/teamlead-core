@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+// Stands in for the GitHub CLI. Pull requests live in state.json, commits in the bare repository.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("gh version 2.0.0");
+  process.exit(0);
+}
+const home = process.env.FAKE_GITHUB;
+const file = join(home, "state.json");
+const load = () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { pulls: [] });
+const [area, action] = args;
+// What a test lets happen during this call, before anything else is known here.
+const during = load().during?.[`${area} ${action}`];
+if (during) execFileSync("sh", ["-c", during]);
+const state = load();
+const save = () => fs.writeFileSync(file, JSON.stringify(state));
+const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const git = (...rest) => execFileSync("git", rest, { cwd: join(home, "acme/app.git"), encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "GitHub", GIT_AUTHOR_EMAIL: "gh@example.com", GIT_COMMITTER_NAME: "GitHub", GIT_COMMITTER_EMAIL: "gh@example.com" } }).trim();
+const ref = (name) => {
+  try {
+    return git("rev-parse", "--verify", `refs/heads/${name}`);
+  } catch {
+    return null;
+  }
+};
+const die = (text) => {
+  console.error(text);
+  process.exit(1);
+};
+const body = () => fs.readFileSync(option("--body-file") === "-" ? 0 : option("--body-file"), "utf8");
+if (option("--repo") && option("--repo") !== "acme/app") die(`unexpected repository ${option("--repo")}`);
+(state.log ??= []).push(`${area} ${action}`);
+const broken = state.failOnce?.[`${area} ${action}`];
+if (broken) delete state.failOnce;
+// Checks that appear only after some looks at the pull request.
+if (state.late && area === "pr" && action === "view" && !state.late.looks--) {
+  state.checks = state.late.checks;
+  delete state.late;
+}
+save();
+if (broken) die(broken);
+const pull = state.pulls.find((entry) => entry.url === args[2]);
+
+function view(entry) {
+  const head = entry.state === "OPEN" ? ref(entry.head) : entry.headOid;
+  const base = ref(entry.base);
+  let mergeable = "MERGEABLE";
+  let status = state.status ?? "CLEAN";
+  if (entry.state === "OPEN") {
+    try {
+      // GitHub does not use the merge drivers that .gitattributes names.
+      if (state.plainMerge) git("-c", "core.attributesFile=/dev/null", "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904", "merge-tree", "--write-tree", base, head);
+      else git("merge-tree", "--write-tree", base, head);
+    } catch {
+      mergeable = "CONFLICTING";
+      status = "DIRTY";
+    }
+    if (state.strict && status === "CLEAN" && git("merge-base", base, head) !== base) status = "BEHIND";
+  }
+  return { url: entry.url, state: entry.state, headRefOid: head, baseRefName: entry.base, mergeable, mergeStateStatus: status, mergeCommit: entry.merged ? { oid: entry.merged } : null, statusCheckRollup: state.checks ?? [] };
+}
+
+/** Copies the commits of a branch onto its base. Merges are left out, and with them what they resolved. */
+function rebase(base, head) {
+  const dir = fs.mkdtempSync(join(home, "rebase-"));
+  git("worktree", "add", "-q", "--detach", dir, head);
+  let copied = null;
+  try {
+    git("-C", dir, "rebase", "-q", "--no-ff", base);
+    copied = git("-C", dir, "rev-parse", "HEAD");
+  } catch {
+    // A conflict.
+  }
+  git("worktree", "remove", "--force", dir);
+  return copied ?? die("GraphQL: This branch can't be rebased (mergePullRequest)");
+}
+
+if (area === "repo") {
+  console.log(JSON.stringify({ mergeCommitAllowed: !state.squash && !state.rebase, squashMergeAllowed: !state.rebase, rebaseMergeAllowed: true }));
+} else if (action === "list") {
+  console.log(JSON.stringify(state.pulls.filter((entry) => entry.head === option("--head") && ["all", entry.state.toLowerCase()].includes(option("--state"))).map(({ url }) => ({ url }))));
+} else if (action === "create") {
+  const url = `https://github.com/acme/app/pull/${state.pulls.length + 1}`;
+  state.pulls.push({ url, state: "OPEN", head: option("--head"), base: option("--base"), title: option("--title"), body: body() });
+  save();
+  console.log(url);
+} else if (action === "edit") {
+  Object.assign(pull, { title: option("--title"), body: body() });
+  save();
+} else if (action === "close") {
+  pull.state = "CLOSED";
+  save();
+} else if (action === "view") {
+  const shown = view(pull);
+  // GitHub can need a moment after a push. Until then a pull request shows the commit before, with its checks.
+  if (state.behind && state.behind.headRefOid !== shown.headRefOid) {
+    Object.assign(shown, state.behind);
+    delete state.behind;
+    save();
+  }
+  console.log(JSON.stringify(shown));
+} else if (action === "merge") {
+  const now = view(pull);
+  if (now.headRefOid !== option("--match-head-commit")) die("head moved");
+  if (now.mergeStateStatus !== "CLEAN") die(`not mergeable: ${now.mergeStateStatus}`);
+  if (state.linear && args.includes("--merge")) die("GraphQL: Merge commits are not allowed on this repository. (mergePullRequest)");
+  if (state.queue) process.exit(0); // The merge queue takes it from here.
+  if (state.beforeMerge) {
+    // Someone else's commit arrives between the last look and the merge.
+    git("update-ref", `refs/heads/${pull.base}`, state.beforeMerge);
+    delete state.beforeMerge;
+  }
+  const base = ref(pull.base);
+  const tree = git("merge-tree", "--write-tree", base, now.headRefOid).split("\n")[0];
+  const parents = args.includes("--squash") ? ["-p", base] : ["-p", base, "-p", now.headRefOid];
+  pull.merged = args.includes("--rebase")
+    ? rebase(base, now.headRefOid)
+    : git("commit-tree", tree, ...parents, "-m", `Merge ${pull.title}`);
+  git("update-ref", `refs/heads/${pull.base}`, pull.merged, base);
+  Object.assign(pull, { state: "MERGED", headOid: now.headRefOid });
+  save();
+  if (state.loseReply) {
+    delete state.loseReply;
+    save();
+    die("connection reset");
+  }
+} else die(`gh stand-in does not know: ${args.join(" ")}`);
