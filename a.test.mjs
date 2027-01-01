@@ -975,3 +975,145 @@ test("inline tags after words and parentheses preserve trailing lazy imports", (
     Object.keys(files).sort(),
   );
 });
+
+test("pinned enforcement removals after multi-statement exits retain the guard signal", (t) => {
+  const { commit, risk } = fixture(t);
+  const check = "if(!ok)return 403;go()";
+  const flag = (body, initial = false) => `function f(u){let ok=${initial};${body}${check}}`;
+  const loop = (body) => flag(`for(const r of roles){if(!hasRole(u,r)){${body}}ok=true;break}`);
+  const every = (exit) =>
+    `function f(u){const ok=roles.every(r=>{if(!hasRole(u,r)){log(r);${exit}}` +
+    `const pass=lookup(r);return pass});${check}}`;
+  const checks = {
+    "allow.js": loop("log(r);continue"),
+    "deny.js": flag("let n=0;for(const r of roles){if(hasRole(u,r)){n++;continue}ok=false}", true),
+    "nested.js": loop("{log(r);continue}"),
+    "each.js": flag("roles.forEach(r=>{if(!hasRole(u,r)){log(r);return}ok=true});"),
+    "outer.js": `let ok=false;function init(u){if(!hasRole(u)){log(u);return}ok=true}function run(){${check}}`,
+    "prior.js": `asyncHandler(u=>{let ok=false;if(!hasRole(u)){log(u);return}ok=true;${check}})`,
+    "every.js": every("throw Error()"),
+    "return.js": every("return false"),
+  };
+  const controls = {
+    "lookup.js": checks["allow.js"].replace("hasRole", "lookup"),
+    "conditional.js": loop("if(u.skip)continue;log(r)"),
+    "tail.js": loop("if(u.skip)continue"),
+  };
+  const remove = (files) =>
+    Object.fromEntries(Object.entries(files).map(([p, s]) => [p, s.replace(check, "go()")]));
+  const base = commit({ ...checks, ...controls });
+  const head = commit(remove(checks));
+  const other = commit(remove(controls));
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: other },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[1].tier, 2);
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.signal === "sensitive-operation" && r.tier === 3)
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(checks).sort(),
+  );
+});
+
+test("pinned post-guard handler edits leave fresh locals and nested writes independent", (t) => {
+  const { commit, risk } = fixture(t);
+  const handler = (exit) =>
+    `asyncHandler(async (req,res)=>{if(!hasRole(req.user))${exit}const rows=await list();res.json({rows})})`;
+  const files = {
+    "named.js":
+      "function f(u){if(!hasRole(u))return;let ok=false;{ok=lookup(u)}if(!ok)return;go()}",
+    "single.js": handler("return;"),
+    "multi.js": handler("{log(req);return}"),
+    "nested.js":
+      "asyncHandler(u=>{if(!hasRole(u))return;let ok=false;{ok=lookup(u)}if(!ok)return;go()})",
+  };
+  const base = commit(files);
+  const head = commit(
+    Object.fromEntries(
+      Object.entries(files).map(([p, s]) => [
+        p,
+        s.replace("{rows}", "{items:rows}").replace("if(!ok)return;", ""),
+      ]),
+    ),
+  );
+  const result = risk([{ id: "a", base, head }]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tier, 2);
+});
+
+test("pinned inferred return tracks a ternary value independently of object keys", (t) => {
+  const { commit, risk } = fixture(t);
+  const source = (expr, key) =>
+    `const cfg={${key}:1};function f(c:boolean){return ${expr}}export type T=ReturnType<typeof f>`;
+  const controls = (key) => ({
+    "first.ts": source("{cfg:1}", key),
+    "later.ts": source("{x:1,cfg:1}", key),
+  });
+  const base = commit({ "value.ts": source("c ? cfg : null", "x"), ...controls("x") });
+  const head = commit({ "value.ts": source("c ? cfg : null", "y") });
+  const other = commit(controls("y"));
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: other },
+  ]);
+  assert.equal(result.complete, true);
+  assert.equal(result.tasks[1].tier, 2);
+  assert.ok(
+    result.tasks[0].reasons.some(
+      (r) => r.signal === "export-contract" && r.tier === 3 && r.path === "value.ts",
+    ),
+  );
+});
+
+test("component generic calls and script types preserve imports without matching examples", (t) => {
+  const { commit, risk } = fixture(t);
+  const script = (line) => `<script lang="ts">let a:Array<string>\n  ${line}\n</script>`;
+  const files = {
+    "Fetch.tsx":
+      "const data=useFetch<User>(`/api/${id}`)\nconst p=import('./fetch.js')\nconst label=`text`",
+    "Box.tsx": "type T=Box<typeof import('./box.js')>\nconst x={}",
+    "Load.tsx": "const x=load<typeof import('./panel.js')>('panel')\nif(x){}",
+    "Nested.tsx": "const P=lazy<Props<A>>(()=>import('./nested.js'))\nif(P){}",
+    "Prose.tsx": "const p=<p>Don't import this</p>;const x=import('./prose.js')",
+    "Plain.svelte": script("import v from './plain.js'"),
+    "Side.svelte": script("import './side.js'"),
+    "Reexport.svelte": script("export * from './reexport.js'"),
+  };
+  const views = (code) =>
+    Object.fromEntries(
+      ["fetch", "box", "panel", "nested", "prose", "plain", "side", "reexport"].map((p) => [
+        p + ".js",
+        code,
+      ]),
+    );
+  const base = commit({
+    ...files,
+    ...views("run(1)"),
+    "Example.tsx": "const s=\"load<typeof import('./other.js')>('test')\"; // import './other.js'",
+    "other.js": "run(1)",
+  });
+  const head = commit(views("run(2)"));
+  const other = commit({ "other.js": "run(2)" });
+  const result = risk([
+    { id: "a", base, head },
+    { id: "b", base: head, head: other },
+  ]);
+  assert.deepEqual(
+    result.tasks.map((r) => [r.tier, r.complete]),
+    [
+      [3, false],
+      [2, true],
+    ],
+  );
+  assert.deepEqual(
+    result.tasks[0].reasons
+      .filter((r) => r.signal === "incomplete" && r.reason === "unparsed-consumer")
+      .map((r) => r.path)
+      .sort(),
+    Object.keys(files).sort(),
+  );
+});

@@ -970,3 +970,51 @@ test("only TypeScript syntax diagnostics retry in transform mode", () => {
     [undefined, undefined, "syntax"],
   );
 });
+
+test("only unconditional block tails control later permission writes", () => {
+  const loop = (body) => {
+    const code = `function f(u){let ok=false;for(const r of roles){if(!hasRole(u,r)){${body}}ok=true}if(!ok)return;go()}`;
+    return [code, code.replace("if(!ok)return;", "")];
+  };
+  checkPairs(
+    "sensitive-operation",
+    [
+      ["break.js", ...loop("log(r);break")],
+      ["nested.js", ...loop("log(r);{{continue}}")],
+    ],
+    [
+      ["empty.js", ...loop("")],
+      ["log.js", ...loop("log(r)")],
+      ["first.js", ...loop("if(u.skip)continue;log(r)")],
+      ["last.js", ...loop("if(u.skip)continue")],
+    ],
+  );
+});
+
+test("callback exits protect returned decisions and leave fresh handler locals independent", () => {
+  const result = (method) => {
+    const code = `const ok=roles.${method}(r=>{if(!hasRole(u,r)){log(r);throw Error()}const pass=lookup(r);return pass});if(!ok)stop()`;
+    return [method + ".js", code, code.replace("if(!ok)stop()", "go()")];
+  };
+  const response = (name, guard) => {
+    const code = `${name}(u=>{if(!hasRole(u))${guard}const msg=lookup(u);send({msg})})`;
+    return [name + "Handler.js", code, code.replace("{msg}", "{message:msg}")];
+  };
+  checkPairs("sensitive-operation", ["every", "some", "map"].map(result), [
+    response("route", "return;"),
+    response("Effect.gen", "{log(u);return}"),
+    response("useEffect", "throw Error();"),
+  ]);
+});
+
+test("inferred ternary arms refer to values while object keys do not", () => {
+  const pair = (name, expression) => {
+    const code = `const cfg={a:1};function f(c:boolean){return ${expression}}export type T=ReturnType<typeof f>`;
+    return [name + ".ts", code, code.replace("a:1", "b:1")];
+  };
+  checkPairs(
+    "export-contract",
+    [pair("first", "c ? cfg : null"), pair("second", "c ? null : cfg")],
+    [pair("key", "{cfg:1}"), pair("later", "{x:1,cfg:1}")],
+  );
+});
