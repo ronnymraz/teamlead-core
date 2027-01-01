@@ -4,6 +4,7 @@ import { matchesModel } from "./model-identity.mjs";
 import { reviewIdentity } from "./grok.mjs";
 import { validateWorkflow } from "./workflow.mjs";
 import { hash } from "./files.mjs";
+import { literalPath, validateBoundary, validateDecomposition } from "./decomposition.mjs";
 import { limitsDigest, validateLimits } from "./budget.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 
@@ -17,19 +18,7 @@ const unstarted = (t) => t.state === "planned" && t.attempts.length === 0;
 
 export function validateWritePaths(paths) {
   check(Array.isArray(paths) && paths.length, "Supply a nonempty writePaths array");
-  for (const name of paths) {
-    check(
-      typeof name === "string" &&
-        name.trim() === name &&
-        !/[\\:*?\x00-\x1f]/.test(name) &&
-        (name === "." ||
-          name
-            .replace(/\/$/, "")
-            .split("/")
-            .every((p) => p && p !== "." && p !== "..")),
-      "Use literal repository-relative writePaths, or . for the whole repository",
-    );
-  }
+  check(paths.every(literalPath), "Use literal repository-relative writePaths, or . for the whole repository");
   return paths;
 }
 
@@ -108,6 +97,10 @@ function assignments(s, tasks) {
       a.deliveryGroup = item.deliveryGroup;
     }
     if (item.writePaths !== undefined) a.writePaths = validateWritePaths(item.writePaths);
+    if (item.boundary !== undefined) {
+      check(role === "implementation", "Only implementations have a boundary");
+      a.boundary = validateBoundary(item.boundary);
+    }
     check(
       Object.keys(item).every((k) => Object.hasOwn(a, k)),
       "Unknown assignment field",
@@ -122,9 +115,16 @@ function assignments(s, tasks) {
       a.reviewSource = old.assignment.reviewSource;
     if (a.deliveryGroup === undefined && old?.assignment?.deliveryGroup !== undefined)
       a.deliveryGroup = old.assignment.deliveryGroup;
+    if (a.boundary === undefined && old?.assignment?.boundary !== undefined)
+      a.boundary = old.assignment.boundary;
     check(!old || same(old.assignment, a), "Cannot replace started task " + id);
     return structuredClone(a);
   });
+}
+
+function validateBoundaries(s, tasks) {
+  const retained = s.tasks.filter((t) => !unstarted(t)).map((t) => [t.id, t.assignment]);
+  validateDecomposition(tasks, new Map([...retained, ...tasks.map((a) => [a.id, a])]));
 }
 
 // Amendments may omit started assignments. Never split a started atomic
@@ -244,6 +244,7 @@ export function propose(s, e, defaultWorkflow = () => "project") {
   }
   validateReviewPlan(s, tasks);
   validateGroups(s, tasks);
+  validateBoundaries(s, tasks);
   const p = { key: e.key, status: "pending", tasks, digest: hash(JSON.stringify(tasks)) };
   const writers = [...s.tasks.filter((t) => started.has(t.id)).map((t) => t.assignment), ...tasks]
     .filter((a) => a?.role === "implementation" && a.host === s.environment);
@@ -337,6 +338,7 @@ export function decideProposal(s, e) {
     const approved = assignments(s, p.tasks);
     validateReviewPlan(s, approved);
     validateGroups(s, approved);
+    validateBoundaries(s, approved);
     for (const assignment of approved) {
       const { id, title, deps } = assignment;
       if (started.has(id)) continue;
@@ -436,7 +438,7 @@ export function authorizeReservation(s, e) {
       e.base === a.base &&
       (e.host ?? s.environment) === a.host &&
       same(routing(e.target), a.target) &&
-      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps", "reviewWorkflow", "reviewSource", "deliveryGroup", "leadIntegration"].every(
+      ["repository", "branch", "scope", "writePaths", "checks", "role", "title", "deps", "reviewWorkflow", "reviewSource", "deliveryGroup", "leadIntegration", "boundary"].every(
         (k) => e[k] === undefined || same(e[k], a[k]),
       ),
     "Reservation differs from approved assignment",
