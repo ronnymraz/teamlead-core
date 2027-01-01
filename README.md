@@ -1,0 +1,83 @@
+# TeamLead
+
+TeamLead is a skill for [T3 Code](https://github.com/pingdotgg/t3code). You tell one agent what you want. It plans the work as separate changes, other agents build them in parallel, an agent from another provider reviews each one, and the finished changes are merged.
+
+This is an independent, unofficial project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
+
+## How a run works
+
+1. Write `$teamlead-v2` and your request in a T3 Code chat. The agent in that chat is the lead.
+2. The lead shows a table of changes: what each one does, when it counts as done, which model builds it and which one reviews it. Nothing starts before your OK.
+3. Each change gets its own agent and its own Git worktree. Independent changes run at the same time.
+4. When a change is complete, the project's checks run on it. Then one reviewer from another provider reads the final diff and tries it out. Only a reproduced defect that matters blocks a change.
+5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. A clean review skips this step.
+6. Finished changes are combined, checked once more together and merged. The lead tells you what landed and what was left for later.
+
+Changes that touch sign-in, payments, migrations or stored data get a second reviewer.
+
+After two rounds of fixes that did not close a finding, the change goes back to the lead, which chooses another approach or asks you.
+
+## Install
+
+You need macOS or Linux, Node.js 22 or later, Git 2.38 or later, T3 Code and, for pull requests, the [GitHub CLI](https://cli.github.com).
+
+```sh
+git clone https://github.com/ronnymraz/teamlead-core.git
+cd teamlead-core
+node install.mjs
+```
+
+The installer adds the skill for Codex, Claude Code, Gemini and Grok, and a hook that gives agents their role back after a restart. It prints one request to paste into T3 Code, which registers the same check as a tool.
+
+Then choose your agents once for all projects. Each entry is a T3 provider, a model and an effort. List several to name fallbacks.
+
+```sh
+git config --global teamlead.builder  "codex gpt-6.3-astra high"
+git config --global teamlead.reviewer "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high"
+git config --global teamlead.judge    "antigravity gemini-4-neon high, claudeAgent claude-opus-5-6 high"
+```
+
+Builder, reviewer and judge should come from three different companies. With fewer providers TeamLead uses what there is and says so in the plan.
+
+| Command | What it does |
+|---|---|
+| `git pull && node install.mjs` | updates |
+| `node install.mjs rollback` | returns to the version before the last update |
+| `node install.mjs status` | tells whether the installed version is this one |
+| `node install.mjs remove` | uninstalls |
+
+## Settings
+
+TeamLead works out how to install and check a project, where changes land and whether merging deploys something. It shows all of this in the plan. To change it, tell the lead or use `git config teamlead.NAME VALUE` in the project. Add `--global` for every project.
+
+| Name | Meaning |
+|---|---|
+| `check` | the command that must pass before review and before merging |
+| `setup` | the command that prepares a fresh checkout, such as `npm ci` |
+| `land` | `pr` opens and merges pull requests, `ask` opens them and you merge, `push` pushes to the base branch, `local` merges into your local branch |
+| `base`, `remote` | the branch and the Git remote that changes land on |
+| `approve` | `plan` waits for your OK to each plan, `auto` does not |
+| `reviewer` | `none` turns TeamLead's review off, for projects that review pull requests some other way |
+| `parallel` | how many changes may be in progress at once (8) |
+| `slots` | how many checks may run at once on this computer (2) |
+| `minutes` | when to stop a check that hangs (45) |
+
+The default for `land` is `pr` on GitHub, `ask` when merging looks like it deploys, and `local` without a GitHub remote.
+
+A project can add rules for every worker in `.teamlead/rules.md`.
+
+## Where things are kept
+
+- `.teamlead/runs/` in the project holds one JSON file per run. It is never committed.
+- `.teamlead/memory/MEMORY.md` holds what the next lead needs to know. It stays out of Git unless the project already tracks it.
+- `~/.cache/teamlead` holds check results, their logs and the checkouts that changes are combined in. It can be deleted when no run is active.
+
+Boards from earlier versions in `.teamlead/v2` stay on disk and are no longer used.
+
+The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/tree/teamlead/v2) shows runs inside T3 Code's web client.
+
+## Development
+
+`npm test` runs every command against real Git repositories with stand-ins for T3 and GitHub. It needs no accounts and no network.
+
+The command line is in `teamlead-v2/`. `tl.mjs` lists the commands, `lead.mjs`, `worker.mjs` and `land.mjs` carry them out, and `text.mjs` holds everything agents are told.
