@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { detect, settings } from "../teamlead-v2/config.mjs";
 import { begin, calls, change, commit, jobs, pass, until, world } from "./world.mjs";
 
 /** The owner keeps installed packages in an ignored folder, and setup links it into fresh checkouts. */
@@ -66,4 +67,61 @@ test("a base branch whose checks fail after the launch is reported to the lead a
   assert.match(out, /NEEDS YOU[^]*fail on main[^]*the suite is broken/);
   commit(workers.a, { "a.txt": "a\n" });
   await workers.a.refuses("finish", /also fails? on [0-9a-f]{8}, .*without your change[^]* ask /);
+});
+
+test("what the owner has to know about the detected commands is shown", async (t) => {
+  const w = world(t, { files: { ".gitignore": ".env\n.venv/\n" }, settings: { setup: "none" } });
+  w.write({ ".env": "KEY=1\n" });
+  assert.match(await w.lead.tl([]), /fresh checkouts lack them: \.env\..*cp "\$TEAMLEAD_MAIN\/\.env"/);
+  const plan = await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+  assert.match(plan, /fresh checkouts lack them: \.env\./);
+  // A folder cannot be copied with a plain cp.
+  fs.rmSync(join(w.root, ".env"));
+  w.write({ ".venv/bin/python": "\n" });
+  const advice = (await w.lead.tl("config")) && (await w.agent("other", w.root).tl([]));
+  const command = advice.match(/for example: (.*)/)[1];
+  const fresh = fs.mkdtempSync(join(w.dir, "fresh-"));
+  w.lead.exec("sh", ["-ec", `cd '${fresh}' && export TEAMLEAD_MAIN='${w.root}' && ${command}`]);
+  assert.ok(fs.existsSync(join(fresh, ".venv/bin/python")));
+});
+
+const scripts = (list) => JSON.stringify({ name: "x", scripts: list });
+
+test("vendored projects and fixtures are not installed or checked", async (t) => {
+  const w = world(t, {
+    files: {
+      "package.json": scripts({ test: "vp run -r test", "check:changed": "x", check: "y" }),
+      "pnpm-lock.yaml": "",
+      ".repos/effect/package.json": scripts({ test: "vitest" }),
+      ".repos/effect/pnpm-lock.yaml": "",
+      "test/fixtures/yarn/package.json": scripts({}),
+      "test/fixtures/yarn/yarn.lock": "",
+    },
+  });
+  const found = detect(w.root);
+  assert.equal(found.setup, "pnpm install --frozen-lockfile");
+  assert.equal(found.check, "pnpm run test");
+  assert.match(found.hints.join(), /also has: .*check:changed/);
+});
+
+test("pytest is not guessed from scripts, and parts without a detected check are named", async (t) => {
+  const w = world(t, {
+    files: {
+      "package.json": scripts({ lint: "eslint" }),
+      "package-lock.json": "{}",
+      "scripts/test_ingest.py": "import numpy\n",
+      "src-tauri/Cargo.toml": "",
+    },
+  });
+  const found = detect(w.root);
+  assert.equal(found.check, "npm run lint");
+  assert.equal(found.setup, "npm ci");
+  assert.match(found.hints.join(), /src-tauri\/Cargo\.toml/);
+  assert.match(found.hints.join(), /scripts\/test_ingest\.py/);
+});
+
+test("a package.json that is missing from the owner's checkout does not crash every command", async (t) => {
+  const w = world(t);
+  fs.rmSync(join(w.root, "package.json"));
+  assert.match(await w.lead.tl([]), /Plan with/);
 });

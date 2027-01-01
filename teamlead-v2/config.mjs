@@ -36,13 +36,13 @@ export function settings(repo, land) {
   const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
   return {
     saved,
+    ...landing,
     hints: [...found.hints, ...landing.hints],
     builder: parseAgents(saved.builder),
     reviewer: parseAgents(saved.reviewer),
     judge: parseAgents(saved.judge),
     check: command("check"),
     setup: command("setup"),
-    ...landing,
     approve: oneOf(saved.approve ?? "plan", "approve", ["plan", "auto"]),
     parallel: number("parallel", 8),
     slots: number("slots", 2),
@@ -183,10 +183,12 @@ export function detect(repo, ref = "HEAD") {
       `The detected check does not cover the projects in ${rest.slice(0, 5).join(", ")}${rest.length > 5 ? " and others" : ""}. If changes can touch them, set a check and a setup that include them.`,
     );
   const local = fs.readdirSync(repo).filter((name) => /^\.env(\.|$)|^\.venv$/.test(name) && !all.has(name));
-  if (local.length)
+  if (local.length) {
+    const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -s" : "cp";
     hints.push(
-      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, add it to setup, for example: cp "$TEAMLEAD_MAIN/${local[0]}" .`,
+      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, add it to setup, for example: ${copy} "$TEAMLEAD_MAIN/${local[0]}" .`,
     );
+  }
   return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };
 }
 
