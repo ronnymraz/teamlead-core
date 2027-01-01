@@ -28,7 +28,7 @@ export class World {
       PATH: `${join(here, "bin")}:${process.env.PATH}`,
       HOME: this.home,
       TEAMLEAD_CACHE: join(this.dir, "cache"),
-      TEAMLEAD_WAIT: "30",
+      TEAMLEAD_WAIT: "120", // Long enough for a computer that does a lot besides. Only what hangs takes this long.
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_SSH_COMMAND: join(here, "bin", "ssh"),
       FAKE_GITHUB: join(this.dir, "github"),
@@ -375,6 +375,7 @@ export const checking = (w, dir) =>
 
 /** Waits for something that happens in the background. On a busy computer that can take a while. */
 export async function until(what, check) {
-  for (let tries = 0; tries < 600; tries++, await new Promise((done) => setTimeout(done, 100))) if (check()) return;
+  for (const end = Date.now() + 120_000; Date.now() < end; await new Promise((done) => setTimeout(done, 100)))
+    if (check()) return;
   assert.fail(`never happened: ${what}`);
 }

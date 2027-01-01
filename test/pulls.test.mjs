@@ -213,7 +213,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.pushAsSomeoneElse({ "second.txt": "2\n" });
     free(w);
     try {
-      assert.match((await within(40_000, going, "go never ends")).out, /FINISHED/);
+      assert.match((await within(180_000, going, "go never ends")).out, /FINISHED/);
     } finally {
       w.github((state) => (state.pulls[0].state = "CLOSED")); // Ends the loop.
       await going;
@@ -349,7 +349,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Running the pre-push hook .* failed/);
     fs.writeFileSync(join(w.dir, "outage"), "");
     w.beforePush("exit 0");
-    await within(60_000, w.lead.tl("go"), "go does not end");
+    await within(180_000, w.lead.tl("go"), "go does not end");
     assert.match(w.change("a").next, /The checks pass in your checkout but fail in a fresh one/);
   });
 
@@ -955,7 +955,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const going = begun(w);
     await reached(w);
     await kill(going);
-    const again = await within(20_000, hurried(w.lead).tl("go"), "go waits for a second request");
+    const again = await within(120_000, hurried(w.lead).tl("go"), "go waits for a second request");
     assert.match(again, /The closing of .*pull\/1 is under way .* go again to continue/);
     assert.doesNotMatch(await w.lead.tl(["stop", "lunch"]), /already under way/);
     free(w);

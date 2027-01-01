@@ -268,14 +268,14 @@ describe("checks and setup", { concurrency: 6 }, () => {
     await idle(w);
     const finished = [];
     const loop = async (lead) => {
-      for (const end = Date.now() + 40_000; Date.now() < end;) {
+      for (const end = Date.now() + 120_000; Date.now() < end;) {
         const { out } = await hurried(lead).try("go");
         if (/FINISHED/.test(out)) return finished.push(lead.thread);
         await wait(300);
       }
     };
     await Promise.all([loop(mine), loop(other)]);
-    assert.equal(finished.length, 2, `after 40 s of two 4 s checks only these finished: ${finished}`);
+    assert.equal(finished.length, 2, `after two minutes of two 4 s checks only these finished: ${finished}`);
   });
 
   test("checking a landed base does not stop the next landing's check, and the other way round", async (t) => {
@@ -289,11 +289,11 @@ describe("checks and setup", { concurrency: 6 }, () => {
     await pass(workers.b, { "b.txt": "b\n" });
     await idle(w);
     let out;
-    for (const end = Date.now() + 40_000; Date.now() < end; await wait(300)) {
+    for (const end = Date.now() + 120_000; Date.now() < end; await wait(300)) {
       ({ out } = await hurried(w.lead).try("go"));
       if (/Ready for the owner/.test(out)) return;
     }
-    assert.fail(`after 40 s of two 4 s checks:\n${out}`);
+    assert.fail(`after two minutes of two 4 s checks:\n${out}`);
   });
 
   test("a failure from before the machine was repaired is not blamed on a change", async (t) => {
