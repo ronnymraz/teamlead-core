@@ -5,7 +5,7 @@ import { isDeepStrictEqual as same } from "node:util";
 import { assertLaunchBudget, budgetSummary } from "./budget.mjs";
 import { hostEpoch, overlaps, writeClaim } from "./claims.mjs";
 import { hash, requireThat as check } from "./files.mjs";
-import { continuationGate, evaluationGate, evaluationReady } from "./evaluation.mjs";
+import { continuationGate, dependencyAccepted, evaluationGate, evaluationReady, inspectionRecovery } from "./evaluation.mjs";
 import { correctionScope } from "./review-policy.mjs";
 import { checkStatus, remainingCorrections } from "./integration.mjs";
 import { active, apply, current, occupancy, reservationRoute } from "./policy.mjs";
@@ -77,6 +77,8 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
   const last = current(t);
   check(!active(last), "Unresolved attempt: " + last?.state);
   check(!t.hold, "Fresh Gemini assessment required");
+  const recovery = inspectionRecovery(s, t);
+  check(!recovery, recovery?.next);
   check(!["accepted", "completed"].includes(t.state), "Already " + t.state);
   if (last?.interruption && !last.reassigned) {
     const context = rotationContext(s, t);
@@ -95,7 +97,7 @@ function eligible(s, t, event, project, { catalog, capacity }, p) {
   if (t.assignment.role === "evaluation") evaluationReady(s, t);
   else {
     for (const id of t.deps)
-      check(s.tasks.find((other) => other.id === id)?.state === "accepted", "Dependency pending: " + id);
+      check(dependencyAccepted(s, id), "Dependency pending: " + id);
   }
   if (subject.state === "blocked") {
     check(remainingCorrections(s, t) !== 0, "Correction limit reached");

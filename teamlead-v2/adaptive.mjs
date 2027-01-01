@@ -1,6 +1,8 @@
 import { isDeepStrictEqual as same } from "node:util";
 import { active, requestId } from "./controls.mjs";
-import { evaluationCurrent, evaluationGate, evaluationReady } from "./evaluation.mjs";
+import {
+  dependencyAccepted, evaluationCurrent, evaluationGate, evaluationReady, inspectionDependents, inspectionMismatch,
+} from "./evaluation.mjs";
 import { hash, requireThat as check } from "./files.mjs";
 import { checkStatus, lastCheck, remainingCorrections } from "./integration.mjs";
 import { approvedAssignments, authorizeReservation } from "./proposal.mjs";
@@ -315,13 +317,13 @@ export function progressEvidence(s, id) {
   const onResult = (e) => e.id === id && e.attempt === attempt && e.commit === commit &&
     e.rev > resultRev;
   const verification = accepted && t.checks.findLast((e) => onResult(e) && e.rev < accepted.rev);
-  const verified = Boolean(result && t.state === "accepted" && !t.stale &&
+  const verified = Boolean(result && t.state === "accepted" && !t.stale && !inspectionMismatch(s, t) &&
     status === "passed" && stated(passed.proof) && verification?.pass === true &&
     stated(verification.proof) && !t.checks.some((e) => onResult(e) && !e.pass && e.rev > accepted.rev) &&
     !t.reviews.some((e) => onResult(e) && e.reject && e.rev > accepted.rev) && clearResult(t, a) &&
     !openQuestions(t).length && t.deps.every((dep) => {
       const upstream = s.tasks.find((task) => task.id === dep);
-      return upstream?.state === "accepted" && !upstream.stale && upstream.commit === t.pins?.[dep];
+      return dependencyAccepted(s, dep) && !upstream.stale && upstream.commit === t.pins?.[dep];
     }));
   const baseline = t.remedies?.findLast((r) => r.attempt === attempt)?.baseline ??
     t.attempts.slice(0, -1).findLast((prior) => prior.commit)?.commit ?? a.base;
@@ -572,7 +574,8 @@ export function actionOwnership(s, t, decision = {}) {
     s.proposal?.status === "approved" &&
     !approvedAssignments(s).some((item) => item.id === t.id) &&
     !active(t.attempts.at(-1)) &&
-    t.state !== "accepted"
+    (t.state !== "accepted" || inspectionMismatch(s, t)) &&
+    !inspectionDependents(s, t).length
   )
     return status("superseded");
   if (s.phase === "closed") return status("closed");
@@ -585,7 +588,7 @@ export function actionOwnership(s, t, decision = {}) {
     return status("blocker");
   const ready = t.assignment?.role === "evaluation"
     ? evaluationDependency(s, t)
-    : t.deps.every((id) => s.tasks.find((item) => item.id === id)?.state === "accepted");
+    : t.deps.every((id) => dependencyAccepted(s, id));
   if (!ready) return status("dependency");
   const { reason } = decision;
   if (["starts", "deadline", "assignments"].includes(reason)) return status("limit");

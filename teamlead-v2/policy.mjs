@@ -8,6 +8,7 @@ import {
   continuationGate, continuationPlan, continuationSubject, consumeContinuationDecision,
   releaseContinuationDecision, retireClearedQueues, settleContinuationEvaluation,
   continuationAvailability, queueContinuationEvaluation, applyContinuationResolution,
+  dependencyAccepted, inspectionMismatch, inspectionRecovery,
   evaluationAvailability, evaluationCurrent, evaluationGate, evaluationReady,
   queueEvaluation, reserveEvaluation, settleEvaluation,
 } from "./evaluation.mjs";
@@ -86,7 +87,7 @@ const task = (s, id) => {
 function fresh(s, t) {
   if (t.assignment?.role === "evaluation") return evaluationCurrent(s, t);
   return t.deps.every(
-    (id) => task(s, id).state === "accepted" && t.pins[id] === task(s, id).commit,
+    (id) => dependencyAccepted(s, id) && t.pins[id] === task(s, id).commit,
   );
 }
 function invalidate(s) {
@@ -126,6 +127,8 @@ function charge(s, t, e, attempt, released) {
   const gate = evaluationGate(s, t);
   check(!gate, gate);
   check(!t.evaluation || t.evaluation.status === "complete", "Finish the queued evaluation first.");
+  const recovery = inspectionMismatch(s, t) && inspectionRecovery(s, t);
+  check(!recovery, recovery?.next);
   const review = t.assignment?.role === "review";
   const prior = t.remedies?.at(-1);
   const retry = terminalRetry(t) && prior?.attempt === current(t).key;
@@ -354,7 +357,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
         s.proposal.status === "approved" && e.proposal === s.proposal.key &&
         s.proposal.tasks.some((item) => isDeepStrictEqual(item, assignment)) &&
         e.session === s.history[0].at && sha(e.commit) && str(e.result) &&
-        t.deps.every((id) => task(s, id).state === "accepted"),
+        t.deps.every((id) => dependencyAccepted(s, id)),
         "Need the approved lead integration and its current session, dependencies and exact result.");
       const { target, driverKind, host, base } = assignment;
       check(catalog?.inheritedProviderInstanceId === target.providerInstanceId &&
@@ -387,7 +390,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       );
       check(occupancy(s) < seatsOf(s), "Queue until a slot frees");
       if (t.assignment.role === "evaluation") evaluationReady(s, t);
-      else check(t.deps.every((id) => task(s, id).state === "accepted"), "Dependency pending");
+      else check(t.deps.every((id) => dependencyAccepted(s, id)), "Dependency pending");
       check(
         sha(e.base) &&
           str(e.strategy) &&
@@ -815,8 +818,10 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       (t.resolved ??= []).push(r.key);
       break;
     }
-    case "accept":
+    case "accept": {
       evidence();
+      const mismatch = inspectionMismatch(s, t);
+      check(!mismatch, inspectionRecovery(s, t)?.next ?? mismatch);
       check(t.assignment?.role !== "evaluation", "Evaluation is advisory, never local acceptance.");
       check(!evaluationGate(s, t), "Finish the independent evaluation first.");
       check(s.phase === "open", "Resume first");
@@ -839,6 +844,7 @@ export function apply(s, e, { catalog, captureDelivery, verifyBase, defaultWorkf
       t.decisions.push(e);
       t.state = "accepted";
       break;
+    }
     case "pause":
     case "halt":
       check(str(e.reason), "Record owner direction");

@@ -75,6 +75,15 @@ function attemptFailed(task, attempt) {
   return false;
 }
 
+// Only a review of an implementation supplies a verdict, so only that has an evaluator. Any
+// other review task is a standalone inspection. An unreadable dependency proves neither.
+export const standaloneInspection = (board, task) =>
+  task?.assignment?.role === "review" &&
+  task.deps.every((id) => {
+    const role = board.tasks.find((t) => t.id === id)?.assignment?.role;
+    return role !== undefined && role !== "implementation";
+  });
+
 // Canonical, tamper-evident snapshot of why a task needs a continuation/retry decision.
 // Works uniformly for review rejections, failed checks without reviews, assessment holds,
 // and bare attempt failures/cancellations without any commit or report.
