@@ -71,9 +71,10 @@ function view(run, change) {
       if (question(run, change)) return ["Waiting for you", `Lands after your OK: ${question(run, change)}`];
       const { status, pr } = landingOf(run, change) ?? {};
       if (status === "blocked" && !pr) return ["Needs the lead", "It cannot land yet"];
-      const earlier = run.landings.find((landing) => landing.state === "open" && landing.repo === change.repo)?.pr;
-      const waits = earlier && run.places[change.repo].land === "ask"; // Otherwise it can still join that one.
-      return LANDING[status] ?? ["Ready", waits ? `Lands after ${earlier}` : "Lands next"];
+      const waiting = waitingOn(run, change);
+      const open = run.landings.find((landing) => landing.state === "open" && landing.repo === change.repo)?.pr;
+      if (!waiting.length && open && run.places[change.repo].land === "ask") waiting.push(open); // Nothing joins it.
+      return LANDING[status] ?? ["Ready", waiting.length ? `Lands after ${waiting.join(", ")}` : "Lands next"];
     }
     case "landed":
       return ["Landed", change.pr ?? ""];

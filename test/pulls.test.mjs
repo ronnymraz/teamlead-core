@@ -584,6 +584,17 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.gitIn(bare(w), "merge-base", "--is-ancestor", before, published(w, 1)); // Fails when history was rewritten.
   });
 
+  test("a finished change says which change it waits for", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    await direct(w, "a", "The review found a typo.");
+    await pass(b, { "b.txt": "b\n" });
+    assert.equal(w.change("b").next, "Lands after a");
+  });
+
   test("with ask, a pull request keeps its changes and gets their fixes, and a later change goes into the next one", async (t) => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { a, b, c } = (await begin(w, [change("a"), change("b"), change("c")])).workers;
