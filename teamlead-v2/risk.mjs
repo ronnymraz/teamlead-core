@@ -534,8 +534,10 @@ function typeTokens(tokenizer, original, position) {
     }
     // Follow each reachable declaration once per namespace. A queried
     // schema can compose several other values without repeating typeof.
-    // Destructured typeof roots, object method inference and inference
-    // across calls are outside this module-local declaration walk.
+    // This module-local walk can miss destructured typeof roots, schemas
+    // exported without a local typeof, callbacks in z.lazy/Schema.suspend,
+    // constants in extends Schema.Class/Schema.TaggedError, object method
+    // inference and inference across calls.
     const dataValue = (id) => valueDeclarations.has(id) && !functions.has(id);
     for (const { id, value } of pending) {
       const ranges = (value ? valueDeclarations : declarations).get(id) ?? [];
@@ -576,7 +578,7 @@ function typeTokens(tokenizer, original, position) {
         if (
           token.type.label === "name" &&
           ![".", "?."].includes(tokens[i - 1]?.type.label) &&
-          tokens[i + 1]?.type.label !== ":" &&
+          !(tokens[i + 1]?.type.label === ":" && ["{", ","].includes(tokens[i - 1]?.type.label)) &&
           dataValue(token.value)
         )
           include(token.value, true);
@@ -675,12 +677,13 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
     }
   }
 
-  // This comparison tracks local control flow.
+  // Follow unconditional block tails only. Nested ifs, try/catch and
+  // labelled loop exits can escape this local control-flow comparison.
   // Promise then/catch chains, IIFEs, error collectors, object-literal
   // receivers, computed keys, closures read before writes, local guard
   // wrappers and swaps of the same callee can escape this comparison.
   function exitKind(branch) {
-    if (branch?.type === "BlockStatement" && branch.body.length === 1) branch = branch.body[0];
+    while (branch?.type === "BlockStatement" && branch.body.length) branch = branch.body.at(-1);
     if (branch?.type === "BreakStatement" || branch?.type === "ContinueStatement") return "loop";
     if (branch?.type === "ReturnStatement" || branch?.type === "ThrowStatement") return "function";
   }
@@ -783,7 +786,7 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
             // bindings, leaving fresh post-guard locals independent.
             const exit = exits.get(child[i]);
             if (exit && guarded !== true) {
-              if (exit === "loop" || env.functionScope.callback) guarded = true;
+              if (exit === "loop") guarded = true;
               else guarded = child[i];
             }
           }
@@ -871,7 +874,13 @@ function syntax({ parse, tokenizer }, original, typescript, context) {
           if (env.mark(id, n.type === "VariableDeclarator")) revisit = true;
         }
       }
-      if ((sensitive || controlSensitive === true) && n.type === "ReturnStatement")
+      // Even a fresh local returned by a callback can carry the guard's decision.
+      if (
+        (sensitive ||
+          controlSensitive === true ||
+          (controlSensitive && env.functionScope.callback)) &&
+        n.type === "ReturnStatement"
+      )
         env.functionScope.returnsSensitive = true;
     }
     return sensitive;
@@ -1431,10 +1440,10 @@ function componentImports(path, source) {
   }
   // Keep text nodes together. An apostrophe, URL or glob in markup
   // must not start a JS string or comment spanning the next import.
-  // Inline tags can follow words or parentheses. Stop before calls or
-  // arrows so generic arguments and comparisons cannot swallow imports.
+  // Inline tags can follow words or parentheses. Exclude generic calls
+  // and stop text before arrows, import calls and new module statements.
   const markup =
-    /<(?!script\b)(?:[a-z][\w.:-]*(?:\s[^<>{}]*)?)?>(?:(?!=>|\b(?:import|require)\s*[(\/])[^<{};])*(?=<\/?[a-z>]|\{)/i;
+    /<(?!script\b)(?:[a-z][\w.:-]*(?:\s(?:(?!\b(?:import|require)\s*\()[^<>{}])*)?)?>(?!\s*\()(?:(?!=>|\b(?:import|require)\s*[(\/]|[\r\n]\s*(?:import|export)\b)[^<{};])*(?=<\/?[a-z>]|\{)/i;
   const script =
     /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]/;
   const tokens = new RegExp(markup.source + "|" + script.source, "gi");
