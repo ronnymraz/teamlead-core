@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { family, host, settings } from "./config.mjs";
 import { contains, dirty, git, head, merge, resetTo, short, tryGit } from "./git.mjs";
-import { checkTree, duration, prepare, tail } from "./jobs.mjs";
+import { checkTree, duration, knownCheck, prepare, stopJobs, tail } from "./jobs.mjs";
 import { addReviewer, nextAgent, riskyPaths } from "./plan.mjs";
 import { CACHE, fail, loadRun, mainCheckout, now, openRuns, update } from "./store.mjs";
 import { INACTIVE, openFindings, to } from "./status.mjs";
@@ -204,6 +204,8 @@ async function runChecks({ change }, config, commit) {
   if (ready?.status === "running") return { wait: "The checkout is still being prepared. Run the same command again." };
   if (ready?.status === "failed")
     fail(`Preparing the checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
+  // Checks of an older commit would run on these files, and get in the way of the new ones.
+  if (knownCheck(dir, commit, config)?.status !== "running") await stopJobs(dir);
   const job = await checkTree(dir, commit, config, change.repo);
   if (job.status === "running") {
     const usual = job.usual ? ` (usually about ${duration(job.usual)})` : "";

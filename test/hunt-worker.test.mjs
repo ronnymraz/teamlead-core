@@ -153,4 +153,19 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     assert.match(next.brief, /F1 {2}Wrong text/);
     assert.match(await next.tl("finish"), /F1 {2}Wrong text/, "the rejected version is not reviewed again");
   });
+
+  test("checks of an older commit do not disturb those of the next one in the same folder", async (t) => {
+    const w = world(t, {
+      files: { "check.sh":
+          'test -e a.txt || exit 0\nport="$TEAMLEAD_MAIN/../port"\nif test -e "$port" && kill -0 "$(cat "$port")"; then echo "port is in use"; exit 1; fi\necho $$ > "$port"\nsleep 3\n',
+     },
+    });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    worker.env = { ...worker.env, TEAMLEAD_WAIT: "1" };
+    assert.match(await worker.tl("finish"), /still running/);
+    commit(worker, { "a.txt": "b\n" });
+    worker.env = { ...worker.env, TEAMLEAD_WAIT: "20" };
+    assert.match(await worker.tl("finish"), /ready for review/);
+  });
 });
