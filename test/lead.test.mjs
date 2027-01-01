@@ -780,7 +780,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     await w.lead.tl("plan", { land: "pr", changes: [risky] });
     const OPEN = /does not answer what still waits for their OK: a, purge\./;
     assert.match(await w.lead.tl(["stop", "lunch"]), OPEN);
-    await w.lead.refuses("go", OPEN);
+    assert.match(await w.lead.tl("go"), OPEN);
     await w.lead.refuses(["approve", "go on"], /The run is stopped\. When the owner wants .* continue "their words"/);
     const [out] = await Promise.all([1, 2].map(() => w.lead.tl(["continue", "go on"])));
     for (const said of [out, await w.lead.tl(["continue", "go on"])]) assert.deepEqual(ids(said), []);

@@ -1027,7 +1027,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       assert.match(out, refused ? /^STATUS[\s\S]*The run is stopped/ : /^LANDED {2}a[\s\S]*The run is stopped/);
       assert.deepEqual([calls(out), w.run().phase], [[], "stopped"]);
       assert.equal(w.change("a").state, refused ? "passed" : "landed");
-      await w.lead.refuses("go", /The run is stopped/);
+      assert.match((await w.lead.try("go")).out, /The run is stopped/);
       assert.equal(starts(w), ran, "something was started");
     });
 
