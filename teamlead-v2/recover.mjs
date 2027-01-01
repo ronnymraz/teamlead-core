@@ -2,7 +2,7 @@
 // and answers with fixed text and names, never with text written in a project.
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { listRuns, loadRun, mainCheckout } from "./store.mjs";
+import { listRuns, mainCheckout, openRuns } from "./store.mjs";
 import { inProgress } from "./status.mjs";
 import { skill, tl, tlFor } from "./text.mjs";
 
@@ -25,18 +25,17 @@ export const hasOpenRun = (cwd) => {
 export function recover(cwd, thread) {
   const root = thread && mainCheckout(cwd);
   if (!root) return "";
-  for (const row of open(root)) {
-    const run = loadRun(root, row.id);
+  for (const run of openRuns(root).filter((entry) => NAME.test(entry.id))) {
     if (run.lead === thread) {
       const state = {
         draft: `Its plan is waiting for the owner's OK. Launch nothing before that. Show the plan again if they have not seen it: ${tl("status")}`,
         active: `Run ${tl("go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory.`,
         stopped: "The owner stopped it. Start and land nothing until they say to continue.",
       }[run.phase];
-      return `You lead the TeamLead run ${row.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context. ${MAIN_ONLY}`;
+      return `You lead the TeamLead run ${run.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context. ${MAIN_ONLY}`;
     }
     for (const change of run.changes.filter((entry) => inProgress(entry) && NAME.test(entry.id))) {
-      const name = `${row.id}/${change.id}`;
+      const name = `${run.id}/${change.id}`;
       if (change.thread === thread)
         return `You are the worker of ${name} in a TeamLead run. Run ${tlFor(run, change, "start")} to see your brief and the next step. ${MAIN_ONLY}`;
       const reviewer = change.reviewers.find((entry) => entry.thread === thread && entry.pending);

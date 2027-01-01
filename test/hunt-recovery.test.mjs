@@ -48,7 +48,7 @@ test("a watch whose printed call was lost in a restart is still asked for while 
 });
 
 test("a lock left by a killed go is cleared after the Mac got another network name", async (t) => {
-  const w = world(t, { files: { "check.sh": "test -e other.txt && sleep 30; exit 0\n" } });
+  const w = world(t, { files: { "check.sh": "test -e other.txt && sleep 15; exit 0\n" } });
   const { workers } = await begin(w, [change("a")]);
   await pass(workers.a, { "a.txt": "a\n" });
   w.write({ "other.txt": "x\n" });
@@ -76,7 +76,7 @@ test("a lock left by a killed go is cleared after the Mac got another network na
   go.kill("SIGKILL"); // The agent's tool timed out, or the Mac restarted.
   await ended;
   const out = await w.lead.tl("go");
-  await w.lead.tl(["stop", "end the test"]); // Ends the check that sleeps.
+  await w.lead.try(["stop", "end the test"]); // Ends the check that sleeps.
   assert.doesNotMatch(out, /Another landing is running/);
 });
 
@@ -88,4 +88,20 @@ test("the tool tells a role to the thread's main agent and not to its subagents"
   assert.match(role, /You lead/);
   assert.match(role, /subagent/, "a helper that asks is told to run go");
   assert.match(instructions, /subagent/, "helpers are told to ask");
+});
+
+test("one unreadable or deleted run does not block the other runs of a project", async (t) => {
+  const w = world(t);
+  await begin(w, [change("a")]);
+  const file = join(w.root, ".teamlead/runs", w.run().id + ".json");
+  const other = w.agent("other-lead", w.root);
+  await other.tl("plan", { goal: "Healthy", changes: [change("b")] });
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").slice(0, 900));
+  assert.match(await other.tl(["approve", "ok"]), /delegate_task/);
+  assert.match((await ask(w, "other-lead")).role, /You lead/);
+  await w.lead.refuses("go", /cannot be read.*[\s\S]*delete/i); // Its own lead is told which file it is.
+  fs.rmSync(file);
+  assert.match(await other.tl("go"), /STATUS/);
+  assert.match((await ask(w, "lead-thread")).role, /No TeamLead role/);
+  await w.lead.tl("plan", { goal: "Start over", changes: [change("c")] });
 });

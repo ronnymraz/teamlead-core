@@ -136,23 +136,41 @@ export function runsFolder(root) {
   return join(root, ".teamlead", "runs");
 }
 
-/** One row per run, newest first. */
-export const listRuns = (root) => JSON.parse(read(join(runsFolder(root), "index.json")) ?? "[]");
+/** One row per run, newest first. Deleting a run's file is how a broken one is given up. */
+export const listRuns = (root) =>
+  JSON.parse(read(join(runsFolder(root), "index.json")) ?? "[]").filter((row) =>
+    fs.existsSync(join(runsFolder(root), row.id + ".json")),
+  );
 
 export function loadRun(root, id) {
   if (!RUN_ID.test(id)) fail(`"${id}" is not a run name.`);
-  const text = read(join(runsFolder(root), id + ".json"));
+  const file = join(runsFolder(root), id + ".json");
+  const text = read(file);
   if (text === null) fail(`There is no run "${id}" in ${root}.`);
-  const run = JSON.parse(text);
+  const giveUp = `Tell the owner. If they give the run up, delete ${file}. Branches and commits stay.`;
+  let run;
+  try {
+    run = JSON.parse(text);
+  } catch (error) {
+    fail(`Run ${id} cannot be read: ${error.message}. ${giveUp}`);
+  }
   if (run.version !== VERSION)
-    fail(`Run ${id} has state version ${run.version}. This TeamLead reads version ${VERSION}.`);
+    fail(`Run ${id} has state version ${run.version}. This TeamLead reads version ${VERSION}. ${giveUp}`);
   return run;
 }
 
+/** Runs in progress. One that cannot be read stops the thread that leads it, and nobody else. */
 export const openRuns = (root) =>
   listRuns(root)
     .filter((row) => row.phase !== "done")
-    .map((row) => loadRun(root, row.id));
+    .flatMap((row) => {
+      try {
+        return [loadRun(root, row.id)];
+      } catch (error) {
+        if (!(error instanceof Problem) || row.lead === process.env.T3CODE_THREAD_ID) throw error;
+        return [];
+      }
+    });
 
 /** Loads a run, lets edit change it and saves it, all under the project's lock. */
 export const update = (root, id, edit) =>
