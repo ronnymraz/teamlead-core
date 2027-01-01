@@ -130,7 +130,7 @@ export const turnsRisky = ({ risk, files }, touched) =>
  * when the lists offer that. Otherwise the best remaining choice is used and marked, so the plan shows it.
  */
 export function assign(change, settings) {
-  if (!settings.builder?.length || !settings.reviewer || !settings.judge)
+  if (!settings.builder.length || !settings.saved.reviewer || !settings.saved.judge)
     fail(`No agents are configured yet. Call orchestrator_capabilities once, choose models, and save them for all projects:
   ${tl('config --global builder "codex gpt-6.3-astra high"')}
   ${tl('config --global reviewer "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high"')}
@@ -147,12 +147,13 @@ List several in order of preference. Builder, reviewer and judge work best from 
   if (change.stage === "judge") change.stage = "review"; // New reviewers read the whole change.
 }
 
-/** Who would review a change besides those who already do. */
+/** Who would review a change besides those who already do, if anyone. */
 export const nextReviewer = (change, settings) =>
   prefer(settings.reviewer, [change.builder, ...change.reviewers.map((reviewer) => reviewer.agent)]);
 
 export function addReviewer(change, settings, slot) {
   const agent = nextReviewer(change, settings);
+  if (!agent) return; // The project's own review was turned off since this change was planned.
   change.reviewers.push({ slot, agent, tries: 1, same: family(agent) === family(change.builder), pending: true });
 }
 
@@ -160,7 +161,7 @@ export function addReviewer(change, settings, slot) {
 export const judgeOf = (change, settings, reporters) =>
   prefer(settings.judge, [change.builder, ...reporters.map((reviewer) => reviewer.agent)]);
 
-/** The first candidate from a maker that is not in use, dropping the least important conflict first. */
+/** The first candidate from a maker that is not in use, dropping the least important conflict first, if there is any. */
 function prefer(candidates, used) {
   for (let keep = used.length; keep > 0; keep--) {
     const taken = used.slice(0, keep).map(family);

@@ -278,6 +278,34 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /FINISHED/);
   });
 
+  test("setup installs the hooks that a push from the landing checkout needs, as it does for the owner", async (t) => {
+    const hook = '#!/bin/sh\n. hooks/_/helper.sh\necho ran >> "$TEAMLEAD_MAIN/../pushes"\n';
+    const setup = 'test -n "$CI" || { mkdir -p hooks/_ && touch hooks/_/helper.sh; }'; // Servers need no hooks.
+    const files = { ".gitignore": "hooks/_/\n", "hooks/pre-push": hook };
+    const w = world(t, { github: true, files, settings: { setup } });
+    fs.chmodSync(join(w.root, "hooks/pre-push"), 0o755);
+    w.commitAsOwner({ "hooks/pre-push": hook });
+    w.git("push", "-q", "origin", "main");
+    w.git("config", "core.hooksPath", "hooks");
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.ok(fs.existsSync(join(w.dir, "pushes")), "the hook did not run");
+  });
+
+  test("a hook that lacks something in a new checkout is explained", async (t) => {
+    const w = world(t, { github: true, files: { ".gitignore": "tool\n" } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    w.beforePush("test -e tool || { echo 'no tool'; exit 1; }");
+    assert.match(
+      await w.lead.tl("go"),
+      /was refused:\nno tool[\s\S]*new checkout[\s\S]*add that to setup: .*config setup/,
+    );
+    await w.lead.tl(["config", "setup", "touch tool"]);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
   test("a pre-push hook does not run while setup still prepares the checkout for it", async (t) => {
     const setup = 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done; touch tool';
     const settings = { land: "push", check: "none", setup };
@@ -587,6 +615,59 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.throws(() => w.landed("temp.txt", "origin/main"), "the owner had taken it back");
   });
 
+  test("what the owner takes off the base branch while a push connects does not return with it", async (t) => {
+    const w = world(t, { github: true, settings: { land: "push" } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    const before = w.gitIn(bare(w), "rev-parse", "main");
+    w.pushAsSomeoneElse({ "temp.txt": "x\n" });
+    const back = `git -C '${bare(w)}' update-ref refs/heads/main ${before}`;
+    const ssh = `#!/bin/sh\ncase "$*" in *receive-pack*) ${back} ;; esac\nexec '${w.env.GIT_SSH_COMMAND}' "$@"\n`;
+    w.env.GIT_SSH_COMMAND = join(w.dir, "ssh");
+    fs.writeFileSync(w.env.GIT_SSH_COMMAND, ssh, { mode: 0o755 });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
+    assert.throws(() => w.landed("temp.txt", "origin/main"), "the owner had taken it back");
+  });
+
+  for (const end of [
+    ["stop", "wait"],
+    ["drop", "a", "the owner does not want it"],
+  ])
+    test(`nothing else is tried for a merge that GitHub refuses after ${end[0]}`, async (t) => {
+      const { w, going } = await sending(t, undefined, "merge");
+      w.github((state) => (state.linear = true)); // Another way of merging would work.
+      await w.lead.tl(end);
+      free(w);
+      assert.doesNotMatch(await going, /LANDED/);
+      const { log, pulls } = w.github();
+      assert.equal(log.filter((entry) => entry === "pr merge").length, 1);
+      assert.equal(pulls[0].state, end[0] === "stop" ? "OPEN" : "CLOSED");
+    });
+
+  test("stop names a pull request that a merge queue still has, and continue tells that it landed", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.queue = true));
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /It can be in a merge queue/);
+    assert.match(await w.lead.tl(["stop", "not now"]), /pull\/1 stays open\..*merge queue/);
+    w.github((state) => delete state.queue);
+    w.mergePull(1);
+    assert.match(await w.lead.tl(["continue", "go on"]), /1 of 1 changes landed/);
+  });
+
+  test("no pull request is opened after stop for a branch that was still being pushed", async (t) => {
+    const { w, going } = await sending(t, undefined, "pr");
+    await w.lead.tl(["stop", "wait"]);
+    free(w);
+    await going;
+    assert.deepEqual(w.github().pulls, []);
+    await w.lead.tl(["continue", "go on"]);
+    assert.match(await w.lead.tl("go"), /LANDED {2}a|\ba: landed/i);
+  });
+
   test("drop says when a push is already under way", async (t) => {
     const { w, going } = await sending(t);
     const dropped = await w.lead.tl(["drop", "a", "the owner does not want it"]);
@@ -651,6 +732,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     test(`after a stop, go tells how a push ended that ${refused ? "was refused" : "arrived"}, and starts nothing`, async (t) => {
       const w = await cutOff(t);
       await w.lead.tl(["stop", "wait"]);
+      assert.match(await hurried(w.lead).tl("go"), /A push from .* is under way .* go again to see how it ends/);
       if (refused) fs.appendFileSync(join(w.root, ".git/hooks/pre-push"), "exit 1\n"); // Read while it runs.
       free(w);
       await until("the push ends", () => jobs(w).every((job) => job.status !== "running"));

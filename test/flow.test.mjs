@@ -345,6 +345,37 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /FINISHED/);
   });
 
+  test("workers and reviewers are told which rules the project has", async (t) => {
+    const w = world(t);
+    w.write({ ".teamlead/rules.md": "Be kind.\n" });
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    const [reviewer] = await hand(a);
+    for (const { brief } of [a, reviewer]) {
+      const rules = brief.match(/PROJECT RULES\n(.*)/)[1];
+      for (const file of ["AGENTS.md", "CLAUDE.md", join(w.root, ".teamlead/rules.md")])
+        assert.ok(rules.includes(file), `${file} is missing in: ${rules}`);
+    }
+  });
+
+  test("an agent that ended is not replaced after its setting became none", async (t) => {
+    const w = world(t);
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    commit(b, { "b.txt": "b\n" });
+    await hand(a); // This reviewer never answers.
+    await submit((await hand(b))[0], block());
+    await hand(b); // Neither does this judge.
+    await w.lead.tl("config reviewer none");
+    await w.lead.tl("config judge none");
+    assert.match(await a.tl("finish --new-reviewer"), /is done/);
+    assert.match(await b.tl("finish --new-reviewer"), /FIX THESE FINDINGS/);
+    assert.match(
+      await w.lead.tl("report"),
+      /a: claude-opus-5-6 high gave no answer, and TeamLead's review was turned off/,
+    );
+  });
+
   test("the lead can build a small change itself", async (t) => {
     const w = world(t);
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });

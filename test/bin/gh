@@ -100,6 +100,7 @@ if (area === "repo") {
   if (now.headRefOid !== option("--match-head-commit")) die("head moved");
   if (now.mergeStateStatus !== "CLEAN") die(`not mergeable: ${now.mergeStateStatus}`);
   if (state.linear && args.includes("--merge")) die("GraphQL: Merge commits are not allowed on this repository. (mergePullRequest)");
+  if (state.queue) process.exit(0); // The merge queue takes it from here.
   if (state.beforeMerge) {
     // Someone else's commit arrives between the last look and the merge.
     git("update-ref", `refs/heads/${pull.base}`, state.beforeMerge);

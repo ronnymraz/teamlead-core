@@ -262,8 +262,7 @@ const EFFORT = {
 
 /** "codex gpt-6.3-astra high, cursor grok-4.7 reasoning_effort=high fastMode=true" */
 export function parseAgents(text) {
-  if (!text || text === "none") return text ? [] : null;
-  return text.split(",").map((entry) => parseAgent(entry.trim()));
+  return !text || text === "none" ? [] : text.split(",").map((entry) => parseAgent(entry.trim()));
 }
 
 export function parseAgent(text) {

@@ -1,5 +1,7 @@
 // Everything agents are told. Each brief is printed by the command that starts that role, so nobody has to
 // paste instructions between agents.
+import fs from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentName, delegateTarget } from "./config.mjs";
 import { short, tryGit } from "./git.mjs";
@@ -88,12 +90,20 @@ const buildsOn = (run, change) =>
     .map((id) => run.changes.find((other) => other.id === id))
     .filter((other) => other.head && other.state !== "dropped")
     .map((other) => {
-      const place = other.repo === change.repo ? "included in your checkout" : `in ${other.repo}, commit ${other.head}`;
+      const here = change.onto ? "comes in with the Git command at the end" : "included in your checkout";
+      const place = other.repo === change.repo ? here : `in ${other.repo}, commit ${other.head}`;
       return `- ${other.title} (${other.id}): ${place}`;
     })
     .join("\n");
 
-export function workerBrief(run, change, settings, rules) {
+/** What the project expects of every change. Each agent's tool loads only some of these files by itself. */
+const projectRules = ({ repo }) => {
+  const own = join(repo, ".teamlead/rules.md");
+  const more = fs.existsSync(own) ? `, and ${own}` : "";
+  return `the repository's own instructions for agents (AGENTS.md, CLAUDE.md), if it has any${more}`;
+};
+
+export function workerBrief(run, change, settings) {
   const { dir, branch, base } = change;
   return `You build one change in the TeamLead run "${run.goal}".
 
@@ -107,7 +117,7 @@ ${section("WHERE TO LOOK", change.files.join(", "))}${section("BUILDS ON", build
 WHERE YOU WORK
   ${dir}
   Branch ${branch}, started from ${short(base)}. Work only in this folder. The owner's own checkout is ${change.repo}; do not change it.${change.resume ? `\n  An earlier attempt left commits here: git log ${short(base)}..HEAD. Keep what is useful. "git reset --hard ${short(base)}" starts over.` : ""}
-${section("PROJECT RULES", rules ? `Read ${rules} as well as the repository's own agent instructions.` : "")}
+${section("PROJECT RULES", `Read and follow ${projectRules(change)}.`)}
 HOW TO BUILD IT
 - Read the code you will change and everything that calls it before editing. Reuse what is there.
 - Solve the whole problem with the smallest clear change. Add no extra features, settings or rewrites.
@@ -284,7 +294,7 @@ export function reviewBrief(run, change, reviewer, { dir }, findings) {
 
 CHANGE  ${change.title}
 
-${asked(change)}
+${asked(change)}${section("PROJECT RULES", `The change has to follow ${projectRules(change)}. A broken rule is a note, or a finding when it does harm.`)}
 WHAT TO REVIEW
   ${dir}   commit ${change.head}
   git diff ${change.reviewBase} ${change.head}   (${change.size})
@@ -402,11 +412,13 @@ export function planTable(run, settingsOf) {
   for (const change of run.changes.filter((entry) => entry.reviewers.length)) {
     const settings = settingsOf(change.repo);
     const agents = change.reviewers.map((reviewer) => reviewer.agent);
-    if (change.risk !== "high") {
-      agents.push(nextReviewer(change, settings));
-      seconds.add(agentName(agents.at(-1)));
+    // The settings can have changed since the plan was made, so there can be nobody.
+    const second = change.risk !== "high" && nextReviewer(change, settings);
+    if (second) seconds.add(agentName(second));
+    for (const agent of second ? [...agents, second] : agents) {
+      const judge = judgeOf(change, settings, [{ agent }]);
+      if (judge) judges.add(agentName(judge));
     }
-    if (change.judge) for (const agent of agents) judges.add(agentName(judgeOf(change, settings, [{ agent }])));
   }
   const repos = [...new Set(run.changes.map((change) => change.repo))];
   const places = repos.map((repo) => {

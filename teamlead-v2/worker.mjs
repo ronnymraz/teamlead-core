@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { agentName, family, host, settings } from "./config.mjs";
-import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
+import { contains, detach, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, stopJobs, tail } from "./jobs.mjs";
 import { addReviewer, assign, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
 import {
@@ -103,8 +103,7 @@ export async function start(ref, attempt = 1) {
         `Preparing the checkout failed (${job.command}). Log: ${job.log}\n\n${tail(job.log)}\n\nFix it if the cause is in the repository, then run this again. Otherwise: ${text.tlFor(run, change, "ask", ' "what is missing"')}`,
       );
   }
-  const rules = join(change.repo, ".teamlead/rules.md");
-  const brief = text.workerBrief(run, change, config, fs.existsSync(rules) ? rules : null);
+  const brief = text.workerBrief(run, change, config);
   const fresh = change.state === "building" && !openFindings(change).length;
   return fresh ? brief : `${brief}\n\nWHERE IT STANDS\n${next(found)}`;
 }
@@ -238,7 +237,7 @@ async function submit(found) {
     for (const reviewer of fresh.reviewers) {
       // Everyone who reviews a change sees each version of it. Without a judge, only the reviewer that reported a
       // finding can say that it is not real after all.
-      const doubted = !config.judge?.length && openFindings(fresh).some((finding) => finding.by === reviewer.slot);
+      const doubted = !config.judge.length && openFindings(fresh).some((finding) => finding.by === reviewer.slot);
       reviewer.pending = reviewer.head !== commit || doubted;
       Object.assign(reviewer, { startedAt: null, commit: null });
       if (reviewer.pending && reviewer.thread && !text.reachable(reviewer.thread)) reviewer.thread = null;
@@ -312,6 +311,7 @@ const replaceReviewer = (found, slot) =>
     const replaced = (before, after, did) =>
       (change.replaced ??= []).push(`${agentName(before)} gave no answer. ${agentName(after)} ${did} instead.`);
     if (change.state === "judge") {
+      if (config.saved.judge === "none") return settle(change, config); // Then every finding is fixed.
       const agent = nextAgent(change.judge.agent, config.judge, change.builder, agents(reporters(change)));
       replaced(change.judge.agent, agent, "judged");
       change.judge = { agent, tries: change.judge.tries + 1 };
@@ -319,6 +319,13 @@ const replaceReviewer = (found, slot) =>
     }
     const silent = change.reviewers.filter((reviewer) => reviewer.pending && (!slot || reviewer.slot === slot));
     if (change.state !== "review" || !silent.length) fail("No review is waiting.");
+    if (config.saved.reviewer === "none") {
+      // Nobody takes their place. What others have said still counts.
+      for (const { agent } of silent)
+        (change.replaced ??= []).push(`${agentName(agent)} gave no answer, and TeamLead's review was turned off.`);
+      change.reviewers = change.reviewers.filter((reviewer) => !silent.includes(reviewer));
+      return change.reviewers.some((reviewer) => reviewer.pending) ? null : settle(change, config);
+    }
     for (const reviewer of silent) {
       const others = agents(change.reviewers.filter((entry) => entry !== reviewer));
       const agent = nextAgent(reviewer.agent, config.reviewer, change.builder, others);
@@ -381,10 +388,9 @@ async function stand(run, change, reviewer) {
   const own = given(run, change.repo);
   const name = `${nameOf(run, change)}.risk${reviewer.tries > 1 ? reviewer.tries : ""}`; // One may still be running.
   const dir = known || (own && !dirty(own).length ? own : join(WORK, name));
-  if (!fs.existsSync(dir)) git(change.repo, "worktree", "add", "--quiet", "--force", "--detach", dir, change.head);
   await stopJobs(dir);
-  resetTo(dir, "HEAD");
-  git(dir, "checkout", "--quiet", "--detach", change.head);
+  if (fs.existsSync(dir)) resetTo(dir, "HEAD");
+  detach(change.repo, dir, change.head);
   return dir;
 }
 
@@ -592,7 +598,7 @@ function settle(change, config) {
   const open = openFindings(change);
   change.task = null;
   if (!open.length) return to(change, "passed");
-  if (config.judge?.length && unjudged(change).length) {
+  if (config.judge.length && unjudged(change).length) {
     change.judge = { agent: judgeOf(change, config, reporters(change)), tries: 1 };
     return to(change, "judge");
   }

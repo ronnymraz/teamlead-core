@@ -545,17 +545,25 @@ async function pushFrom({ config, out }, commit) {
   return hooked ? landingFolder(repo) : repo;
 }
 
+/** What the lead reads about a push that was refused. */
+function refused(what, job, repo, from) {
+  const hook = `\nA pre-push hook runs in a new checkout here, with only what setup and the checks made. If it lacks something, add that to setup: ${text.tlConfig(repo, 'setup "..."')}`;
+  return `Pushing ${what} was refused:\n${said(job)}${from === repo ? "" : hook}`;
+}
+
 /**
  * Returns null when a commit is on the base branch of the remote, "running" while its push goes on, "moved" when that
  * branch is not where it was, or what is wrong.
  */
-async function pushBase({ repo, config }, commit, from) {
+async function pushBase({ repo, config, base: before }, commit, from) {
   const { remote, base } = config;
-  const job = await push(from, commit, base, config);
+  // The owner can take commits off the branch while Git connects. Hooks that forbid force pushes look for that word in
+  // the command, so with a hook the push is a plain one.
+  const job = await push(from, commit, base, config, from === repo ? before : null);
   if (job.status === "running") return "running";
   if (job.status === "failed") {
-    const other = /^ ! \[.*\((non-fast-forward|fetch first|cannot lock ref|failed to update ref)/m;
-    return other.test(said(job)) ? "moved" : `Pushing to ${remote}/${base} was refused:\n${said(job)}`;
+    const other = /^ ! \[.*\((stale info|non-fast-forward|fetch first|cannot lock ref|failed to update ref)/m;
+    return other.test(said(job)) ? "moved" : refused(`to ${remote}/${base}`, job, repo, from);
   }
   if (contains(repo, fetchBase(repo, config), commit)) return null;
   return `${short(commit)} was pushed to ${remote}/${base}, but fetching ${base} from ${remote} does not show it. Find out where the push went, then run ${text.tl("go")} again.`;
@@ -610,7 +618,7 @@ async function pushLanding(at, landing, batch, commit, words) {
   await note(at, { published: { commit, members: batch.members, onto } }); // First, because the reply can be lost.
   if (landing.pr) gh(["pr", "edit", landing.pr, "--title", words.title, "--body-file", "-"], words.body);
   const job = await push(from, commit, landing.branch, config);
-  if (job.status === "failed") fail(`Pushing ${landing.branch} to ${config.remote} was refused:\n${said(job)}`);
+  if (job.status === "failed") fail(refused(`${landing.branch} to ${config.remote}`, job, repo, from));
   return job.status === "passed";
 }
 
@@ -660,6 +668,7 @@ async function publish(at, landing, batch) {
   let { commit } = landing;
   if (!(await pushLanding(at, landing, batch, commit, words))) return !out.again;
   if (!landing.pr) {
+    if (!wanted(at, batch)) return true; // A hook can have kept the push for long.
     landing = await note(at, { pr: openPullRequest(at, landing, words) });
     out.calls.push(text.call("link_pull_request", { url: landing.pr }));
   }
@@ -736,6 +745,7 @@ async function publish(at, landing, batch) {
     await note(at, { status: "sent" });
     // A rule on the branch can forbid a method that the repository allows. Then the next one is tried.
     for (const method of methods) {
+      if (merged && !wanted(at, batch)) return true;
       merged = await mergePull(landing.pr, commit, method, config);
       if (merged.status !== "failed" || !/not allowed|merge commits|linear/i.test(said(merged))) break;
     }

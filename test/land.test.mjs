@@ -10,7 +10,9 @@ import {
   change,
   checking,
   commit,
+  direct,
   free,
+  hand,
   HELD,
   hold,
   hurried,
@@ -47,6 +49,46 @@ describe("landing", { concurrency: 6 }, () => {
     await workers.b.tl("finish");
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.match(w.landed("base.txt"), /ONE from a and b/);
+  });
+
+  test("direction for a change that came back does not replace why it did and what to take in", async (t) => {
+    const w = world(t);
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "base.txt": "A\ntwo\nthree\nfour\nfive\n" });
+    await pass(b, { "base.txt": "B\ntwo\nthree\nfour\nfive\n" });
+    const [message] = calls(await w.lead.tl("go"), "t3_thread_send");
+    await w.lead.send(message);
+    const asked =
+      /conflicts with .* in base\.txt\..*Run "(git merge [0-9a-f]{40})"[\s\S]*Direction from the lead: Put A first\./;
+    await direct(w, "b", "Put A first.");
+    assert.match(b.brief, asked);
+    assert.doesNotMatch(b.brief, /included in your checkout/, "a is not there yet");
+    assert.match(await b.tl("finish"), asked, "the same commit again");
+    await direct(w, "b", "And keep B below it.");
+    assert.match(b.brief, /git merge [0-9a-f]{40}[\s\S]*Put A first\.[\s\S]*And keep B below it\./);
+
+    // A new worker reads the same.
+    const [launch] = calls(await w.lead.tl(["retry", "b", "Start over.", "--fresh"]), "delegate_task");
+    const next = await w.lead.launch(launch);
+    const [, merge] = next.brief.match(asked);
+    assert.throws(() => w.gitIn(next.cwd, ...merge.split(" ").slice(1)));
+    commit(next, { "base.txt": "A\nB\ntwo\nthree\nfour\nfive\n" });
+    const [reviewer] = await hand(next);
+    await submit(reviewer, approval());
+    assert.match(await next.tl("finish"), /is done/);
+    assert.equal(w.change("b").task, null);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.landed("base.txt"), "A\nB\ntwo\nthree\nfour\nfive");
+  });
+
+  test("a post-checkout hook that fails without a branch does not hold up a review or a landing", async (t) => {
+    const w = world(t);
+    w.write({ "post-checkout": "#!/bin/sh\ngit symbolic-ref HEAD\n" }, join(w.root, ".git/hooks"));
+    fs.chmodSync(join(w.root, ".git/hooks/post-checkout"), 0o755);
+    const { a } = (await begin(w, [change("a", { risk: "high" })])).workers;
+    await pass(a, { "a.txt": "a\n" }); // Its second reviewer works without a branch, and so does the landing.
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.landed("a.txt"), "a");
   });
 
   test("two changes that only fail together are told apart and the second one goes back", async (t) => {

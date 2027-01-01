@@ -120,7 +120,7 @@ export function overview() {
   });
   if (mine.length) return [...lines, `\nNext: ${onward(mine[0])}`].join("\n");
   const config = settings(root);
-  const agents = (list) => (list === null ? "not set" : list.length ? list.map(agentName).join(", then ") : "none");
+  const agents = (key) => config[key].map(agentName).join(", then ") || config.saved[key] || "not set";
   const memory = read(notesOf(root));
   const rules = join(root, ".teamlead/rules.md");
   return [
@@ -132,7 +132,7 @@ export function overview() {
     `Checks: ${config.check ?? "none found"}${config.saved.check ? "" : " (detected)"}`,
     `Setup: ${config.setup ?? "none"}${config.saved.setup ? "" : " (detected)"}`,
     `Changes land on ${config.remote ? config.remote + "/" : "the local branch "}${config.base} (${config.land})`,
-    `Builds: ${agents(config.builder)}. Reviews: ${agents(config.reviewer)}. Judges: ${agents(config.judge)}.`,
+    `Builds: ${agents("builder")}. Reviews: ${agents("reviewer")}. Judges: ${agents("judge")}.`,
     ...config.hints.map((hint) => `Note: ${hint}`),
     `\nPlan with: ${text.tl("plan")} <<'JSON'\n${text.PLAN_FORM}\nJSON\n${text.PLAN_HELP}`,
   ].join("\n");
@@ -400,9 +400,11 @@ function say(run, out) {
     const then =
       run.lead !== thisThread()
         ? "Another thread leads this run now. End your turn."
-        : finished(run)
-          ? `Everything in it is settled. To end it: ${text.tl("go")}`
-          : STOPPED(run);
+        : out.again
+          ? `${out.again} Run ${text.tl("go")} again to see how it ends.`
+          : finished(run)
+            ? `Everything in it is settled. To end it: ${text.tl("go")}`
+            : STOPPED(run);
     return [...parts, `STATUS  ${summary(run)}`, then].join("\n\n");
   }
   for (const change of run.changes.filter((entry) => inProgress(entry) && entry.thread === run.lead))
@@ -565,7 +567,9 @@ export async function retry(name, direction, { fresh, agent } = {}) {
     if (!words && !inProgress(change)) fail("Say what its worker should do now.");
     if (words) {
       change.directions.push({ at: now(), text: words });
-      change.task = `Direction from the lead: ${words}`;
+      // What a landing returned it for is still to do, until a version that does it is submitted.
+      const returned = change.onto ? [change.task] : [];
+      change.task = [...returned, `Direction from the lead: ${words}`].join("\n\n");
     }
     if (fresh || replacement || !change.thread) {
       Object.assign(change, { why: null, round: 0 });
@@ -638,7 +642,7 @@ export async function waive(name, words) {
     if (!open.length || !change.head) fail(`${name} has no reviewed version with open findings.`);
     if (!reviewed(change))
       fail(
-        `The newest version of ${name} has not been reviewed yet, so there is more than these findings to accept. Wait for its reviewer. If that one has ended: ${text.tl(`retry ${name} "Get the review that is missing."`)}`,
+        `The newest version of ${name} has not been reviewed yet, so there is more than these findings to accept. Wait for its reviewer. If that one has ended: ${text.tl(`retry ${name}${inProgress(change) ? "" : ' "Get the review that is missing."'}`)}`,
       );
     for (const finding of open) Object.assign(finding, { status: "waived", reason: words.trim() });
     change.why = null;
@@ -684,9 +688,13 @@ export async function stop(why) {
     await stopJobs(landingFolder(repo));
     if (await landingNow(root, run.id, repo)) late.push(repo);
   }
+  const pulls = loadRun(root, run.id).landings.filter((landing) => landing.state === "open" && landing.pr);
   return [
     "Nothing starts or lands until the owner continues it.",
     ...(late.length ? [underWay(late)] : []),
+    ...pulls.map(
+      ({ pr }) => `${pr} stays open. GitHub still merges it if it is in a merge queue. Closing it prevents that.`,
+    ),
     ...(calls.length
       ? [
           `Make these calls now to end the work in progress. Commits and files stay where they are.\n\n${calls.join("\n\n")}`,
@@ -730,7 +738,7 @@ export function config(name, value, { global } = {}) {
   const root = project();
   if (!name) {
     const current = settings(root);
-    const show = (key) => current.saved[key] ?? (Array.isArray(current[key]) ? "none" : current[key]) ?? "not set";
+    const show = (key) => current.saved[key] ?? (Array.isArray(current[key]) ? null : current[key]) ?? "not set";
     const rows = Object.entries(SETTINGS).map(
       ([key, help]) => `${key.padEnd(9)} ${show(key)}${current.saved[key] ? "" : " (default)"}\n          ${help}`,
     );
@@ -758,13 +766,19 @@ export function config(name, value, { global } = {}) {
 
 /** Says that a run of this thread does not follow a setting that was changed after its plan was shown. */
 function unmoved(root, name) {
+  const runs = projectsOf(root)
+    .flatMap((project) => openRuns(project))
+    .filter((run) => run.lead === thisThread() && run.places[root]);
+  if (["builder", "reviewer"].includes(name))
+    return runs.map((run) =>
+      run.phase === "draft"
+        ? "The plan you showed keeps the agents in its table. Send it again to change them."
+        : `What is already planned keeps its agents. To change them for a change that has not started, send it again: ${text.tl("plan")}`,
+    );
   if (!["remote", "base", "land"].includes(name)) return [];
   const saved = savedSettings(root);
-  return projectsOf(root)
-    .flatMap((project) => openRuns(project))
-    .filter(
-      (run) => run.lead === thisThread() && run.places[root] && saved[name] && saved[name] !== run.places[root][name],
-    )
+  return runs
+    .filter((run) => saved[name] && saved[name] !== run.places[root][name])
     .map((run) => {
       const { remote, base, land } = run.places[root];
       const where = `still lands on ${remote ? `${remote}/` : ""}${base} (${land})`;
@@ -823,7 +837,7 @@ export function report(id) {
       notes((change) => change.reviewers.flatMap((reviewer) => reviewer.unchecked ?? [])),
     ),
     ...block(
-      "Agents that were replaced",
+      "Agents that did not answer",
       notes((change) => change.replaced ?? []),
     ),
     ...block(

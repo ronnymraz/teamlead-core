@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setupFor } from "./config.mjs";
-import { cleanEnv, dirty, exclude, git, head, resetTo, treeOf, tryGit } from "./git.mjs";
+import { cleanEnv, detach, dirty, exclude, git, head, resetTo, treeOf, tryGit } from "./git.mjs";
 import { alive, atomic, CACHE, entries, fail, hash, locked, now, quote, read, sleep } from "./store.mjs";
 
 const jobs = join(CACHE, "jobs");
@@ -78,8 +78,7 @@ export function landingState(settings, commit) {
 export function renew(repo, commit) {
   const dir = landingFolder(repo);
   if (fs.existsSync(dir)) fs.renameSync(dir, `${dir}.old-${Date.now()}`); // Removing a large one takes a minute.
-  // Forced, because Git still knows the old one, and twice, because one that it was killed in the middle of is locked.
-  git(repo, "worktree", "add", "--quiet", "--force", "--force", "--detach", dir, commit);
+  detach(repo, dir, commit);
   atomic(marker(dir, "state"), "new");
 }
 
@@ -153,9 +152,11 @@ function send(what, dir, command, { repo: main, to, minutes }) {
   return run({ kind: "send", key, what, dir, command, main, minutes });
 }
 
-/** Pushes a commit to a branch of a remote. */
-export function push(dir, commit, branch, settings) {
-  const words = [settings.remote, `${commit}:refs/heads/${branch}`].map(quote);
+/** Pushes a commit to a branch of a remote. With `expected` only if the branch is still at that commit. */
+export function push(dir, commit, branch, settings, expected) {
+  const ref = `refs/heads/${branch}`;
+  const lease = expected ? [`--force-with-lease=${ref}:${expected}`] : [];
+  const words = [...lease, settings.remote, `${commit}:${ref}`].map(quote);
   return send(`A push from ${settings.repo}`, dir, `git push --quiet ${words.join(" ")}`, settings);
 }
 
@@ -208,8 +209,8 @@ function start(job, seen) {
     detached: true,
     stdio: ["ignore", output, output],
     cwd: job.dir,
-    // Hooks that run with a push do what they do for the owner. Many do less where CI is set.
-    env: cleanEnv({ ...(job.kind === "send" ? {} : { CI: process.env.CI ?? "1" }), TEAMLEAD_MAIN: job.main }),
+    // Only checks run as on a server. Where CI is set, many projects do not install their Git hooks, and hooks do less.
+    env: cleanEnv({ ...(job.kind === "check" ? { CI: process.env.CI ?? "1" } : {}), TEAMLEAD_MAIN: job.main }),
   });
   fs.closeSync(output);
   child.unref();

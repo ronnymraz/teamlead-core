@@ -53,6 +53,21 @@ export function exclude(repo, pattern) {
   fs.appendFileSync(file, `\n${pattern}\n`);
 }
 
+/**
+ * Puts a commit in a checkout without a branch, and makes the checkout if the folder is not there. A post-checkout hook
+ * of the project runs last. It can fail because it wants a branch or takes too long, and then the files are there.
+ */
+export function detach(repo, dir, commit) {
+  // Forced, because Git still knows a folder that was removed, and twice, because one that it was killed in the middle
+  // of is locked.
+  const result = fs.existsSync(dir)
+    ? tryGit(dir, "checkout", "--quiet", "--detach", commit)
+    : tryGit(repo, "worktree", "add", "--quiet", "--force", "--force", "--detach", dir, commit);
+  const complete = () =>
+    tryGit(dir, "rev-parse", "HEAD").out === commit && !tryGit(dir, "diff", "--quiet", "HEAD").code;
+  if (result.code && !complete()) fail(`Git could not put ${short(commit)} in ${dir}:\n${result.err || result.out}`);
+}
+
 /** Puts a checkout back to exactly one commit. Ignored files such as installed packages stay. */
 export function resetTo(dir, commit) {
   // Without this file Git would reset a repository further up, and the owner's home folder can be one.
@@ -119,7 +134,7 @@ export function fetchBase(repo, { remote, base }) {
     // Two commands fetching at once can collide on the ref lock.
     if (attempt === 3 || !/lock/i.test(result.err))
       fail(
-        `Cannot fetch ${base} from ${remote}: ${result.err}\nIf changes should land somewhere else, set it with ${tlConfig(repo, "remote NAME")} and ${tlConfig(repo, "base BRANCH")}. ${MOVE_RUN}`,
+        `Cannot fetch ${base} from ${remote}: ${result.err}\nIf ${remote} does not have that branch yet, push it first. If changes should land somewhere else, set it with ${tlConfig(repo, "remote NAME")} and ${tlConfig(repo, "base BRANCH")}. ${MOVE_RUN}`,
       );
   }
 }

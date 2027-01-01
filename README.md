@@ -68,7 +68,7 @@ A run lands where and how its plan said when you approved it. If `land`, `base`,
 
 Changes are combined and checked in a separate checkout. Each of these checks gets a new one, in which `setup` runs first. To keep a build cache from one check to the next, put it outside the checkout, for example with `CARGO_TARGET_DIR`.
 
-A project can add rules for every worker in `.teamlead/rules.md`.
+Workers and reviewers are told to follow the repository's own `AGENTS.md` and `CLAUDE.md`. A project can add rules for TeamLead's agents in `.teamlead/rules.md`.
 
 ## Where things are kept
 

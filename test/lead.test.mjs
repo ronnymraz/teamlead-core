@@ -293,6 +293,22 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("config"), /parallel +5\n/);
   });
 
+  for (const name of ["reviewer", "judge"])
+    test(`a plan can be read and carried out after ${name} was set to none`, async (t) => {
+      const w = world(t);
+      await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+      const said = await w.lead.tl(`config ${name} none`);
+      if (name === "reviewer") assert.match(said, /keeps the agents in its table\. Send it again/);
+      assert.doesNotMatch(await w.lead.tl("status"), name === "reviewer" ? /is also reviewed by/ : /are judged by/);
+      const { a } = await launchAll(w.lead, await w.lead.tl(["approve", "ok"]));
+      commit(a, { "src/auth/login.txt": "a\n" }); // A risky file that the plan did not expect.
+      const [first, second] = await hand(a);
+      assert.equal(Boolean(second), name === "judge");
+      await submit(first, block());
+      if (second) await submit(second, approval());
+      assert.match(await a.tl("finish"), second ? /FIX THESE FINDINGS/ : /judge first decides/);
+    });
+
   test("a launch or message is offered until its agent has answered it", async (t) => {
     const w = world(t);
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
@@ -505,9 +521,10 @@ describe("leading a run", { concurrency: 6 }, () => {
     await submit((await hand(a))[0], fixAll("F1"));
     commit(a, { "a.txt": "not reviewed\n" });
     await a.tl("finish");
+    await w.lead.refuses(["waive", "a", "F1 is fine"], / retry a$/); // That wakes the worker, which gets the review.
     await a.tl(["ask", a.first[1], "The reviewer does not answer. What now?"]);
     const before = await w.lead.tl("go");
-    await w.lead.try(["waive", "a", "F1 is fine"]);
+    await w.lead.refuses(["waive", "a", "F1 is fine"], / retry a "Get the review that is missing\."$/);
     assert.throws(() => w.landed("a.txt"), "the version without a review is on main");
     assert.doesNotMatch(before, /waive a/, "go offers what would be refused");
     await direct(w, "a", "Get the review that is missing.");
