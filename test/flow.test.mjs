@@ -1044,14 +1044,13 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const w = world(t);
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    const { dir, folders } = w.change("a");
     await w.lead.tl("go");
     a.wake();
     const run = w.run();
-    Object.assign(run.changes[0], { dir, folders });
+    run.changes[0].vacated = false;
     fs.writeFileSync(join(w.root, ".teamlead/runs", `${run.id}.json`), JSON.stringify(run));
     await w.lead.tl("go");
-    assert.equal(fs.existsSync(dir), false);
+    assert.equal(fs.existsSync(a.cwd), false);
     await pass(b, { "b.txt": "b\n" });
     assert.match(await w.lead.tl("go"), /FINISHED/);
   });

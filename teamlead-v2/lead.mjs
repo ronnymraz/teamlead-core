@@ -441,10 +441,10 @@ function say(run, out) {
 /** Removes the worktrees of what has landed, once. T3 makes one again when somebody writes to its agent. */
 async function tidy(root, id, out) {
   const run = loadRun(root, id);
-  const landed = run.changes.filter((change) => change.state === "landed" && change.dir);
+  const landed = run.changes.filter((change) => change.state === "landed" && !change.vacated);
   for (const change of landed) {
     out.notes.push(...(await vacate(run, change)));
-    await update(root, id, (fresh) => void Object.assign(get(fresh, change.id), { dir: null, folders: [] }));
+    await update(root, id, (fresh) => void Object.assign(get(fresh, change.id), { dir: null, vacated: true }));
   }
   if (landed.length) sweep();
 }

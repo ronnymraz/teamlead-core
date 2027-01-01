@@ -1375,6 +1375,18 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(out, /0 of 1 changes landed[\s\S]*dropped \(good enough\)\. An earlier version landed: .*pull\/1/);
   });
 
+  test("the worktrees of a dropped change go as well when the owner merges it after all", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { a } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    await w.lead.tl(["retry", "a", "Say it nicer.", "--fresh"]); // Its next worker never starts.
+    await w.lead.tl(["drop", "a", "good enough"]);
+    w.mergePull(1);
+    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    assert.equal(fs.existsSync(a.cwd), false);
+  });
+
   test("where GitHub only rebases, a conflict is resolved by a rebase and then the change merges", async (t) => {
     const w = world(t, { github: true });
     w.github((state) => (state.rebase = true));

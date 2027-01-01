@@ -95,12 +95,12 @@ const foldersOf = (run, change) => [
 ];
 
 /**
- * The worktrees in a folder, the innermost first. Each lies where its repository lies in the project. What else is a
- * repository, such as test data or a package, is a file that Git ignores.
+ * The worktrees in a folder, the innermost first, or null when it could not be searched. Each lies where its repository
+ * lies in the project. What else is a repository, such as test data or a package, is a file that Git ignores.
  */
 function worktreesIn({ dir: folder, of }) {
   const found = tryRun("find", [folder, "-name", "node_modules", "-prune", "-o", "-name", ".git", "-print0", "-prune"]);
-  if (found.code > 1) fail(`${folder} could not be searched, so it stays for now. ${found.err}`); // 1: a part of it.
+  if (found.code > 1) return null; // With 1 it has only left out what nobody may read, or what is gone.
   return found.out
     .split("\0")
     .filter(Boolean)
@@ -137,7 +137,9 @@ export async function vacate(run, change) {
   const stay = taken({ ...run, changes: run.changes.filter((entry) => !landed(entry)) });
   const notes = [];
   for (const folder of foldersOf(run, change)) {
-    for (const dir of worktreesIn(folder)) {
+    const worktrees = worktreesIn(folder);
+    if (!worktrees) notes.push(`${folder.dir} stays, because it could not be searched.`);
+    for (const dir of worktrees ?? []) {
       if (stay.some((path) => path === dir || path.startsWith(dir + "/"))) continue;
       const why = kept(dir, folder.scratch);
       if (!why) {
