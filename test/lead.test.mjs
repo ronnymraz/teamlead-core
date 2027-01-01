@@ -481,4 +481,86 @@ describe("leading a run", { concurrency: 6 }, () => {
     commit(workers.a, { "a.txt": "a\n" });
     await workers.a.refuses("finish", /also fails? on [0-9a-f]{8}, .*without your change[^]* ask /);
   });
+
+  test("a run lands the way the owner approved until they approve something else", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a"), change("b")], { land: "ask" });
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    const other = { land: "pr", changes: [change("c", { after: ["b"] })] };
+    assert.match(await w.lead.tl("plan", other), /where or how changes land[\s\S]*approve "their words"/);
+    await w.lead.refuses("go", /waiting for the owner's OK/);
+    assert.equal(w.github().pulls[0].state, "OPEN");
+    await pass(workers.b, { "b.txt": "b\n" }); // Work that is approved goes on meanwhile.
+    assert.match(await w.lead.tl(["approve", "yes, merge them yourself"]), /LANDED {2}a, b/);
+    assert.deepEqual(w.run().places[w.root], { remote: "origin", base: "main", land: "pr" });
+  });
+
+  test("a new repository or another way of landing can be refused, and then the run goes on as before", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const site = w.secondRepository("site");
+    const { workers } = await begin(w, [change("a")]);
+    assert.match(
+      await w.lead.tl("plan", { changes: [change("page", { repo: site })] }),
+      /where or how changes land/,
+      "nobody approved landing there",
+    );
+    await w.lead.refuses("go", /waiting for the owner's OK/);
+    await w.lead.tl(["drop", "page", "the owner said no"]);
+    await w.lead.tl("plan", { land: "pr" });
+    await w.lead.tl("plan", { land: "ask" });
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl(["approve", "no, leave it as it was"]), /Ready for the owner/);
+  });
+
+  test("a changed setting moves an open run only with the owner's OK", async (t) => {
+    const w = world(t, { github: true, settings: { land: "push" } });
+    w.git("push", "-q", "origin", "main:release");
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("config base release"), /The open run still lands on main.*approve "their words"/);
+    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
+    assert.throws(() => w.landed("a.txt", "origin/release"));
+    await pass(workers.b, { "b.txt": "b\n" });
+    assert.match(
+      await w.lead.tl(["approve", "from now on into release"]),
+      /land on origin\/release now[\s\S]*FINISHED[\s\S]*Change b: landed/,
+    );
+    w.git("fetch", "-q");
+    assert.equal(w.landed("b.txt", "origin/release"), "b");
+    assert.throws(() => w.landed("b.txt", "origin/main"));
+  });
+
+  test("a plan that is sent twice at once leaves one draft", async (t) => {
+    const w = world(t);
+    const plan = { goal: "Improve the app", changes: [change("a")] };
+    const answers = await Promise.all([1, 2, 3].map(() => w.lead.try("plan", plan)));
+    assert.ok(answers.some(({ ok }) => ok));
+    const runs = JSON.parse(fs.readFileSync(join(w.root, ".teamlead/runs/index.json"), "utf8"));
+    assert.equal(runs.length, 1);
+    assert.equal(launches(await w.lead.tl(["approve", "ok"])).length, 1);
+  });
+
+  test("a missing check is set in the repository that lacks it", async (t) => {
+    const w = world(t);
+    const web = w.secondRepository("web");
+    w.gitIn(web, "config", "--unset", "teamlead.check");
+    const plan = { goal: "Improve the site", changes: [change("page", { repo: web })] };
+    const out = await w.lead.refuses("plan", /No check command was found in .*web/, plan);
+    w.lead.exec("sh", ["-c", out.match(/^.*use: (node .* config check none)$/m)[1]]);
+    assert.equal(w.gitIn(web, "config", "teamlead.check"), "none");
+    assert.equal(w.git("config", "teamlead.check"), "sh check.sh");
+    await w.lead.tl("plan", plan);
+  });
+
+  test("a lead in a worktree is told where the project's notes are", async (t) => {
+    const w = world(t);
+    w.write({ ".teamlead/memory/MEMORY.md": "The staging server is slow.\n", ".teamlead/rules.md": "Be kind.\n" });
+    w.git("worktree", "add", "-q", join(w.dir, "tree"));
+    const lead = w.agent("tree-lead", join(w.dir, "tree"));
+    const out = await lead.tl("status");
+    for (const file of ["memory/MEMORY.md", "rules.md"]) assert.ok(out.includes(join(w.root, ".teamlead", file)), file);
+  });
 });

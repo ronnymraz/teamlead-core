@@ -3,18 +3,19 @@
 import { fileURLToPath } from "node:url";
 import { agentName, delegateTarget } from "./config.mjs";
 import { short, tryGit } from "./git.mjs";
+import { judgeOf, nextReviewer } from "./plan.mjs";
 import { age } from "./status.mjs";
-import { quote } from "./store.mjs";
+import { quote, tl, tlConfig } from "./store.mjs";
 
-const cli = "node " + quote(fileURLToPath(new URL("tl.mjs", import.meta.url)));
+export { tl, tlConfig };
 export const skill = fileURLToPath(new URL("SKILL.md", import.meta.url));
 
-/** A TeamLead command as the reader should type it. */
-export const tl = (rest) => `${cli} ${rest}`;
 const ref = (run, change) => `${run.id}/${change.id}`;
-/** The same for one change. A change in another repository has to name the project that holds the run. */
-export const tlFor = (run, change, command, rest = "") =>
-  tl(`${change.repo === run.root ? "" : `-C ${quote(run.root)} `}${command} ${ref(run, change)}${rest}`);
+/** A command for a reader who may stand in another repository than the one that holds the run. */
+export const tlFrom = (run, away, rest) => tl(`${away ? `-C ${quote(run.root)} ` : ""}${rest}`);
+/** A command for someone who works on one change, so maybe in its repository. */
+export const tlFor = (run, change, command, rest = "", away = false) =>
+  tlFrom(run, away || change.repo !== run.root, `${command} ${ref(run, change)}${rest}`);
 
 /** Whether T3 can deliver a message to this agent. See thread() in worker.mjs. */
 export const reachable = (thread) => Boolean(thread) && !thread.startsWith("cursor:");
@@ -145,13 +146,19 @@ const FIX_RULES = `- Reproduce each one first. If you cannot, change nothing for
 - Check that what worked before still works.`;
 
 export function fixBrief(run, change, findings) {
+  const details = (items) => items.map(findingText).join("\n\n");
+  const confirmed = findings.filter((finding) => finding.decision === "fix");
+  const undecided = findings.filter((finding) => !finding.decision);
   const notes = change.notes.length
     ? `The reviewer also noted the following. Handle what is clearly right and takes a line or two. Skip the rest.\n${list(change.notes)}`
     : "";
   return [
     ...(change.task ? [`FIX  ${change.task}`] : []),
-    ...(findings.length
-      ? [`FIX THESE FINDINGS\n\n${findings.map(findingText).join("\n\n")}`, FIX_RULES, ...(notes ? [notes] : [])]
+    ...(confirmed.length ? [`FIX THESE FINDINGS\n\n${details(confirmed)}`, FIX_RULES, ...(notes ? [notes] : [])] : []),
+    ...(undecided.length
+      ? [
+          `REPORTED, NOT DECIDED\nDo not work on these. If they still apply to what you submit, a judge decides whether they are worth fixing.\n\n${details(undecided)}`,
+        ]
       : []),
     `Commit, then run\n  ${tlFor(run, change, "finish")}`,
   ].join("\n\n");
@@ -332,12 +339,12 @@ Afterwards reply with the single line that command gives you.`;
 // Lead
 
 /** What to do about a base branch whose checks fail without any change from this run. */
-export const repairBase = (config, { log }, end) => `The command is: ${config.check}
+export const repairBase = ({ repo, check }, { log }, end) => `The command is: ${check}
 
 ${end}
 
 Full log: ${log}
-Correct the command (${tl('config check "..."')}) or the preparation (${tl('config setup "..."')}), repair this machine, or plan a change that repairs the branch. Then run ${tl("go")} to check again.`;
+Correct the command (${tlConfig(repo, 'check "..."')}) or the preparation (${tlConfig(repo, 'setup "..."')}), repair this machine, or plan a change that repairs the branch. Then run ${tl("go")} to check again.`;
 
 export const PLAN_FORM = `{
   "goal": "one sentence the owner will recognize",
@@ -356,6 +363,7 @@ export const PLAN_FORM = `{
 export const PLAN_HELP = `Optional per change: "risk": "high" or "normal" (otherwise judged from the text and the files), "build": "provider model effort" or "lead" when you build a small one yourself, "repo": "/path" for another repository. Optional for the run: "land": "ask", "pr", "push" or "local".`;
 
 const cell = (text) => text.replaceAll("|", "/").replaceAll("\n", " ");
+const or = (names) => [...names].join(" or ");
 
 export function planTable(run, settingsOf) {
   const rows = run.changes.map((change) => {
@@ -365,10 +373,16 @@ export function planTable(run, settingsOf) {
       .join(" + ");
     return `| ${change.id} | ${cell(change.title)} | ${cell(change.accept.join("; "))} | ${builder} | ${reviewers || "on the pull request"} | ${change.after.length ? "after " + change.after.join(", ") : "now"} |`;
   });
-  const judges = [
-    ...new Set(run.changes.filter((change) => change.judge).map((change) => agentName(change.judge.agent))),
-  ];
   const risky = run.changes.filter((change) => change.risk === "high").map((change) => change.id);
+  const seconds = new Set(); // Who reviews a change as well when its files turn out to be risky.
+  const judges = new Set();
+  for (const change of run.changes.filter((entry) => entry.reviewers.length)) {
+    const settings = settingsOf(change.repo);
+    const agents = change.reviewers.map((reviewer) => reviewer.agent);
+    if (change.risk === null) agents.push(nextReviewer(change, settings));
+    if (change.risk === null) seconds.add(agentName(agents.at(-1)));
+    if (change.judge) for (const agent of agents) judges.add(agentName(judgeOf(change, settings, [{ agent }])));
+  }
   const repos = [...new Set(run.changes.map((change) => change.repo))];
   const places = repos.map((repo) => {
     const { check, setup, base, land, remote } = settingsOf(repo);
@@ -378,7 +392,7 @@ export function planTable(run, settingsOf) {
       ask: `opens a pull request into ${remote}/${base} and waits for your OK to merge`,
       push: `pushes to ${remote}/${base} once everything passes`,
       local: `merges into the local branch ${base}. Nothing is pushed`,
-    }[run.land ?? land];
+    }[land];
     const prepare = setup ? `Setup of a fresh checkout: \`${setup}\`. ` : "";
     return `${where}${prepare}Checks: ${check ? `\`${check}\`` : "none configured"}. Landing ${how}.`;
   });
@@ -389,8 +403,11 @@ export function planTable(run, settingsOf) {
     "|---|---|---|---|---|---|",
     ...rows,
     "",
-    ...(judges.length ? [`Blocking findings are judged by ${judges.join(" or ")} before anyone fixes them.`] : []),
     ...(risky.length ? [`Higher risk, so a second reviewer also checks: ${risky.join(", ")}.`] : []),
+    ...(seconds.size
+      ? [`A change whose files turn out to guard access, money or stored data is also reviewed by ${or(seconds)}.`]
+      : []),
+    ...(judges.size ? [`Blocking findings are judged by ${or(judges)} before anyone fixes them.`] : []),
     ...places,
   ].join("\n");
 }

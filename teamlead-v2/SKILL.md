@@ -20,7 +20,7 @@ Cut the work into changes:
 - A change is one result the owner would recognize. One worker finishes it in one go, and it can land on its own. Tests and docs belong to the change they cover.
 - Changes that do not need each other run at the same time. Use `after` only when one builds on the other's code. Put work on the same lines into one change, or order it.
 - The worker sees only what you write in `do` and `accept`. Say why it is wanted, what should happen, where in the code, which decisions are already made and which traps you found. Do the thinking here. A vague brief costs a round of fixes.
-- `accept` lists results someone can observe, including the failure case that matters most.
+- `accept` lists results someone can observe, one per entry, including the failure case that matters most. The reviewer tries each entry.
 - Access, money, stored data and migrations get a second reviewer. TeamLead notices most of them by name. Set `"risk": "high"` for the rest.
 - Build a change of a few lines yourself with `"build": "lead"`.
 
@@ -33,14 +33,14 @@ Send the plan with `tl plan`. Show the owner the table it prints, unchanged, wit
 - Trust the process. Do not read workers' code or logs, review again, poll, or run their checks yourself.
 - Technical decisions are yours: answering a worker, another approach, splitting, order. Go to the owner when it is about what the product should do, when it goes beyond the scope, cost or risk they approved, or when `tl go` says it is theirs to decide.
 - A change that fails twice usually has the wrong approach or is too large. Think about why before you send it back. Give a different direction with `tl retry`, or drop it and plan smaller ones.
-- New wishes during a run go in with `tl plan`. It adds changes to the run.
+- New wishes during a run go in with `tl plan`. It adds changes to the run. Where and how changes land stays as the owner approved it. To change that, send `{"land": "..."}` with `tl plan`, show them what it prints and wait for their OK.
 - When something lands or needs the owner, say it in a sentence or two. Leave the process out.
 
 ## 3. Finish
 
 `tl go` ends with a report. Tell the owner what they can do now that they could not before, with links, and what was left for later. Offer the leftovers as a next plan.
 
-Write to `.teamlead/memory/MEMORY.md` only what the next lead must know and cannot find in Git: decisions, preferences, traps. Correct what turned out wrong. Keep it short.
+Write to the project's `.teamlead/memory/MEMORY.md` only what the next lead must know and cannot find in Git: decisions, preferences, traps. Correct what turned out wrong. Keep it short.
 
 ## The owner decides how you work
 

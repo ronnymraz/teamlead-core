@@ -1,12 +1,12 @@
 // The steps of one change, run by its worker, its reviewers and its judge. Each command says what comes next.
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { family, host, settings } from "./config.mjs";
+import { agentName, family, host, settings } from "./config.mjs";
 import { contains, dirty, git, head, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
-import { addReviewer, nextAgent, riskyPaths } from "./plan.mjs";
+import { addReviewer, judgeOf, nextAgent, riskyPaths } from "./plan.mjs";
 import { CACHE, fail, loadRun, mainCheckout, now, openRuns, quote, startedIn, thisThread, update } from "./store.mjs";
-import { flaked, INACTIVE, openFindings, to } from "./status.mjs";
+import { flaked, INACTIVE, inProgress, openFindings, to } from "./status.mjs";
 import * as text from "./text.mjs";
 
 const MAX_ROUNDS = 2; // Then the lead looks at the approach. `retry` continues the change.
@@ -63,15 +63,15 @@ export async function start(ref, attempt = 1) {
   await edit(found, (change) => {
     // The launch names its attempt, so a worker from an earlier one cannot claim a change that was handed on.
     if (change.state === "launched" && !change.thread && Number(attempt) === change.attempt) {
-      Object.assign(change, { thread: thread(), host: host() });
-      // A new worker may take over in the middle of a fix.
-      const fixing = change.task || openFindings(change).some((finding) => finding.decision === "fix");
-      to(change, fixing ? "fix" : "building", "started");
+      const stage = change.stage ?? "building"; // A new worker takes over where the last one was.
+      Object.assign(change, { thread: thread(), host: host(), stage: null });
+      to(change, stage, stage === "building" ? "started" : stage);
     }
     mine(change);
     change.seenAt = now();
   });
   found = again(found);
+  if (!inProgress(found.change)) return next(found);
   const config = settings(found.change.repo, found.run);
   if (!found.change.dir) {
     const place = checkout(found.run, found.change);
@@ -79,8 +79,8 @@ export async function start(ref, attempt = 1) {
     found = again(found);
   }
   const { run, change } = found;
-  if (["building", "fix"].includes(change.state)) {
-    const job = await prepare(change.dir, config, change.repo);
+  if (!change.reviewers.some(text.reviewing) && !change.judge?.startedAt) {
+    const job = await prepare(change.dir, config);
     if (job?.status === "running")
       return `Preparing the checkout: ${job.command}\nStill running. Run the same command again.`;
     if (job?.status === "failed")
@@ -106,11 +106,14 @@ function given(run, repo) {
   return dir && !taken.includes(dir) && fs.existsSync(dir) && mainCheckout(dir) === repo ? dir : null;
 }
 
+/** Names the folders and branches of a change. Ids hold neither of the separators, so no two can be the same. */
+const nameOf = (run, change) => `${run.id}_${change.id}`;
+
 /** Uses the checkout T3 made for this worker, or makes one. */
 function checkout(run, change) {
   const { repo } = change;
   const own = given(run, repo);
-  const name = `${run.id}-${change.id}${change.attempt > 1 ? `-${change.attempt}` : ""}`;
+  const name = `${nameOf(run, change)}${change.attempt > 1 ? `.${change.attempt}` : ""}`;
   const branch = `teamlead/${name}`;
   const dir = own ?? join(CACHE, "work", name);
   const exists = tryGit(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).code === 0;
@@ -163,9 +166,11 @@ async function submit(found) {
     fail(`The checkout is not on ${change.branch}. Put your commits on that branch, then run this again.`);
   const commit = head(dir);
   const apart = onto && !contains(dir, commit, onto.commit);
-  // Findings on a version that nobody has looked at again may be fixed already.
-  const judged = openFindings(change).length && !change.reviewers.some((reviewer) => reviewer.pending);
-  if (["building", "fix"].includes(change.state) && commit === change.head && (judged || apart)) return next(found);
+  // While nobody has looked at this version again, its findings may be fixed already.
+  const unfixed =
+    openFindings(change).some((finding) => finding.decision === "fix") &&
+    !change.reviewers.some((reviewer) => reviewer.pending);
+  if (["building", "fix"].includes(change.state) && commit === change.head && (unfixed || apart)) return next(found);
   if (apart)
     fail(`This has to build on what it lands with. Run "git ${onto.how}", resolve it, commit and run this again.`);
   const ref = config.remote ? `refs/remotes/${config.remote}/${config.base}` : `refs/heads/${config.base}`;
@@ -179,14 +184,17 @@ async function submit(found) {
   const checked = config.check ? await runChecks(found, config, commit) : {};
   if (checked.wait) return checked.wait;
   await edit(found, (fresh, whole) => {
-    // The checks can take minutes, and the lead may have handed the change on or redirected it meanwhile.
+    // The checks can take minutes. Meanwhile the lead may have handed the change on, redirected or dropped it, or
+    // the same command, sent twice, may have submitted it.
     mine(fresh);
     if (fresh.directions.length !== change.directions.length)
       fail(`The lead has new direction for you. Run ${text.tlFor(run, change, "start")} and continue from there.`);
+    if (fresh.state !== change.state || fresh.submitted !== change.submitted) return;
     if (checked.flaky) flaked(whole, change.id, checked.flaky);
-    if (!fresh.head && fresh.risk === null && fresh.reviewers.length) {
-      fresh.risk = riskyPaths(files).length ? "high" : "normal";
-      if (fresh.risk === "high") addReviewer(fresh, config, "risk");
+    // Unless the plan decided it, the files do. A fix can reach into a risky area too.
+    if (fresh.risk === null && fresh.reviewers.length && riskyPaths(files).length) {
+      fresh.risk = "high";
+      addReviewer(fresh, config, "risk");
     }
     const size = text.diffSize(dir, base, commit);
     Object.assign(fresh, { head: commit, reviewBase: base, checkLog: checked.log ?? null, size, onto: null });
@@ -194,17 +202,13 @@ async function submit(found) {
     fresh.foreign = [...new Set([...(fresh.foreign ?? []), upstream, onto?.commit].filter(Boolean))];
     fresh.submitted += 1;
     if (fresh.judge) fresh.judge = { agent: fresh.judge.agent, tries: 1 };
-    const reporters = new Set(openFindings(fresh).map((finding) => finding.by));
-    for (const [index, reviewer] of fresh.reviewers.entries()) {
-      // A reviewer that has not answered yet still has to. After that only those with open findings look again.
-      // When nothing is open, the first one checks what is new.
-      const wanted = reporters.size ? reporters.has(reviewer.slot) : index === 0 && reviewer.head !== commit;
-      reviewer.pending = !reviewer.head || wanted;
+    for (const reviewer of fresh.reviewers) {
+      reviewer.pending = reviewer.head !== commit; // Everyone who reviews a change sees each version of it.
       reviewer.startedAt = null;
       if (reviewer.pending && reviewer.thread && !text.reachable(reviewer.thread)) reviewer.thread = null;
     }
     if (fresh.reviewers.some((reviewer) => reviewer.pending)) to(fresh, "review");
-    else settle(fresh);
+    else settle(fresh, config);
   });
   return next(again(found));
 }
@@ -212,15 +216,15 @@ async function submit(found) {
 /** Runs the project's checks on a commit. Returns their log, or what to say while they run. */
 async function runChecks({ run, change }, config, commit) {
   const { dir } = change;
-  const ready = await prepare(dir, config, change.repo);
+  const ready = await prepare(dir, config);
   if (ready?.status === "running") return { wait: "The checkout is still being prepared. Run the same command again." };
   if (ready?.status === "failed")
     fail(`Preparing the checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
-  const job = await checkTree(dir, commit, config, change.repo);
+  const job = await checkTree(dir, commit, config);
   if (job.status === "running")
     return { wait: `The checks are not done yet: ${progress(job)}. Run the same command again.` };
   if (job.status === "failed") {
-    const older = knownCheck(change.repo, change.base, config);
+    const older = knownCheck(change.base, config);
     const blame =
       older?.status === "failed"
         ? `The checks also fail on ${short(change.base)}, where this branch starts, without your change. Compare with ${older.log}. If it is the same failure and repairing it is not your task, leave it. Commit what you have and run ${text.tlFor(run, change, "ask", ' "the checks fail without my change"')}\n\nOtherwise: `
@@ -242,6 +246,8 @@ async function runChecks({ run, change }, config, commit) {
 
 /** What the worker does now. Shared by start and finish. */
 function next({ run, change }) {
+  // Nobody would wake a lead that built a change itself.
+  const go = change.thread === run.lead && `Now run ${text.tlFrom(run, change.repo !== run.root, "go")}`;
   switch (change.state) {
     case "review":
       return text.waitForReview(run, change);
@@ -252,9 +258,9 @@ function next({ run, change }) {
       return text.fixBrief(run, change, openFindings(change));
     case "passed":
     case "landed":
-      return `${change.id} is done. Reply with one line that says what the change does, then end your turn. The lead lands it.`;
+      return `${change.id} is done. ${go || "Reply with one line that says what the change does, then end your turn. The lead lands it."}`;
     default:
-      return `The lead has ${change.id} now (${change.why ?? change.label}). Reply with one line that says so and end your turn.`;
+      return `The lead has ${change.id} now (${change.why ?? change.label}). ${go || "Reply with one line that says so and end your turn."}`;
   }
 }
 
@@ -262,19 +268,25 @@ function next({ run, change }) {
 const replaceReviewer = (found, slot) =>
   edit(found, (change) => {
     const config = settings(change.repo, found.run);
+    const replaced = (before, after, did) =>
+      (change.replaced ??= []).push(`${agentName(before)} gave no answer. ${agentName(after)} ${did} instead.`);
     if (change.state === "judge") {
-      const agent = nextAgent(change.judge.agent, config.judge, change.builder);
+      const agent = nextAgent(change.judge.agent, config.judge, change.builder, agents(reporters(change)));
+      replaced(change.judge.agent, agent, "judged");
       change.judge = { agent, tries: change.judge.tries + 1 };
       return;
     }
     const silent = change.reviewers.filter((reviewer) => reviewer.pending && (!slot || reviewer.slot === slot));
     if (change.state !== "review" || !silent.length) fail("No review is waiting.");
     for (const reviewer of silent) {
-      const agent = nextAgent(reviewer.agent, config.reviewer, change.builder);
+      const others = agents(change.reviewers.filter((entry) => entry !== reviewer));
+      const agent = nextAgent(reviewer.agent, config.reviewer, change.builder, others);
+      replaced(reviewer.agent, agent, "reviewed");
       const same = family(agent) === family(change.builder);
       Object.assign(reviewer, { agent, same, thread: null, startedAt: null, tries: reviewer.tries + 1 });
     }
   });
+const agents = (reviewers) => reviewers.map((reviewer) => reviewer.agent);
 
 export async function ask(ref, question) {
   if (!question?.trim()) fail("Say what you need to know.");
@@ -322,11 +334,11 @@ async function stand(run, change, reviewer, config) {
   if (reviewer.slot !== "risk") return change.dir;
   const own = given(run, change.repo);
   const clean = own && (reviewer.dir === own || !dirty(own).length);
-  const dir = clean ? own : join(CACHE, "work", `${run.id}-${change.id}-risk`);
+  const dir = clean ? own : join(CACHE, "work", `${nameOf(run, change)}.risk`);
   if (!fs.existsSync(dir)) git(change.repo, "worktree", "add", "--quiet", "--force", "--detach", dir, change.head);
   resetTo(dir, "HEAD");
   git(dir, "checkout", "--quiet", "--detach", change.head);
-  const job = await prepare(dir, config, change.repo);
+  const job = await prepare(dir, config);
   if (job?.status === "running") fail("Your checkout is still being prepared. Run the same command again.");
   if (job?.status === "failed") fail(`Preparing your checkout failed (${job.command}):\n${tail(job.log)}`);
   return dir;
@@ -427,6 +439,7 @@ export async function verdict(ref, slot, input) {
   working(found.run);
   const answer = parse(input, "findings");
   const { findings } = answer;
+  const config = settings(found.change.repo, found.run);
   const me = thread();
   await edit(found, (change, run) => {
     const reviewer = change.reviewers.find((entry) => entry.slot === slot && entry.pending && entry.thread === me);
@@ -462,7 +475,7 @@ export async function verdict(ref, slot, input) {
     });
     change.notes = [...new Set([...change.notes, ...notes(answer.notes)])];
     change.log.push([now(), `${slot} ${answer.verdict}`]);
-    if (!change.reviewers.some((entry) => entry.pending)) settle(change);
+    if (!change.reviewers.some((entry) => entry.pending)) settle(change, config);
   });
   return 'Recorded. Reply with exactly "Review submitted. Run finish." and end your turn. Leave the findings out, because a judge looks at them before the worker does.';
 }
@@ -485,11 +498,15 @@ export async function judge(ref) {
   return text.judgeBrief(run, change, unjudged(change));
 }
 const unjudged = (change) => openFindings(change).filter((finding) => !finding.decision);
+/** The reviewers whose findings wait for a judge. */
+const reporters = (change) =>
+  change.reviewers.filter((reviewer) => unjudged(change).some((finding) => finding.by === reviewer.slot));
 
 export async function ruling(ref, input) {
   const found = find(ref);
   working(found.run);
   const { rulings } = parse(input, "rulings");
+  const config = settings(found.change.repo, found.run);
   const me = thread();
   await edit(found, (change) => {
     if (change.state !== "judge" || change.judge.thread !== me)
@@ -511,17 +528,20 @@ export async function ruling(ref, input) {
       if (decision !== "fix") finding.status = decision === "defer" ? "deferred" : "dismissed";
     }
     change.judge = { agent: change.judge.agent, tries: 1 };
-    settle(change);
+    settle(change, config);
   });
   return 'Recorded. Reply with exactly "Judgment submitted. Run finish." and end your turn.';
 }
 
 /** Moves a change on once every pending verdict or ruling is in. */
-function settle(change) {
+function settle(change, config) {
   const open = openFindings(change);
   change.task = null;
   if (!open.length) return to(change, "passed");
-  if (change.judge && unjudged(change).length) return to(change, "judge");
+  if (config.judge?.length && unjudged(change).length) {
+    change.judge = { agent: judgeOf(change, config, reporters(change)), tries: 1 };
+    return to(change, "judge");
+  }
   for (const finding of open) finding.decision ??= "fix";
   if (change.round >= MAX_ROUNDS) {
     const names = open.map((finding) => `${finding.id} (${finding.title})`).join(", ");

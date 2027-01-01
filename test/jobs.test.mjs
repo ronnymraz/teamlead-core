@@ -292,4 +292,17 @@ describe("checks and setup", { concurrency: 6 }, () => {
     const other = w.agent(worker.thread, worker.cwd, { ...worker.env, TEAMLEAD_CACHE: closed });
     await other.refuses("finish", /cannot use a file it needs\. EACCES.*closed/);
   });
+
+  test("a result from one project is not used for another one with the same files", async (t) => {
+    const w = world(t, { files: { "check.sh": 'test ! -e a.txt || test -e "$TEAMLEAD_MAIN/ok"\n' } });
+    const fork = join(w.dir, "fork");
+    w.git("clone", "-q", w.root, fork);
+    w.gitIn(fork, "remote", "remove", "origin");
+    w.configure(fork);
+    w.write({ ok: "only here\n" });
+    const { workers } = await begin(w, [change("a"), change("b", { repo: fork })]);
+    await pass(workers.a, { "a.txt": "same\n" });
+    commit(workers.b, { "a.txt": "same\n" });
+    await workers.b.refuses(["-C", w.root, "finish", `${w.run().id}/b`], /The checks failed/);
+  });
 });

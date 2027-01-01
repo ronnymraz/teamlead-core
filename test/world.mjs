@@ -162,11 +162,15 @@ export class Agent {
   constructor(world, thread, cwd, env = {}) {
     Object.assign(this, { world, thread, cwd, env, children: {} });
   }
+  /** What its shell looks like. */
+  get shell() {
+    return { ...this.world.env, ...(this.thread ? { T3CODE_THREAD_ID: this.thread } : {}), ...this.env };
+  }
   async try(args, input = "") {
     const list = Array.isArray(args) ? args : args.split(" ");
     const child = promisify(execFile)(process.execPath, [TL, ...list], {
       cwd: this.cwd,
-      env: { ...this.world.env, ...(this.thread ? { T3CODE_THREAD_ID: this.thread } : {}), ...this.env },
+      env: this.shell,
       maxBuffer: 1e7,
     });
     child.child.stdin.end(typeof input === "string" ? input : JSON.stringify(input));
@@ -184,8 +188,8 @@ export class Agent {
     assert.ok(result.ok, `tl ${args} failed:\n${result.out}`);
     return result.out;
   }
-  exec(command, args) {
-    return execFileSync(command, args, { cwd: this.cwd, env: this.world.env, encoding: "utf8" });
+  exec(command, args, cwd = this.cwd) {
+    return execFileSync(command, args, { cwd, env: this.shell, encoding: "utf8" });
   }
   async refuses(args, pattern, input) {
     const result = await this.try(args, input);

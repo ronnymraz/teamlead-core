@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { homedir, uptime } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe } from "./status.mjs";
 
 export const VERSION = 3;
@@ -25,6 +26,12 @@ export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export const now = () => new Date().toISOString();
 /** Text as one word for a shell. */
 export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+const cli = `node ${quote(fileURLToPath(new URL("tl.mjs", import.meta.url)))}`;
+/** A TeamLead command as the reader should type it. */
+export const tl = (rest) => `${cli} ${rest}`;
+/** The command that changes a setting. It names the repository, because a run can include several. */
+export const tlConfig = (repo, rest) => tl(`-C ${quote(repo)} config ${rest}`);
 
 /** This agent's T3 thread, or null. Cursor's shell does not carry it, so its own conversation id stands in. */
 export function thisThread() {
@@ -158,7 +165,15 @@ function exclusively(root, fn) {
 }
 
 const RUN_FILE = /^(?!index\.json$)[a-z0-9][a-z0-9-]{0,60}\.json$/;
-const row = ({ id, goal, lead, phase, createdAt, updatedAt }) => ({ id, goal, lead, phase, createdAt, updatedAt });
+const row = ({ id, goal, lead, phase, label, createdAt, updatedAt }) => ({
+  id,
+  goal,
+  lead,
+  phase,
+  label,
+  createdAt,
+  updatedAt,
+});
 const newestFirst = (rows) => rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
 /** JSON from a file, or null when it is missing or damaged. */
@@ -172,16 +187,16 @@ function parsed(file) {
 }
 
 /**
- * One row per run, newest first. Deleting a run's file is how a broken one is given up.
- * The list only saves reading every run, so it is made again from them when it is missing or damaged.
+ * One row per run, newest first. The files of the runs decide which ones exist, so deleting one gives a broken run up.
+ * The list only saves reading each of them. A command that was killed may not have added its run to it.
  */
 export function listRuns(root) {
   const dir = runsFolder(root);
-  const rows = parsed(join(dir, "index.json"));
-  if (rows) return rows.filter(({ id }) => fs.existsSync(join(dir, id + ".json")));
+  const list = parsed(join(dir, "index.json"));
+  const known = new Map((Array.isArray(list) ? list : []).map((row) => [row.id + ".json", row]));
   const runs = entries(dir)
     .filter((name) => RUN_FILE.test(name))
-    .map((name) => parsed(join(dir, name)));
+    .map((name) => known.get(name) ?? parsed(join(dir, name)));
   return newestFirst(runs.filter((run) => run?.createdAt).map(row));
 }
 
@@ -227,6 +242,8 @@ export const update = (root, id, edit) =>
 
 export const createRun = (root, run) =>
   exclusively(root, () => {
+    if (openRuns(root).some((entry) => entry.lead === run.lead))
+      fail("Another plan from this thread was saved a moment ago. Send the plan again to replace it.");
     if (read(join(runsFolder(root), run.id + ".json"))) fail(`Run ${run.id} already exists.`);
     save(root, run);
   });
@@ -239,11 +256,23 @@ function save(root, run) {
   if (Buffer.byteLength(text) > MAX_BYTES)
     fail(`Run ${run.id} is too large to save. Put the remaining changes in a new run.`);
   if (!fs.existsSync(join(dir, ".gitignore"))) atomic(join(dir, ".gitignore"), "*\n");
-  atomic(join(dir, run.id + ".json"), text);
   const rows = newestFirst([...listRuns(root).filter(({ id }) => id !== run.id), row(run)]);
-  atomic(join(dir, "index.json"), JSON.stringify(rows, null, 1) + "\n");
-  // Chats in this project only check for a TeamLead role while this file exists.
+  // Chats in this project only check for a TeamLead role while this file exists. It is made first and removed last,
+  // so a command that is killed in between never hides a run.
   const open = rows.filter((row) => row.phase !== "done").map((row) => row.id);
   if (open.length) atomic(join(dir, "active"), open.join("\n") + "\n");
-  else fs.rmSync(join(dir, "active"), { force: true });
+  atomic(join(dir, run.id + ".json"), text);
+  atomic(join(dir, "index.json"), JSON.stringify(rows, null, 1) + "\n");
+  if (!open.length) fs.rmSync(join(dir, "active"), { force: true });
+  for (const repo of Object.keys(run.places).filter((repo) => !projectsOf(repo).includes(root)))
+    atomic(links(repo), [...projectsOf(repo).slice(1), root].join("\n") + "\n");
 }
+
+/** Lists the other projects whose runs change a repository. */
+const links = (repo) => join(CACHE, "projects", hash(repo).slice(0, 16));
+
+/** The projects whose runs change a repository: itself first, then others that planned work in it. */
+export const projectsOf = (repo) => [
+  repo,
+  ...(read(links(repo)) ?? "").split("\n").filter((root) => root && root !== repo && fs.existsSync(root)),
+];

@@ -8,6 +8,7 @@ export function to(change, state, event = state) {
 
 export const INACTIVE = ["landed", "dropped"];
 export const inProgress = (change) => ["launched", "building", "review", "judge", "fix"].includes(change.state);
+export const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
 export const openFindings = (change) => change.findings.filter((finding) => finding.status === "open");
 export const waitingOn = (run, change) =>
   change.after.filter((id) => !["passed", ...INACTIVE].includes(run.changes.find((other) => other.id === id).state));
@@ -43,9 +44,12 @@ function view(run, change) {
     case "judge":
       return ["In review", `A judge decides which of ${plural(open, "finding")} to fix`];
     case "fix":
-      return ["Fixing", change.task ?? plural(open, "finding") + " to fix"];
-    case "passed":
-      return LANDING[landingOf(run, change)?.status] ?? ["Ready", "Lands next"];
+      return ["Fixing", change.task ? brief(change.task) : plural(open, "finding") + " to fix"];
+    case "passed": {
+      const { status, pr } = landingOf(run, change) ?? {};
+      if (status === "blocked" && !pr) return ["Needs the lead", "It cannot land yet"];
+      return LANDING[status] ?? ["Ready", "Lands next"];
+    }
     case "landed":
       return ["Landed", change.pr ?? ""];
     case "stuck":
@@ -55,11 +59,14 @@ function view(run, change) {
   }
 }
 
+/** The beginning of a longer text. Direction from the lead can fill a page. */
+const brief = (text) => (text.length > 160 || text.includes("\n") ? text.split("\n")[0].slice(0, 157) + "..." : text);
+
 const phases = { draft: "Waiting for your approval", active: "Working", stopped: "Stopped", done: "Finished" };
 
 /** Stores the computed labels with the run, so the dashboard shows exactly what the lead sees. */
 export function describe(run) {
-  run.label = phases[run.phase];
+  run.label = phases[run.asks && run.phase === "active" ? "draft" : run.phase];
   for (const change of run.changes) [change.label, change.next] = view(run, change);
 }
 

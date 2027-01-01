@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanEnv, exclude, git, treeOf } from "./git.mjs";
+import { cleanEnv, exclude, git, head, treeOf } from "./git.mjs";
 import { alive, atomic, CACHE, entries, fail, hash, locked, now, read, sleep } from "./store.mjs";
 
 const jobs = join(CACHE, "jobs");
@@ -16,45 +16,46 @@ const save = (job) => atomic(file(job.key), JSON.stringify(job, null, 1) + "\n")
 const deadline = Date.now() + Number(process.env.TEAMLEAD_WAIT || 90) * 1000;
 const running = (job) => job?.status === "running" && alive(job.pid, Date.parse(job.at));
 
-/** The same files, preparation and command give the same result, whichever commit or checkout holds them. */
-const checkKey = (dir, commit, { check, setup }) =>
-  hash(["check", treeOf(dir, commit), setup, check].join("\0")).slice(0, 32);
+/** In one project the same files, preparation and command give the same result, whichever checkout holds them. */
+const checkKey = ({ repo, check, setup }, commit) =>
+  hash(["check", repo, treeOf(repo, commit), setup, check].join("\0")).slice(0, 32);
 
 /**
  * Checks one exact tree once. A pass is shared by everyone who needs that tree: worker, reviewer and landing.
  * A failure is reported to one caller and then runs again when asked for again.
  */
-export function checkTree(dir, commit, settings, main, options) {
-  const { check: command, slots, minutes } = settings;
-  return run({ key: checkKey(dir, commit, settings), dir, command, main, queued: true, slots, minutes }, options);
+export function checkTree(dir, commit, settings, options) {
+  const { repo: main, check: command, slots, minutes } = settings;
+  return run({ key: checkKey(settings, commit), dir, command, main, queued: true, slots, minutes }, options);
 }
 
 /** What is already known about a tree, without running anything: passed, failed, running or null. */
-export function knownCheck(dir, commit, settings) {
-  const job = load(checkKey(dir, commit, settings));
+export function knownCheck(commit, settings) {
+  const job = load(checkKey(settings, commit));
   return job?.status === "running" && !running(job) ? null : job;
 }
 
 /** One preparation of a checkout. Every version of the files that say what to install needs its own. */
-function setupKey(dir, settings, repo, commit) {
+function setupKey(dir, { repo, setup }, commit) {
   const manifests = git(repo, "ls-tree", "-r", "-z", commit)
     .split("\0")
     .filter((line) => MANIFEST.test(basename(line.slice(line.indexOf("\t") + 1))));
-  return hash(["setup", dir, settings.setup, ...manifests].join("\0")).slice(0, 32);
+  return hash(["setup", dir, setup, ...manifests].join("\0")).slice(0, 32);
 }
 
 /** Whether preparing a checkout of this commit is known to fail. The checkout itself may not exist yet. */
-export const setupFails = (dir, settings, repo, commit) =>
-  Boolean(settings.setup) && load(setupKey(dir, settings, repo, commit))?.status === "failed";
+export const setupFails = (dir, settings, commit) =>
+  Boolean(settings.setup) && load(setupKey(dir, settings, commit))?.status === "failed";
 
 /** Installs what a checkout needs, and again only when its manifests change. Returns null when nothing is needed. */
-export async function prepare(dir, settings, main) {
-  if (!settings.setup) return null;
-  const key = setupKey(dir, settings, dir, "HEAD");
+export async function prepare(dir, settings) {
+  const { repo: main, setup: command, minutes } = settings;
+  if (!command) return null;
+  const key = setupKey(dir, settings, head(dir));
   // Kept in the worktree's own Git folder, so it disappears with the worktree.
   const marker = join(git(dir, "rev-parse", "--absolute-git-dir"), "teamlead-setup");
   if (read(marker) === key) return null;
-  const job = await run({ key, dir, command: settings.setup, main, minutes: settings.minutes, always: true });
+  const job = await run({ key, dir, command, main, minutes, always: true });
   if (job.status === "passed") {
     ignoreLinks(dir, main);
     atomic(marker, key);

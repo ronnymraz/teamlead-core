@@ -333,4 +333,24 @@ describe("project settings", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(w.github().pulls[0].base, "main");
   });
+
+  test("a remote has to fetch from where it pushes to, in whichever way the address is written", (t) => {
+    const w = world(t);
+    const push = (url) => w.git("remote", "set-url", "--push", "origin", url);
+    w.git("remote", "add", "origin", "https://github.com/Acme/App");
+    for (const url of ["git@github.com:acme/app.git", "ssh://git@ssh.github.com:443/acme/app.git"]) {
+      push(url);
+      assert.equal(settings(w.root).github, "acme/app", url);
+    }
+    push("git@github.com:me/app.git");
+    assert.throws(
+      () => settings(w.root),
+      /fetches from https:\/\/github\.com\/Acme\/App and pushes to git@github\.com:me/,
+    );
+    w.git("remote", "set-url", "origin", join(w.dir, "one.git"));
+    push(join(w.dir, "two.git"));
+    assert.throws(() => settings(w.root), /fetches from .*one\.git and pushes to .*two\.git/);
+    w.git("config", "teamlead.land", "local"); // Nothing is pushed then.
+    assert.equal(settings(w.root).land, "local");
+  });
 });

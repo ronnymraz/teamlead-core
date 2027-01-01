@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { locked } from "../teamlead-v2/store.mjs";
 import {
   approval,
   begin,
@@ -17,6 +18,7 @@ import {
   HELD,
   hold,
   hurried,
+  jobs,
   launchAll,
   pass,
   submit,
@@ -349,6 +351,9 @@ describe("the way of one change", { concurrency: 6 }, () => {
     commit(w.lead, { "a.txt": "a\n" });
     assert.notEqual(w.lead.dir, w.root);
     await submit((await hand(w.lead, args.replace("start", "finish")))[0], approval());
+    const last = await w.lead.tl(args.replace("start", "finish"));
+    assert.match(last, /a is done\. Now run node .* go$/);
+    assert.doesNotMatch(last, /end your turn/, "nothing would wake the lead again");
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(w.landed("a.txt"), "a");
     assert.equal(fs.existsSync(w.lead.dir), false, "its checkout is removed");
@@ -614,5 +619,145 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const w = world(t);
     await begin(w, [change("a"), change("b", { after: ["a"] })]);
     await w.agent("early", w.root).refuses(["start", `${w.run().id}/b`], /b has not been launched yet/);
+  });
+
+  test("no agent gets the folder or branch of a change with a similar name", async (t) => {
+    const w = world(t);
+    const repo = w.secondRepository("other");
+    const names = ["a", "a-risk", "a-2"];
+    const plan = names.map((name) => change(name, { repo, risk: name === "a" ? "high" : "normal" }));
+    const { workers } = await begin(w, plan);
+    w.write({ "pending.txt": "not committed yet\n" }, w.change("a-risk").dir);
+    commit(workers.a, { "a.txt": "a\n" });
+    await hand(workers.a, ["-C", w.root, "finish", `${w.run().id}/a`]);
+    const { dir, branch } = w.change("a-risk");
+    assert.equal(fs.readFileSync(join(dir, "pending.txt"), "utf8"), "not committed yet\n");
+    assert.equal(w.gitIn(dir, "branch", "--show-current"), branch);
+    await launchAll(w.lead, await w.lead.tl(["retry", "a", "--fresh", "Try another way."]));
+    for (const key of ["dir", "branch"]) assert.equal(new Set(names.map((name) => w.change(name)[key])).size, 3, key);
+  });
+
+  test("a fix that reaches into a risky area adds the second reviewer", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    await submit((await hand(worker))[0], block());
+    await submit((await hand(worker))[0], fixAll("F1"));
+    commit(worker, { "src/billing/total.js": "1\n" });
+    const agents = await hand(worker);
+    assert.equal(agents.length, 2);
+    assert.match(agents[1].brief, /YOUR FOCUS/);
+    for (const agent of agents) await submit(agent, approval());
+    assert.match(await worker.tl("finish"), /is done/);
+  });
+
+  test("both reviewers of a risky change look at every version of it", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a", { risk: "high" })])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    for (const agent of await hand(worker)) await submit(agent, approval());
+    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Also write b.txt."]), "t3_thread_send")[0]);
+    const second = commit(worker, { "b.txt": "b\n" });
+    const agents = await hand(worker);
+    assert.equal(agents.length, 2);
+    for (const agent of agents) {
+      assert.match(agent.brief, /Check only what is new/);
+      await submit(agent, approval());
+    }
+    assert.match(await worker.tl("finish"), /is done/);
+    assert.deepEqual(
+      w.change("a").reviewers.map((reviewer) => reviewer.head),
+      [second, second],
+    );
+  });
+
+  test("a worker that takes over during a judgment waits for the ruling", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    await submit((await hand(worker))[0], block());
+    await hand(worker); // The judge is at work when the worker's session is lost.
+    const { a: next } = await launchAll(w.lead, await w.lead.tl("retry a --fresh"));
+    assert.doesNotMatch(next.brief, /FIX THESE FINDINGS/);
+    const [call] = calls(next.brief, "delegate_task");
+    await submit(await next.launch(call), fixAll("F1"));
+    assert.match(await next.tl("finish"), /FIX THESE FINDINGS/);
+  });
+
+  test("a worker that takes over during a review asks for it again and builds nothing", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    await hand(worker);
+    const { a: next } = await launchAll(w.lead, await w.lead.tl("retry a --fresh"));
+    assert.match(next.brief, /WHERE IT STANDS\n[0-9a-f]{8} is ready for review/);
+    await submit(await next.launch(calls(next.brief, "delegate_task")[0]), approval());
+    assert.match(await next.tl("finish"), /is done/);
+  });
+
+  test("new direction during a judgment does not hand out findings that nobody ruled on", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    const [reviewer] = await hand(worker);
+    await submit(reviewer, block());
+    await hand(worker);
+    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Use capitals."]), "t3_thread_send")[0]);
+    assert.match(worker.brief, /FIX {2}Direction from the lead: Use capitals\./);
+    assert.doesNotMatch(worker.brief, /FIX THESE FINDINGS/);
+    assert.match(worker.brief, /F1 {2}Wrong text/, "it knows what may come back");
+    // The worker sees that the text already is as the lead wants it.
+    const [judge] = await hand(worker);
+    await submit(judge, fixAll("F1"));
+    assert.match(await worker.tl("finish"), /FIX THESE FINDINGS/);
+  });
+
+  test("the judge comes from another maker than the reviewer that blocked", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "src/billing/total.js": "1\n" });
+    const [general, risk] = await hand(worker);
+    await submit(general, approval());
+    await submit(risk, block());
+    assert.equal(risk.target.model, "gemini-4-neon");
+    const [judge] = await hand(worker);
+    assert.equal(judge.target.model, "grok-4.7");
+    const [other] = await hand(worker, "finish --new-reviewer");
+    assert.equal(other.target.model, "gemini-4-neon", "it is the only other one, and grok gave no answer");
+  });
+
+  test("two finish commands at once ask for one review", async (t) => {
+    const w = world(t, { files: HELD });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    hold(w);
+    const both = [worker.tl("finish"), worker.tl("finish")];
+    await checking(w, worker.dir);
+    await new Promise((done) => setTimeout(done, 1500)); // Until both wait for the same check.
+    free(w);
+    const [one, two] = await Promise.all(both);
+    assert.equal(calls(one).length, 1);
+    assert.deepEqual(calls(one), calls(two));
+    assert.equal(w.change("a").submitted, 1);
+  });
+
+  test("a change that was dropped while its finish was still at work stays dropped", async (t) => {
+    const w = world(t, { files: HELD });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    hold(w);
+    const late = worker.try("finish");
+    await checking(w, worker.dir);
+    // The lead's drop gets hold of the run first, right after the check has passed.
+    await locked(join(w.root, ".teamlead/runs/.lock"), async () => {
+      free(w);
+      await until("the check passed", () => jobs(w).some((job) => job.dir === worker.dir && job.status === "passed"));
+      const run = w.run();
+      Object.assign(run.changes[0], { state: "dropped", why: "the owner does not want it" });
+      fs.writeFileSync(join(w.root, ".teamlead/runs", `${run.id}.json`), JSON.stringify(run));
+    });
+    const { out } = await late;
+    assert.equal(w.change("a").state, "dropped", out);
+    assert.match(out, /The lead has a now \(the owner does not want it\)/);
   });
 });

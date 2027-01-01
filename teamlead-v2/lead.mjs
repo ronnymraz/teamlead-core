@@ -7,10 +7,11 @@ import { fileURLToPath } from "node:url";
 import { agentName, parseAgent, SETTINGS, settings } from "./config.mjs";
 import { cleanEnv, exclude, git, merge, tryGit } from "./git.mjs";
 import { stopJobs } from "./jobs.mjs";
-import { land, landingFolder, startingPoint, verify } from "./land.mjs";
+import { land, landingFolder, landingNow, startingPoint, verify } from "./land.mjs";
 import { assign, inOrder, overlaps, parsePlan } from "./plan.mjs";
 import {
   age,
+  finished,
   INACTIVE,
   inProgress,
   lastSign,
@@ -23,7 +24,20 @@ import {
   waitingOn,
 } from "./status.mjs";
 import * as store from "./store.mjs";
-import { CACHE, fail, listRuns, loadRun, mainCheckout, now, openRuns, read, thisThread, update } from "./store.mjs";
+import {
+  CACHE,
+  fail,
+  listRuns,
+  loadRun,
+  mainCheckout,
+  now,
+  openRuns,
+  projectsOf,
+  quote,
+  read,
+  thisThread,
+  update,
+} from "./store.mjs";
 import * as text from "./text.mjs";
 import { thread } from "./worker.mjs";
 
@@ -37,14 +51,18 @@ const get = (run, id) =>
   run.changes.find((change) => change.id === id) ??
   fail(`This run has no change "${id}". It has: ${run.changes.map((change) => change.id).join(", ")}.`);
 const repos = (run) => [...new Set(run.changes.map((change) => change.repo))];
+/** The same run with only the changes that can still land. */
+const left = (run) => ({ ...run, changes: run.changes.filter((change) => !INACTIVE.includes(change.state)) });
 const since = (at) => (at ? Date.now() - Date.parse(at) : Infinity);
-const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
-const STOPPED = () => `The run is stopped. When the owner wants it to continue: ${text.tl('approve "their words"')}`;
+/** Whether this thread may still start and change things in a run. Work of several minutes ends before this is asked. */
+const leads = (run) => run.phase === "active" && run.lead === thisThread();
+const APPROVE = () => text.tl('approve "their words"');
+const STOPPED = () => `The run is stopped. When the owner wants it to continue: ${APPROVE()}`;
+/** Whether the owner has not yet agreed to what the run would do next. */
+const waiting = (run) => (run.phase === "draft" || (run.phase === "active" && run.asks)) && !finished(run);
 /** The command that moves a run on. Ending one in which everything landed or was dropped needs no OK. */
 const onward = (run) =>
-  run.phase === "stopped" && !finished(run)
-    ? `when the owner wants it to continue, ${text.tl('approve "their words"')}`
-    : text.tl("go");
+  run.phase === "stopped" && !finished(run) ? `when the owner wants it to continue, ${APPROVE()}` : text.tl("go");
 
 /** The run this thread leads. */
 function current(root) {
@@ -62,6 +80,8 @@ function current(root) {
 
 // Status and planning
 
+const notesOf = (root) => join(root, ".teamlead/memory/MEMORY.md");
+
 export function overview() {
   const root = project();
   const open = openRuns(root);
@@ -69,23 +89,25 @@ export function overview() {
   const mine = open.filter((run) => run.lead === me);
   const shown = mine.length ? mine : open;
   // A draft is shown as the plan itself, because a lead that lost it has to put it before the owner again.
-  const plan = (run) => text.planTable(run, (repo) => settings(repo, run));
-  const lines = shown.map((run) => (run.lead === me && run.phase === "draft" ? plan(run) : summary(run)));
+  const plan = (run) => text.planTable(left(run), (repo) => settings(repo, run));
+  const lines = shown.map((run) =>
+    run.lead === me && waiting(run) ? [plan(run), ...(run.asks ? ["", summary(run)] : [])].join("\n") : summary(run),
+  );
   if (mine.length)
     return [
       ...lines,
-      `\nNext: ${mine[0].phase === "draft" ? `show the owner the plan, then ${text.tl('approve "their words"')}` : onward(mine[0])}`,
+      `\nNext: ${waiting(mine[0]) ? `show the owner the plan, then ${APPROVE()}` : onward(mine[0])}`,
     ].join("\n");
   const config = settings(root);
   const agents = (list) => (list === null ? "not set" : list.length ? list.map(agentName).join(", then ") : "none");
-  const memory = read(join(root, ".teamlead/memory/MEMORY.md"));
-  const rules = fs.existsSync(join(root, ".teamlead/rules.md"));
+  const memory = read(notesOf(root));
+  const rules = join(root, ".teamlead/rules.md");
   return [
     ...(lines.length ? [...lines, "These runs belong to other T3 threads.\n"] : [`No open run in ${root}.`]),
     ...(memory === null
       ? []
-      : [`Project notes: .teamlead/memory/MEMORY.md (${Buffer.byteLength(memory)} bytes). Read them before planning.`]),
-    ...(rules ? ["Project rules: .teamlead/rules.md. Read them before planning."] : []),
+      : [`Project notes: ${notesOf(root)} (${Buffer.byteLength(memory)} bytes). Read them before planning.`]),
+    ...(fs.existsSync(rules) ? [`Project rules: ${rules}. Read them before planning.`] : []),
     `Checks: ${config.check ?? "none found"}${config.saved.check ? "" : " (detected)"}`,
     `Setup: ${config.setup ?? "none"}${config.saved.setup ? "" : " (detected)"}`,
     `Changes land on ${config.remote ? config.remote + "/" : "the local branch "}${config.base} (${config.land})`,
@@ -120,12 +142,20 @@ export async function plan(input) {
   const started = open && open.phase !== "draft";
   const parsed = parsePlan(input, started ? open : null, root);
   const configs = new Map();
-  const given = { land: parsed.land ?? open?.land, places: started ? open.places : undefined };
-  const configOf = (repo) => configs.get(repo) ?? configs.set(repo, settings(repo, given)).get(repo);
+  /** Where changes of a repository land: as it was approved, unless this plan says otherwise. */
+  const configOf = (repo) => {
+    const approved = started && open.places[repo];
+    const given = approved
+      ? { places: { [repo]: { ...approved, land: parsed.land ?? approved.land } } }
+      : { land: parsed.land ?? open?.land };
+    return configs.get(repo) ?? configs.set(repo, settings(repo, given)).get(repo);
+  };
+  if (started && parsed.land) repos(left(open)).forEach(configOf); // It is for everything that has not landed yet.
   for (const change of parsed.changes) {
-    if (configOf(change.repo).check === null && !configOf(change.repo).saved.check)
+    const { check, saved } = configOf(change.repo);
+    if (check === null && !saved.check)
       fail(
-        `No check command was found in ${change.repo}. Set the one that proves the project works: ${text.tl('config check "npm test"')}\nIf there really is none, use: ${text.tl("config check none")}`,
+        `No check command was found in ${change.repo}. Set the one that proves the project works: ${text.tlConfig(change.repo, 'check "npm test"')}\nIf there really is none, use: ${text.tlConfig(change.repo, "check none")}`,
       );
     assign(change, configOf(change.repo));
   }
@@ -135,7 +165,10 @@ export async function plan(input) {
   let id = open?.id;
   if (open) {
     await update(root, id, (run) => {
-      run.places = { ...(run.phase === "draft" ? {} : run.places), ...places };
+      const before = run.phase === "draft" ? {} : run.places;
+      const differs = ([repo, place]) => JSON.stringify(place) !== JSON.stringify(before[repo]);
+      if (run.phase !== "draft" && Object.entries(places).some(differs)) run.asks = true;
+      run.places = { ...before, ...places };
       if (parsed.goal) run.goal = parsed.goal;
       if (parsed.land) run.land = parsed.land;
       if (run.phase === "draft") run.changes = parsed.changes;
@@ -186,18 +219,23 @@ export async function plan(input) {
         `${pair}. They run at the same time, so expect a merge conflict. Order them with "after" or move the shared part into one change.`,
     ),
   ];
-  const added = started
-    ? { ...run, changes: run.changes.filter((change) => parsed.changes.some((entry) => entry.id === change.id)) }
-    : run;
+  const added =
+    started && parsed.changes.length
+      ? { ...run, changes: run.changes.filter((change) => parsed.changes.some((entry) => entry.id === change.id)) }
+      : left(run);
   const table = text.planTable(added, configOf);
+  const ask =
+    configOf(root).approve === "auto"
+      ? `This project approves plans automatically. Show the plan, then: ${text.tl("go")}`
+      : `Show the owner this plan as it is and wait for their answer. After their OK: ${APPROVE()}`;
   const after =
     run.phase === "stopped"
       ? `Added to the run. ${STOPPED()}`
-      : started
-        ? `Added to the run. If this stays within the goal, cost and risk the owner approved, continue with: ${text.tl("go")}\nOtherwise ask the owner first, then: ${text.tl('approve "their words"')}`
-        : configOf(root).approve === "auto"
-          ? `This project approves plans automatically. Show the plan, then: ${text.tl("go")}`
-          : `Show the owner this plan as it is and wait for their answer. After their OK: ${text.tl('approve "their words"')}\nTo change it, send the whole plan again.`;
+      : run.asks
+        ? `This changes where or how changes land, so nothing else starts or lands before the owner agrees. Work in progress goes on. ${ask}`
+        : started
+          ? `Added to the run. If this stays within the goal, cost and risk the owner approved, continue with: ${text.tl("go")}\nOtherwise ask the owner first, then: ${APPROVE()}`
+          : `${ask}\nTo change it, send the whole plan again.`;
   return [table, "", ...hints.map((hint) => `For you: ${hint}`), ...(hints.length ? [""] : []), after].join("\n");
 }
 
@@ -221,7 +259,8 @@ export async function approve(words) {
   if (!words?.trim()) fail("Quote what the owner said. Approve only after they said it.");
   const root = project();
   const run = current(root);
-  await update(root, run.id, (fresh) => {
+  const moved = await update(root, run.id, (fresh) => {
+    const news = fresh.phase === "draft" ? [] : adopt(fresh); // A draft is approved as it was shown.
     fresh.approvals.push({ at: now(), words: words.trim(), phase: fresh.phase });
     if (fresh.phase === "stopped")
       for (const change of fresh.changes.filter(inProgress)) {
@@ -231,10 +270,28 @@ export async function approve(words) {
         if (change.thread) tell(change, "The run continues.");
         else if (change.offeredAt) restart(change);
       }
-    fresh.phase = "active";
+    Object.assign(fresh, { phase: "active", asks: false });
+    return news;
   });
-  return go();
+  return [...moved, await go()].join("\n\n");
 }
+
+/** Moves a run to the remote and branch that were set since it was approved. Returns what is different now. */
+const adopt = (run) =>
+  repos(left(run)).flatMap((repo) => {
+    const before = run.places[repo];
+    const { saved } = settings(repo, run);
+    const wanted = {
+      ...before,
+      base: saved.base || before.base,
+      remote: before.remote && (saved.remote || before.remote),
+    };
+    const { remote, base, land } = settings(repo, { places: { [repo]: wanted } });
+    if (remote === before.remote && base === before.base) return [];
+    run.places[repo] = { remote, base, land };
+    return [`Changes in ${repo} land on ${placeName(run.places[repo])} now.`];
+  });
+const placeName = ({ remote, base }) => (remote ? `${remote}/${base}` : `the local branch ${base}`);
 
 /** Leaves a message for a change's worker. `go` hands the lead the call that delivers it. */
 const tell = (change, message) => {
@@ -248,11 +305,13 @@ export async function go({ anyway } = {}) {
   let run = current(root);
   const { id } = run;
   if (run.phase === "stopped" && !finished(run)) fail(STOPPED());
-  if (run.phase === "draft" && !finished(run)) {
+  if (waiting(run)) {
     if (settings(root, run).approve !== "auto")
-      fail(`The plan is waiting for the owner's OK. After they give it: ${text.tl('approve "their words"')}`);
+      fail(
+        `The plan is waiting for the owner's OK. After they give it: ${APPROVE()}${run.asks ? `\n\n${summary(run)}` : ""}`,
+      );
     await update(root, id, (fresh) => {
-      fresh.phase = "active";
+      Object.assign(fresh, { phase: "active", asks: false });
       fresh.approvals.push({ at: now(), words: "approved by project setting" });
     });
   }
@@ -277,8 +336,10 @@ export async function go({ anyway } = {}) {
     queue.push(...next.filter((repo) => !queue.includes(repo)));
   }
   await attempt(() => verify(root, id, out));
-  await launch(root, id, out, attempt);
-  await deliver(root, id, out);
+  if (leads(loadRun(root, id))) {
+    await launch(root, id, out, attempt);
+    await deliver(root, id, out);
+  }
   run = loadRun(root, id);
   for (const change of run.changes.filter((entry) => entry.state === "stuck")) out.decisions.push(stuck(change));
   const over = finished(run) && !run.verify?.length && !run.landings.some((landing) => landing.state === "open");
@@ -292,6 +353,15 @@ function say(run, out) {
   if (out.calls.length) parts.push(`MAKE THESE CALLS NOW, all in one message\n\n${out.calls.join("\n\n")}`);
   if (out.decisions.length) parts.push(`NEEDS YOU\n${out.decisions.map((entry) => `- ${entry}`).join("\n")}`);
   if (out.notes.length) parts.push(out.notes.join("\n"));
+  if (!leads(run)) {
+    const then =
+      run.phase !== "stopped"
+        ? "Another thread leads this run now. End your turn."
+        : finished(run)
+          ? `Everything in it is settled. To end it: ${text.tl("go")}`
+          : STOPPED();
+    return [...parts, `STATUS  ${summary(run)}`, then].join("\n\n");
+  }
   for (const change of run.changes.filter((entry) => inProgress(entry) && entry.thread === run.lead))
     parts.push(`You build ${change.id} yourself. Continue it: ${text.tlFor(run, change, "start")}`);
   parts.push(`STATUS  ${summary(run)}`);
@@ -308,10 +378,11 @@ function say(run, out) {
     );
   else if (working.length || out.calls.length)
     parts.push("Then end your turn. T3 wakes you when a worker finishes. Run go again on every wake.");
-  else if (run.landings.some((landing) => landing.state === "open"))
+  else if (run.landings.some((landing) => landing.state === "open" && landing.pr))
     parts.push(
       "Then end your turn. T3 wakes you when something happens on the pull request. Run go again on every wake.",
     );
+  else if (out.decisions.length) parts.push(`When that is settled, run ${text.tl("go")} again.`);
   return parts.join("\n\n");
 }
 
@@ -348,12 +419,13 @@ async function launch(root, id, out, attempt) {
     }
     await update(root, id, (fresh) => {
       const entry = get(fresh, change.id);
-      if (entry.state !== "planned") return;
+      if (!leads(fresh) || entry.state !== "planned") return;
       Object.assign(entry, { base, built });
       to(entry, "launched");
     });
   }
   await update(root, id, (fresh) => {
+    if (!leads(fresh)) return;
     for (const change of fresh.changes) change.held = held[change.id];
     for (const change of fresh.changes.filter((entry) => entry.state === "launched" && !entry.thread)) {
       if (change.build === "lead")
@@ -373,6 +445,7 @@ async function launch(root, id, out, attempt) {
 /** Hands over the messages for workers whose change came back or got new direction. */
 const deliver = (root, id, out) =>
   update(root, id, (run) => {
+    if (!leads(run)) return;
     for (const change of run.changes.filter((entry) => entry.message && inProgress(entry))) {
       const { message } = change;
       if (message.at && change.seenAt > message.at) message.text = null; // It ran a command since, so it was told.
@@ -393,10 +466,15 @@ const deliver = (root, id, out) =>
   });
 
 /** Hands a change to a new worker, which continues from the commits that exist. */
-function restart(change) {
-  const tip =
-    change.branch && tryGit(change.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${change.branch}`).out;
+function restart(change, redirected = false) {
+  const tip = change.branch
+    ? tryGit(change.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${change.branch}`).out
+    : change.resume;
   if (tip && tip !== change.base) change.resume = tip;
+  // What waited for a review or a judgment still does, unless there is something to do first.
+  const stage = change.state === "launched" ? change.stage : change.state;
+  const kept = ["review", "judge"].includes(stage) && tip === change.head && !redirected;
+  change.stage = kept ? stage : change.head ? "fix" : "building";
   Object.assign(change, { attempt: change.attempt + 1, thread: null, host: null, dir: null, branch: null });
   Object.assign(change, { message: null, offeredAt: null });
   // Reviewers belong to the old worker's thread, so their answers would wake the wrong agent.
@@ -434,19 +512,21 @@ export async function retry(name, direction, { fresh, agent } = {}) {
         `${name} is ${change.label.toLowerCase()}. ${change.state === "landed" ? "Plan a new change instead." : "Change it with plan."}`,
       );
     if (!words && !inProgress(change)) fail("Say what its worker should do now.");
-    if (words) change.directions.push({ at: now(), text: words });
-    if (replacement) {
-      const reviewed = change.reviewers.some((reviewer) => reviewer.head);
-      change.build = agent;
-      assign(change, settings(change.repo, next));
-      if (reviewed) change.head = null; // New reviewers read the whole change.
+    if (words) {
+      change.directions.push({ at: now(), text: words });
+      change.task = `Direction from the lead: ${words}`;
     }
     if (fresh || replacement || !change.thread) {
       Object.assign(change, { why: null, round: 0 });
-      return restart(change);
+      restart(change, Boolean(words));
+      if (!replacement) return;
+      change.build = agent;
+      assign(change, settings(change.repo, next));
+      if (change.stage === "judge") change.stage = "review"; // The new reviewers read the whole change.
+      return;
     }
     if (!words) return tell(change, "Your change is not done yet.");
-    Object.assign(change, { why: null, round: 0, task: `Direction from the lead: ${words}` });
+    Object.assign(change, { why: null, round: 0 });
     tell(change, "The lead has new direction for you.");
     return to(change, change.head ? "fix" : "building", "redirected");
   });
@@ -515,15 +595,24 @@ export async function stop(why) {
       if (inProgress(change) && change.thread && change.thread !== next.lead) calls.push(text.cancelWorker(change));
   });
   for (const change of run.changes) if (change.dir) await stopJobs(change.dir);
-  for (const repo of repos(run)) await stopJobs(landingFolder(repo));
+  const late = [];
+  for (const repo of repos(run)) {
+    await stopJobs(landingFolder(repo));
+    if (await landingNow(repo)) late.push(repo);
+  }
   return [
     "Stopped. Nothing starts or lands until the owner continues it.",
+    ...(late.length
+      ? [
+          `A landing was already under way in ${late.join(" and ")} and may still land what it had. The go that runs there tells how it ended.`,
+        ]
+      : []),
     ...(calls.length
       ? [
           `Make these calls now to end the work in progress. Commits and files stay where they are.\n\n${calls.join("\n\n")}`,
         ]
       : []),
-    `To continue later: ${text.tl('approve "their words"')}`,
+    `To continue later: ${APPROVE()}`,
   ].join("\n\n");
 }
 
@@ -575,7 +664,27 @@ export function config(name, value, { global } = {}) {
     else write(before.out);
     throw error;
   }
-  return `${key} is ${value === "default" ? "back to its default" : value}${global ? " for every project" : ""}.`;
+  const said = `${key} is ${value === "default" ? "back to its default" : value}${global ? " for every project" : ""}.`;
+  return [said, ...unmoved(root, name)].join("\n");
+}
+
+/** Says that a run of this thread does not follow a setting that was changed after its plan was shown. */
+function unmoved(root, name) {
+  if (!["remote", "base", "land"].includes(name)) return [];
+  const { saved } = settings(root);
+  return projectsOf(root)
+    .flatMap((project) => openRuns(project))
+    .filter(
+      (run) => run.lead === thisThread() && run.places[root] && saved[name] && saved[name] !== run.places[root][name],
+    )
+    .map((run) => {
+      const place = run.places[root];
+      if (run.phase === "draft")
+        return `The plan you showed still lands on ${place.base} (${place.land}). Send it again to change that.`;
+      return name === "land"
+        ? `The open run still lands the way the owner approved (${place.land}). To change that, send a plan with "land" and ask for their OK.`
+        : `The open run still lands on ${place[name]} until the owner agrees: ${text.tlFrom(run, run.root !== root, 'approve "their words"')}`;
+    });
 }
 
 const minutes = (from, until) => Math.round((Date.parse(until) - Date.parse(from)) / 60_000);
@@ -607,7 +716,9 @@ export function report(id) {
     const why = change.state === "dropped" && change.why ? ` (${change.why})` : "";
     const first = reached(change, "started");
     const last = reached(change, "landed");
-    return `- ${change.title}: ${change.label.toLowerCase()}${change.pr ? ` ${change.pr}` : ""}${why}. Build ${Math.round(build)} min, review ${Math.round(review)}, judge ${Math.round(judge)}, fixes ${Math.round(fix)}${fixed ? ` (${fixed} fixed)` : ""}${first && last ? `, start to landed ${minutes(first, last)} min` : ""}.`;
+    const reviewers = change.reviewers.map((reviewer) => reviewer.agent.model).join(" and ");
+    const who = first ? ` Built by ${change.builder.model}${reviewers ? `, reviewed by ${reviewers}` : ""}.` : "";
+    return `- ${change.title}: ${change.label.toLowerCase()}${change.pr ? ` ${change.pr}` : ""}${why}.${who} Build ${Math.round(build)} min, review ${Math.round(review)}, judge ${Math.round(judge)}, fixes ${Math.round(fix)}${fixed ? ` (${fixed} fixed)` : ""}${first && last ? `, start to landed ${minutes(first, last)} min` : ""}.`;
   });
   return [
     `${run.goal} (${run.id}): ${landed.length} of ${run.changes.length} changes landed${took}.`,
@@ -621,6 +732,10 @@ export function report(id) {
     ...block(
       "Could not be checked in review",
       notes((change) => change.reviewers.flatMap((reviewer) => reviewer.unchecked ?? [])),
+    ),
+    ...block(
+      "Agents that were replaced",
+      notes((change) => change.replaced ?? []),
     ),
     ...block(
       "Checks that failed once and then passed on the same code",
@@ -641,12 +756,12 @@ async function finish(root, id, out) {
     const count = Number(tryGit(repo, "rev-list", "--count", `HEAD..refs/remotes/${remote}/${base}`).out);
     return count
       ? [
-          `The checkout ${repo} is ${plural(count, "commit")} behind ${remote}/${base}. To update it: git -C ${repo} merge --ff-only ${remote}/${base}`,
+          `The checkout ${repo} is ${plural(count, "commit")} behind ${remote}/${base}. To update it: git -C ${quote(repo)} merge --ff-only --no-overwrite-ignore ${remote}/${base}`,
         ]
       : [];
   });
   for (const change of run.changes) tidy(change);
-  const size = Buffer.byteLength(read(join(root, ".teamlead/memory/MEMORY.md")) ?? "");
+  const size = Buffer.byteLength(read(notesOf(root)) ?? "");
   const shorten = size > MEMORY_LIMIT ? `. It is ${size} bytes, so shorten it below ${MEMORY_LIMIT} first` : "";
   return [
     "FINISHED. Tell the owner what landed, in plain words, with the links, and anything below that needs their attention.",
@@ -655,7 +770,7 @@ async function finish(root, id, out) {
     ...(out.notes.length ? [out.notes.join("\n")] : []),
     report(id),
     ...behind,
-    `If this run taught something the next lead must know, add it to .teamlead/memory/MEMORY.md${shorten}. Skip anything Git or this report already records.`,
+    `If this run taught something the next lead must know, add it to ${notesOf(root)}${shorten}. Skip anything Git or this report already records.`,
   ].join("\n\n");
 }
 

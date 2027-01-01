@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { dirname, join } from "node:path";
-import { fail } from "./store.mjs";
+import { fail, tl, tlConfig } from "./store.mjs";
 
 /** The caller's environment without variables that would point Git at another repository. */
 export function cleanEnv(extra = {}) {
@@ -92,25 +92,37 @@ export function fetchBase(repo, { remote, base }) {
     // Two commands fetching at once can collide on the ref lock.
     if (attempt === 3 || !/lock/i.test(result.err))
       fail(
-        `Cannot fetch ${base} from ${remote}: ${result.err}\nIf changes should land somewhere else, set it with "config remote NAME" and "config base BRANCH".`,
+        `Cannot fetch ${base} from ${remote}: ${result.err}\nIf changes should land somewhere else, set it with ${tlConfig(repo, "remote NAME")} and ${tlConfig(repo, "base BRANCH")}. A run that is open then needs the owner's OK: ${tl('approve "their words"')}`,
       );
   }
 }
 
-/** owner/name when a remote's address is on GitHub, also behind a host alias from the owner's SSH settings. */
-function onGithub(url) {
-  const address = /^(?:[\w+]+:\/\/)?(?:[^@/]*@)?(\w[\w.-]*)(?::\d+(?=\/))?[:/]+([^/]+\/[^/]+?)(?:\.git)?\/?$/;
-  const [, host, path] = url.match(address) ?? [];
-  if (!host) return null;
+/** Host and path of a remote's address, also behind a host alias from the owner's SSH settings. */
+function addressOf(url) {
+  const [, host, path] =
+    url.match(/^(?:[\w+]+:\/\/)?(?:[^@/]*@)?(\w[\w.-]*)(?::\d+(?=\/))?[:/]+(.+?)(?:\.git)?\/?$/) ?? [];
+  if (!host) return { host: null, path: url };
   const real = host.includes(".") ? host : tryRun("ssh", ["-G", host]).out.match(/^hostname (\S+)$/m)?.[1];
-  return /^(?:ssh\.|www\.)?github\.com$/i.test(real ?? "") ? path : null;
+  return { host: (real ?? host).toLowerCase().replace(/^(ssh|www)\.(?=github\.com$)/, ""), path };
 }
 
-/** Where a remote pushes to, and owner/name when that is GitHub. Refuses a remote that pushes to several places. */
+/**
+ * The address of a remote, and owner/name when that is GitHub. What is pushed is confirmed by fetching, so both have
+ * to be one place. Its address may be written differently, for example to read over HTTPS and push over SSH.
+ */
 export function destinationOf(repo, remote) {
-  const urls = tryGit(repo, "remote", "get-url", "--push", "--all", remote).out.split("\n").filter(Boolean);
-  if (urls.length > 1)
-    fail(`Remote ${remote} pushes to ${urls.length} places. Set teamlead.remote to one with a single destination.`);
-  const url = urls[0] ?? "";
-  return { url, github: onGithub(url) };
+  const urls = (...kind) =>
+    tryGit(repo, "remote", "get-url", ...kind, remote)
+      .out.split("\n")
+      .filter(Boolean);
+  const [from] = urls();
+  const to = urls("--push", "--all");
+  const same = (a, b) => a.host === b.host && a.path.toLowerCase() === b.path.toLowerCase();
+  const address = addressOf(to[0] ?? "");
+  if (to.length > 1 || !same(addressOf(from ?? ""), address))
+    fail(
+      `Remote ${remote} fetches from ${from} and pushes to ${to.join(" and ")}. Changes have to land in one place, so add a remote for it and use: ${tlConfig(repo, "remote NAME")}`,
+    );
+  const github = address.host === "github.com" && /^[^/]+\/[^/]+$/.test(address.path);
+  return { url: to[0] ?? "", github: github ? address.path : null };
 }

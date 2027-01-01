@@ -2,9 +2,9 @@
 // and answers with fixed text and names, never with text written in a project.
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { listRuns, mainCheckout, openRuns } from "./store.mjs";
+import { listRuns, mainCheckout, openRuns, projectsOf } from "./store.mjs";
 import { inProgress } from "./status.mjs";
-import { skill, tl, tlFor } from "./text.mjs";
+import { skill, tlFor, tlFrom } from "./text.mjs";
 
 // A provider's own subagent shares its thread's environment and tools, so only the text can tell them apart.
 const MAIN_ONLY =
@@ -18,31 +18,35 @@ const NAME = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const open = (root) => listRuns(root).filter((row) => row.phase !== "done" && NAME.test(row.id));
 
 export const hasOpenRun = (cwd) => {
-  const root = mainCheckout(cwd);
-  return root !== null && open(root).length > 0;
+  const repo = mainCheckout(cwd);
+  return repo !== null && projectsOf(repo).some((root) => open(root).length > 0);
 };
 
+/** The role of a thread in the runs that work in this repository. Another project can hold such a run. */
 export function recover(cwd, thread) {
-  const root = thread && mainCheckout(cwd);
-  if (!root) return "";
-  for (const run of openRuns(root).filter((entry) => NAME.test(entry.id))) {
+  const repo = thread && mainCheckout(cwd);
+  if (!repo) return "";
+  const runs = projectsOf(repo).flatMap((root) => openRuns(root).filter((entry) => NAME.test(entry.id)));
+  for (const run of runs) {
+    const away = run.root !== repo;
     if (run.lead === thread) {
       const state = {
-        draft: `Its plan is waiting for the owner's OK. Launch nothing before that. Show the plan again if they have not seen it: ${tl("status")}`,
-        active: `Run ${tl("go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory.`,
-        stopped: `The owner stopped it. Start and land nothing until they say to continue. Then run ${tl('approve "their words"')}.`,
+        draft: `Its plan is waiting for the owner's OK. Launch nothing before that. Show the plan again if they have not seen it: ${tlFrom(run, away, "status")}`,
+        active: `Run ${tlFrom(run, away, "go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory.`,
+        stopped: `The owner stopped it. Start and land nothing until they say to continue. Then run ${tlFrom(run, away, 'approve "their words"')}.`,
       }[run.phase];
       return `You lead the TeamLead run ${run.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context. ${MAIN_ONLY}`;
     }
     for (const change of run.changes.filter((entry) => inProgress(entry) && NAME.test(entry.id))) {
       const name = `${run.id}/${change.id}`;
+      const command = (word, rest) => tlFor(run, change, word, rest, away);
       if (change.thread === thread)
-        return `You are the worker of ${name} in a TeamLead run. Run ${tlFor(run, change, "start")} to see your brief and the next step. ${MAIN_ONLY}`;
+        return `You are the worker of ${name} in a TeamLead run. Run ${command("start")} to see your brief and the next step. ${MAIN_ONLY}`;
       const reviewer = change.reviewers.find((entry) => entry.thread === thread && entry.pending);
       if (reviewer)
-        return `You review ${name} in a TeamLead run. Run ${tlFor(run, change, "review", reviewer.slot === "risk" ? " risk" : "")} to see what to check. ${MAIN_ONLY}`;
+        return `You review ${name} in a TeamLead run. Run ${command("review", reviewer.slot === "risk" ? " risk" : "")} to see what to check. ${MAIN_ONLY}`;
       if (change.judge?.thread === thread)
-        return `You judge the findings on ${name} in a TeamLead run. Run ${tlFor(run, change, "judge")} to see them. ${MAIN_ONLY}`;
+        return `You judge the findings on ${name} in a TeamLead run. Run ${command("judge")} to see them. ${MAIN_ONLY}`;
     }
   }
   return "";

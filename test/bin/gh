@@ -48,7 +48,7 @@ function view(entry) {
     }
     if (state.strict && status === "CLEAN" && git("merge-base", base, head) !== base) status = "BEHIND";
   }
-  return { url: entry.url, state: entry.state, headRefOid: head, mergeable, mergeStateStatus: status, mergeCommit: entry.merged ? { oid: entry.merged } : null, statusCheckRollup: state.checks ?? [] };
+  return { url: entry.url, state: entry.state, headRefOid: head, baseRefName: entry.base, mergeable, mergeStateStatus: status, mergeCommit: entry.merged ? { oid: entry.merged } : null, statusCheckRollup: state.checks ?? [] };
 }
 
 if (area === "repo") {

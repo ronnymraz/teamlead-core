@@ -1,7 +1,7 @@
 // Turns the lead's JSON into changes and picks who builds, reviews and judges each one.
 import fs from "node:fs";
 import { family, host, parseAgent } from "./config.mjs";
-import { fail, mainCheckout, now } from "./store.mjs";
+import { fail, mainCheckout, now, tl } from "./store.mjs";
 
 const FIELDS = ["id", "title", "do", "accept", "files", "after", "risk", "build", "repo"];
 const strings = (value) => Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim());
@@ -9,17 +9,18 @@ const strings = (value) => Array.isArray(value) && value.every((item) => typeof 
 export function parsePlan(text, run, root) {
   let input;
   try {
-    input = JSON.parse(text);
+    input = JSON.parse(text) ?? {};
   } catch (error) {
     fail(`The plan is not valid JSON: ${error.message}`);
   }
   const problems = [];
+  if (run && input.land && !input.changes) input.changes = []; // Only another way of landing for a run in progress.
   const unknown = Object.keys(input).filter((key) => !["goal", "changes", "land"].includes(key));
   if (unknown.length) problems.push(`Unknown fields: ${unknown.join(", ")}.`);
   if (!run && !input.goal?.trim?.()) problems.push("goal is missing.");
   if (input.land && !["pr", "ask", "push", "local"].includes(input.land))
     problems.push("land must be pr, ask, push or local.");
-  if (!Array.isArray(input.changes) || !input.changes.length)
+  if (!Array.isArray(input.changes) || !(input.changes.length || (run && input.land)))
     fail([...problems, "changes must list at least one change."].join("\n"));
   const ids = input.changes.map((change) => change.id);
   const known = new Set([...ids, ...(run?.changes.map((change) => change.id) ?? [])]);
@@ -27,7 +28,7 @@ export function parsePlan(text, run, root) {
     const say = (text) => problems.push(`${change.id ?? "A change"}: ${text}`);
     const extra = Object.keys(change).filter((key) => !FIELDS.includes(key));
     if (extra.length) say(`unknown fields ${extra.join(", ")}.`);
-    if (!/^[a-z][a-z0-9-]{0,39}$/.test(change.id ?? "") || /^land-\d+$/.test(change.id))
+    if (!/^[a-z][a-z0-9-]{0,39}$/.test(change.id ?? ""))
       say("id needs lowercase letters, digits and dashes, for example rss-feed.");
     if (ids.filter((id) => id === change.id).length > 1) say("id is used twice.");
     if (!change.title?.trim?.() || change.title.length > 100) say("title needs 1 to 100 characters.");
@@ -118,9 +119,9 @@ export const riskyPaths = (files) => files.filter((file) => RISKY_PATH.test(file
 export function assign(change, settings) {
   if (!settings.builder?.length || !settings.reviewer || !settings.judge)
     fail(`No agents are configured yet. Call orchestrator_capabilities once, choose models, and save them for all projects:
-  config --global builder "codex gpt-6.3-astra high"
-  config --global reviewer "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high"
-  config --global judge "antigravity gemini-4-neon high, claudeAgent claude-opus-5-6 high"
+  ${tl('config --global builder "codex gpt-6.3-astra high"')}
+  ${tl('config --global reviewer "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high"')}
+  ${tl('config --global judge "antigravity gemini-4-neon high, claudeAgent claude-opus-5-6 high"')}
 List several in order of preference. Builder, reviewer and judge work best from three different makers.`);
   if (change.build === "lead") change.builder = { provider: "lead", model: "the lead", family: host(), options: {} };
   else change.builder = change.build ? parseAgent(change.build) : settings.builder[0];
@@ -128,17 +129,22 @@ List several in order of preference. Builder, reviewer and judge work best from 
   if (settings.reviewer.length) {
     addReviewer(change, settings, "reviewer");
     if (change.risk === "high") addReviewer(change, settings, "risk");
-    change.judge = settings.judge.length ? { agent: pickJudge(change, settings), tries: 1 } : null;
+    change.judge = settings.judge.length ? { agent: judgeOf(change, settings, [change.reviewers[0]]), tries: 1 } : null;
   }
 }
 
+/** Who would review a change besides those who already do. */
+export const nextReviewer = (change, settings) =>
+  prefer(settings.reviewer, [change.builder, ...change.reviewers.map((reviewer) => reviewer.agent)]);
+
 export function addReviewer(change, settings, slot) {
-  const agent = prefer(settings.reviewer, [change.builder, ...change.reviewers.map((reviewer) => reviewer.agent)]);
+  const agent = nextReviewer(change, settings);
   change.reviewers.push({ slot, agent, tries: 1, same: family(agent) === family(change.builder), pending: true });
 }
 
-const pickJudge = (change, settings) =>
-  prefer(settings.judge, [change.builder, ...change.reviewers.map((reviewer) => reviewer.agent)]);
+/** Who decides about findings: nobody from the maker of the author or, as far as the list allows, of who reported them. */
+export const judgeOf = (change, settings, reporters) =>
+  prefer(settings.judge, [change.builder, ...reporters.map((reviewer) => reviewer.agent)]);
 
 /** The first candidate from a maker that is not in use, dropping the least important conflict first. */
 function prefer(candidates, used) {
@@ -150,10 +156,11 @@ function prefer(candidates, used) {
   return candidates[0];
 }
 
-/** The next reviewer or judge to try after one ended without an answer. */
-export function nextAgent(current, candidates, builder) {
+/** The next reviewer or judge to try after one ended without an answer. Others who take part are avoided if possible. */
+export function nextAgent(current, candidates, builder, others) {
   const key = (agent) => `${agent.provider} ${agent.model}`;
   const index = candidates.findIndex((agent) => key(agent) === key(current));
   const rest = [...candidates.slice(index + 1), ...candidates.slice(0, Math.max(index, 0))];
-  return rest.find((agent) => family(agent) !== family(builder)) ?? current;
+  const outside = rest.filter((agent) => family(agent) !== family(builder));
+  return outside.length ? prefer(outside, others) : current;
 }

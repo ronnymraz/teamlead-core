@@ -1,0 +1,437 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import {
+  approval,
+  begin,
+  calls,
+  change,
+  checking,
+  commit,
+  free,
+  HELD,
+  hold,
+  hurried,
+  launchAll,
+  pass,
+  submit,
+  until,
+  world,
+} from "./world.mjs";
+
+const PR = "https://github.com/acme/app/pull/1";
+/** Ends a command that hangs, so a loop shows as a failure and not as a test that never ends. */
+const within = (ms, promise, what) =>
+  Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(what)), ms).unref())]);
+/** The GitHub repository of the stand-in. */
+const bare = (w) => join(w.env.FAKE_GITHUB, "acme/app.git");
+/** What GitHub has on the branch of a pull request. */
+const published = (w, number) => w.gitIn(bare(w), "rev-parse", w.github().pulls[number - 1].head);
+
+describe("landing through GitHub", { concurrency: 6 }, () => {
+  test("passed changes land together through one pull request", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await Promise.all([pass(workers.a, { "a.txt": "a\n" }), pass(workers.b, { "b.txt": "b\n" })]);
+    const out = await w.lead.tl("go");
+    assert.match(out, /FINISHED/);
+    assert.deepEqual(
+      calls(out).map((call) => [call.tool, call.input.url]),
+      [["link_pull_request", PR]],
+    );
+    const [pull] = w.github().pulls;
+    assert.equal(pull.state, "MERGED");
+    assert.equal(pull.title, "Improve the app");
+    assert.match(pull.body, /\*\*Change a\.\*\* Built by gpt-6\.3-astra, reviewed by claude-opus-5-6\./);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
+    assert.equal(w.landed("b.txt", "origin/main"), "b");
+    assert.match(out, /commits behind origin\/main/);
+  });
+
+  test("a repository that only allows squash merges still counts as landed", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.squash = true));
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+    assert.equal(w.change("a").landed, w.github().pulls[0].merged);
+  });
+
+  test("ask mode prepares the pull request and waits for the owner to merge it", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    const out = await w.lead.tl("go");
+    assert.match(out, /Ready for the owner: .*pull\/1/);
+    assert.deepEqual(
+      calls(out).map((call) => call.tool),
+      ["link_pull_request", "watch_pull_request"],
+    );
+    const [merge] = calls(out.replace(/.*After their yes: (.*) and then run go\./, "$1"), "pull_request_merge");
+    const [pull] = w.github().pulls;
+    assert.equal(merge.input.expectedHeadSha, w.gitIn(`${w.env.FAKE_GITHUB}/acme/app.git`, "rev-parse", pull.head));
+    assert.equal(pull.state, "OPEN");
+    const again = await w.lead.tl("go");
+    assert.deepEqual(calls(again), [], "linking and watching happen once");
+    assert.match(again, /Then end your turn\. T3 wakes you/);
+    w.mergePull(1, merge.input.expectedHeadSha);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a base branch that moves under an open pull request is merged in and checked again", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.strict = true));
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    const waiting = await w.lead.tl("go");
+    assert.match(waiting, /Waiting for checks on .*pull\/1: ci\./);
+    w.pushAsSomeoneElse({ "other.txt": "other\n" });
+    w.github((state) => (state.checks = [{ name: "ci", conclusion: "SUCCESS" }]));
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("other.txt", "origin/main"), "other");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
+    assert.equal(w.github().pulls.length, 1);
+  });
+
+  test("failed checks on the pull request stop the landing until the change is fixed", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.github((state) => (state.checks = [{ name: "windows", conclusion: "FAILURE" }]));
+    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: windows/);
+    const [message] = calls(await w.lead.tl(["retry", "a", "The windows check needs CRLF."]), "t3_thread_send");
+    await w.lead.send(message);
+    assert.match(workers.a.brief, /The windows check needs CRLF/);
+    commit(workers.a, { "a.txt": "a\r\n" });
+    w.github((state) => (state.checks = []));
+    await submit(await workers.a.send(calls(await workers.a.tl("finish"), "t3_thread_send")[0]), approval());
+    await workers.a.tl("finish");
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.github().pulls.length, 1, "the same pull request is used");
+  });
+
+  test("a merge whose reply is lost is recognized", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.github((state) => (state.loseReply = true));
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a closed pull request hands its changes to the lead", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    w.github((state) => Object.assign(state.pulls[0], { state: "CLOSED" }));
+    assert.match(await w.lead.tl("go"), /a: Its pull request was closed without merging/);
+    const out = await w.lead.tl(["drop", "a", "the owner does not want it"]);
+    assert.match(out, /Dropped a/);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("dropping the only change of an open pull request closes it and ends the run", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    await w.lead.tl(["drop", "a", "changed my mind"]);
+    assert.match(await w.lead.tl("go"), /FINISHED[\s\S]*Closed .*pull\/1/);
+    assert.equal(w.github().pulls[0].state, "CLOSED");
+  });
+
+  test("a version merged while it is being changed again does not swallow the newer work", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "first\n" });
+    await w.lead.tl("go");
+    const head = w.change("a").head;
+    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Say second."]), "t3_thread_send")[0]);
+    w.mergePull(1, head);
+    assert.match(await w.lead.tl("go"), /a: Fixing/);
+    commit(workers.a, { "a.txt": "second\n" });
+    await submit(await workers.a.send(calls(await workers.a.tl("finish"), "t3_thread_send")[0]), approval());
+    await workers.a.tl("finish");
+    assert.match(await w.lead.tl("go"), /pull\/2/);
+    w.mergePull(2);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "second");
+  });
+
+  test("commits that someone else pushed to the landing branch are never overwritten", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    const { head } = w.github().pulls[0];
+    const extra = w.git("commit-tree", `origin/${"main"}^{tree}`, "-p", "origin/main", "-m", "theirs");
+    w.git("push", "-q", "-f", "origin", `${extra}:refs/heads/${head}`);
+    await pass(workers.b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /has commits that TeamLead did not push/);
+    assert.equal(w.gitIn(`${w.env.FAKE_GITHUB}/acme/app.git`, "rev-parse", head), extra);
+  });
+
+  test("a change that was still being checked is not recorded as landed when the owner merges the older pull request", async (t) => {
+    const w = world(t, { github: true, files: HELD, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    const { commit: head } = w.run().landings[0];
+    await pass(workers.b, { "b.txt": "b\n" });
+    hold(w);
+    const waiting = await hurried(w.lead).tl("go");
+    assert.match(waiting, /Checking a, b together/);
+    w.mergePull(1, head);
+    free(w);
+    const out = await w.lead.tl("go");
+    w.git("fetch", "-q");
+    assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
+    assert.equal(w.change("a").state, "landed");
+    assert.equal(w.change("b").state, "passed", out);
+    assert.match(out, /Ready for the owner: .*pull\/2/);
+  });
+
+  test("a base branch that moves during the check does not make go loop forever", async (t) => {
+    const w = world(t, { github: true, files: HELD });
+    w.github((state) => (state.strict = true));
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.pushAsSomeoneElse({ "first.txt": "1\n" });
+    hold(w);
+    const going = w.lead.try("go");
+    await checking(w);
+    w.pushAsSomeoneElse({ "second.txt": "2\n" });
+    free(w);
+    try {
+      assert.match((await within(40_000, going, "go never ends")).out, /FINISHED/);
+    } finally {
+      w.github((state) => (state.pulls[0].state = "CLOSED")); // Ends the loop.
+      await going;
+    }
+  });
+
+  test("a base branch that requires a linear history gets the change by squash", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.linear = true));
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a conflict that only GitHub sees is solved by the merge that was already checked", async (t) => {
+    const w = world(t, {
+      github: true,
+      settings: { land: "ask" },
+      files: { ".gitattributes": "NOTES.md merge=union\n", "NOTES.md": "# Notes\n" },
+    });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "NOTES.md": "# Notes\n- a\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    w.pushAsSomeoneElse({ "NOTES.md": "# Notes\n- other\n" });
+    w.github((state) => (state.plainMerge = true));
+    const out = await w.lead.tl("go");
+    assert.doesNotMatch(out, /keeps moving/);
+    assert.match(out, /Ready for the owner/);
+  });
+
+  test("after a squash merge a dependent change that edits the same lines lands without a false conflict", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.squash = true));
+    const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
+    await pass(workers.a, { "a.txt": "one\ntwo\n" });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    w.github((state) => (state.checks = []));
+    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    await pass(b, { "a.txt": "one\nTWO\n" });
+    const out = await w.lead.tl("go");
+    assert.doesNotMatch(out, /conflicts/);
+    assert.match(out, /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "one\nTWO");
+  });
+
+  test("a pre-push hook sees the commit that lands and not the owner's unfinished edits", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    fs.mkdirSync(join(w.root, ".git/hooks"), { recursive: true });
+    fs.writeFileSync(join(w.root, ".git/hooks/pre-push"), "#!/bin/sh\nexec sh check.sh\n", { mode: 0o755 });
+    w.write({ broken: "the owner is in the middle of something\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a change built on a dropped one can still land, without what was dropped", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    await w.lead.tl(["drop", "a", "the owner does not want it"]);
+    await pass(b, { "b.txt": "b\n" });
+    let out = await w.lead.tl("go");
+    for (let tries = 0; w.change("b").state !== "passed"; tries++) {
+      assert.ok(tries < 2, `b comes back every time: ${w.change("b").why}`);
+      await w.lead.send(calls(out, "t3_thread_send")[0]);
+      const rebase = b.brief.match(/"git (rebase --onto \w+ \w+)"/)?.[1];
+      if (rebase) w.gitIn(b.dir, ...rebase.split(" "));
+      await pass(b, rebase ? null : { "b.txt": `b${tries}\n` });
+      out = await w.lead.tl("go");
+    }
+    assert.equal(w.gitIn(b.dir, "diff", "--name-only", w.change("b").reviewBase, w.change("b").head), "b.txt");
+    w.mergePull(w.github().pulls.length, out.match(/expectedHeadSha":"(\w+)/)[1]);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("b.txt", "origin/main").slice(0, 1), "b");
+    assert.throws(() => w.landed("a.txt", "origin/main"));
+  });
+
+  test("waking up while a pull request waits for the owner does not take 20 seconds each time", async (t) => {
+    const workflow = "on:\n  push:\n    branches: [main]\n    paths: [STACK.md]\n";
+    const w = world(t, { github: true, settings: { land: "ask" }, files: { ".github/workflows/wiki.yml": workflow } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    const started = Date.now();
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    assert.ok(Date.now() - started < 12_000, `took ${Date.now() - started} ms`);
+  });
+
+  test("a check that failed once is reported once", async (t) => {
+    const w = world(t, {
+      github: true,
+      settings: {
+        land: "ask",
+        check: 'test ! -e a.txt || test -e "$TEAMLEAD_MAIN/../ran" || { touch "$TEAMLEAD_MAIN/../ran"; exit 1; }',
+      },
+    });
+    const { workers } = await begin(w, [change("a")]);
+    commit(workers.a, { "a.txt": "a\n" });
+    await workers.a.refuses("finish", /The checks failed/);
+    const [call] = calls(await workers.a.tl("finish"), "delegate_task");
+    await submit(await workers.a.launch(call), approval());
+    for (let wake = 0; wake < 3; wake++) await w.lead.tl("go");
+    const report = await w.lead.tl("report");
+    assert.equal(report.match(/while checking a/g)?.length, 1, report);
+  });
+
+  test("a watch whose printed call was lost in a restart is still asked for while the pull request waits", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    assert.equal(calls(await w.lead.tl("go"), "watch_pull_request").length, 1); // T3 stops before this call is made.
+    const again = await w.lead.tl("go");
+    assert.match(again, /Waiting for checks on .*pull\/1: ci\./);
+    assert.match(again, /watch_pull_request \{/, "nothing else wakes the lead");
+  });
+
+  test("a change that repairs failed checks joins the pull request that waits for it", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.github((state) => (state.checks = [{ name: "e2e", conclusion: "FAILURE" }]));
+    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e/);
+    await w.lead.tl("plan", { changes: [change("repair")] });
+    const { repair } = await launchAll(w.lead, await w.lead.tl("go"));
+    await pass(repair, { "repair.txt": "ok\n" });
+    w.github((state) => (state.checks = []));
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.github().pulls.length, 1);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main") + w.landed("repair.txt", "origin/main"), "aok");
+  });
+
+  test("a pull request that was pointed at another branch is neither merged nor counted as landed", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.git("push", "-q", "origin", "main:release");
+    w.github((state) => (state.status = "BLOCKED"));
+    await w.lead.tl("go");
+    w.github((state) => {
+      state.pulls[0].base = "release";
+      state.status = "CLEAN";
+    });
+    assert.match(await w.lead.tl("go"), /NEEDS YOU[\s\S]*pull\/1 goes into release now, not into main/);
+    assert.equal(w.github().pulls[0].state, "OPEN");
+    w.mergePull(1); // Someone merges it there.
+    assert.match(await w.lead.tl("go"), /a: .*merged into release, not into main/);
+    const message = await w.lead.tl(["retry", "a", "Nothing to change. It only has to go into main."]);
+    await w.lead.send(calls(message, "t3_thread_send")[0]);
+    assert.match(await workers.a.tl("finish"), /is done/);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
+  });
+
+  test("dropping one of several changes replaces their open pull request and rewrites nothing", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await pass(workers.b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1/);
+    const before = published(w, 1);
+    await w.lead.tl(["drop", "b", "not now"]);
+    const out = await w.lead.tl("go");
+    assert.equal(published(w, 1), before, "what was published stays as it was");
+    assert.match(
+      out,
+      /Ready for the owner: .*pull\/2[\s\S]*Closed .*pull\/1|Closed .*pull\/1[\s\S]*Ready for the owner: .*pull\/2/,
+    );
+    assert.equal(w.github().pulls[0].state, "CLOSED");
+    w.mergePull(2);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
+    assert.throws(() => w.landed("b.txt", "origin/main"));
+  });
+
+  test("a change that joins a waiting pull request is added to what is published", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    w.pushAsSomeoneElse({ "one.txt": "1\n" }); // So that a merge is published, and not just the branch of a.
+    w.github((state) => (state.strict = true));
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    const before = published(w, 1);
+    w.pushAsSomeoneElse({ "two.txt": "2\n" });
+    await pass(workers.b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
+    assert.equal(w.github().pulls.length, 1);
+    w.gitIn(bare(w), "merge-base", "--is-ancestor", before, published(w, 1)); // Fails when history was rewritten.
+  });
+
+  test("stop says when a push is already under way, and what it brought is recorded", async (t) => {
+    const w = world(t, { github: true, settings: { land: "push" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    const hook = `#!/bin/sh\ntouch '${w.dir}/pushing'\nwhile test -e '${w.dir}/hold'; do sleep 0.1; done\n`;
+    fs.mkdirSync(join(w.root, ".git/hooks"), { recursive: true });
+    fs.writeFileSync(join(w.root, ".git/hooks/pre-push"), hook, { mode: 0o755 });
+    hold(w);
+    const going = w.lead.tl("go");
+    await until("the push began", () => fs.existsSync(join(w.dir, "pushing")));
+    const stopped = await w.lead.tl(["stop", "wait"]);
+    free(w);
+    const out = await going;
+    assert.match(stopped, /already under way in .*may still land/);
+    assert.match(out, /LANDED {2}a[\s\S]*The run is stopped/);
+    assert.deepEqual([w.change("a").state, w.run().phase], ["landed", "stopped"]);
+  });
+
+  test("a stopped run that is given up closes its pull request and ends", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    await w.lead.tl(["stop", "wait"]);
+    await w.lead.tl(["drop", "a", "the owner changed their mind"]);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.github().pulls[0].state, "CLOSED");
+  });
+});

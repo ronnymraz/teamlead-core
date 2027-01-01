@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -121,6 +122,29 @@ describe("finding a role again", { concurrency: 6 }, () => {
     assert.match(result.instructions, /subagent/, "helpers are told to ask");
   });
 
+  test("everyone is recognized from the checkout of another repository that the run changes", async (t) => {
+    const w = world(t);
+    const api = w.secondRepository("api", { tracked: true });
+    const { workers } = await begin(w, [change("a", { repo: api })]);
+    const { dir } = w.change("a");
+    assert.notEqual(dir, workers.a.cwd, "its work is not in the folder that its session started in");
+    for (const cwd of [workers.a.cwd, dir]) {
+      const told = await role(w, workers.a.thread, cwd);
+      assert.match(told, /You are the worker of \S+\/a /);
+      const [, command] = told.match(/Run (node .* start \S+\/a) to see/);
+      assert.match(workers.a.exec("sh", ["-c", command], cwd), /WHERE YOU WORK/, `the command works in ${cwd}`);
+    }
+    const event = { hook_event_name: "SessionStart", cwd: dir };
+    assert.match(text(hook(w, "claude", event, { T3CODE_THREAD_ID: workers.a.thread })), /You are the worker/);
+    assert.match(text(hook(w, "codex", event)), /TeamLead check/);
+    const [, go] = (await role(w, "lead-thread", api)).match(/Run (node .* go) now/);
+    assert.match(w.lead.exec("sh", ["-c", go], api), /STATUS/);
+    await w.lead.tl(["drop", "a", "not needed"]);
+    await w.lead.tl("go");
+    assert.deepEqual(hook(w, "codex", event), {}, "nothing is left of a run that ended");
+    assert.match(await role(w, "lead-thread", api), /No TeamLead role/);
+  });
+
   test("one unreadable or deleted run does not block the other runs of a project", async (t) => {
     const w = world(t);
     await begin(w, [change("a")]);
@@ -206,5 +230,30 @@ describe("finding a role again", { concurrency: 6 }, () => {
     assert.match(await role(w, "lead-thread"), /No TeamLead role/);
     await w.lead.refuses("go", /There is no open run here\. Your last one, \S+, is finished\. What it did: .* report /);
     await w.lead.tl("plan", { goal: "Next", changes: [change("b")] });
+  });
+
+  test("a plan whose command was killed between its two files is found again", async (t) => {
+    const w = world(t);
+    await w.lead.tl("plan", { goal: "First", changes: [change("a")] });
+    await w.lead.tl(["drop", "a", "not needed"]);
+    assert.match(await w.lead.tl("go"), /FINISHED/); // So that a list exists.
+    const die = `import fs from "node:fs";
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  rename(from, to);
+  if (/runs\\/\\d{4}-[^/]+\\.json$/.test(to)) process.kill(process.pid, "SIGKILL");
+};\n`;
+    w.write({ "die.mjs": die }, w.dir);
+    const planning = spawn(process.execPath, ["--import", join(w.dir, "die.mjs"), TL, "plan"], {
+      cwd: w.root,
+      env: { ...w.env, T3CODE_THREAD_ID: "lead-thread" },
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    planning.stdin.end(JSON.stringify({ goal: "Second", changes: [change("b")] }));
+    assert.deepEqual(await once(planning, "exit"), [null, "SIGKILL"]);
+    assert.match(await role(w, "lead-thread"), /You lead .*-second-.* waiting for the owner's OK/);
+    assert.match(text(hook(w, "codex", { hook_event_name: "SessionStart", cwd: w.root })), /TeamLead check/);
+    assert.ok(fs.existsSync(join(w.root, ".teamlead/runs/active")), "agents that read a rule file look for this");
+    assert.match(await w.lead.tl(["approve", "ok"]), /delegate_task/);
   });
 });

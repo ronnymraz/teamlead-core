@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { destinationOf, tryGit, tryRun } from "./git.mjs";
-import { fail, quote } from "./store.mjs";
+import { fail, quote, tlConfig } from "./store.mjs";
 
 export const SETTINGS = {
   builder: "agents that build, in order of preference: provider model effort, comma separated",
@@ -21,8 +21,8 @@ export const SETTINGS = {
 };
 
 /**
- * Everything that applies to one repository. A plan can choose its own way of landing, and where its changes land
- * stays as it was when the plan was made, whatever the owner checks out since.
+ * Everything that applies to one repository. Where and how the changes of a run land stays as the owner approved it,
+ * whatever is checked out or set since. In a new plan the plan's own way of landing comes before the settings.
  */
 export function settings(repo, { land, places } = {}) {
   const saved = {};
@@ -34,10 +34,11 @@ export function settings(repo, { land, places } = {}) {
     const value = Number(saved[name] ?? fallback);
     return value > 0 ? value : fail(`teamlead.${name} must be a number above 0.`);
   };
-  const { ref, ...landing } = destination(repo, { ...places?.[repo], ...saved, ...(land && { land }) });
+  const { ref, ...landing } = destination(repo, { ...saved, ...(places?.[repo] ?? (land && { land })) });
   const found = detect(repo, ref, saved);
   const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
   return {
+    repo,
     saved,
     ...landing,
     hints: [...found.hints, ...landing.hints],
@@ -68,13 +69,15 @@ function destination(repo, saved) {
     (remotes.length === 1 ? remotes[0] : null);
   if (remote && !remotes.includes(remote))
     fail(`teamlead.remote is ${remote}, but this repository has no such remote.`);
+  if (saved.land === "local") remote = null;
   const { url, github } = remote ? destinationOf(repo, remote) : {};
   const hints = [];
-  if (remote && !github && !saved.land)
+  if (remote && !github && !saved.land) {
     hints.push(
-      `${remote} (${url}) is not on GitHub, so changes land on the local branch and nothing is pushed. Use "config land push" to push them.`,
+      `${remote} (${url}) is not on GitHub, so changes land on the local branch and nothing is pushed. To push them: ${tlConfig(repo, "land push")}`,
     );
-  if ((saved.land ?? (github ? "pr" : "local")) === "local") remote = null;
+    remote = null;
+  }
   const pointer =
     remote && tryGit(repo, "symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`).out.slice(remote.length + 1);
   const prefix = remote ? `refs/remotes/${remote}/` : "refs/heads/";
@@ -84,7 +87,7 @@ function destination(repo, saved) {
     ["main", "master"].find((name) => has(prefix + name)) ||
     (remote === followed("remote") && followed("merge").replace("refs/heads/", "")) ||
     branch ||
-    fail("Cannot tell which branch changes land on. Set it with: config base BRANCH");
+    fail(`Cannot tell which branch of ${repo} changes land on. Set it with: ${tlConfig(repo, "base BRANCH")}`);
   // The project is read from the branch that changes land on. The owner's checkout can be on any other one.
   const ref = has(prefix + base) ? prefix + base : "HEAD";
   const deploys = github ? deployment(repo, ref) : null;
@@ -96,12 +99,12 @@ function destination(repo, saved) {
   ]);
   if (deploys && !saved.land)
     hints.push(
-      `Merging here looks like it deploys (${deploys}), so TeamLead opens the pull request and the owner decides when to merge. Use "config land pr" if the owner wants it merged without asking.`,
+      `Merging here looks like it deploys (${deploys}), so TeamLead opens the pull request and the owner decides when to merge. If the owner wants it merged without asking: ${tlConfig(repo, "land pr")}`,
     );
   if (["pr", "ask"].includes(land)) {
     if (!github) fail(`teamlead.land is ${land}, which needs a GitHub remote. Use push or local.`);
     if (tryRun("gh", ["--version"]).code)
-      fail('Landing by pull request needs the GitHub CLI (gh). Install it or use "config land local".');
+      fail(`Landing by pull request needs the GitHub CLI (gh). Install it or use: ${tlConfig(repo, "land local")}`);
   }
   return { remote, base, ref, land, github: github ?? null, hints };
 }
@@ -219,7 +222,7 @@ export function detect(repo, ref = "HEAD", saved = {}) {
     const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -s" : "cp";
     const command = [prepared, `${copy} "$TEAMLEAD_MAIN/${local[0]}" .`].filter(Boolean).join(" && ");
     hints.push(
-      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, let the setup bring it: config setup ${quote(command)}`,
+      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, let the setup bring it: ${tlConfig(repo, `setup ${quote(command)}`)}`,
     );
   }
   return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };
