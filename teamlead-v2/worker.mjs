@@ -126,7 +126,8 @@ export async function finish(ref, slot, { newReviewer } = {}) {
   if (newReviewer) await replaceReviewer(found, slot);
   found = again(found);
   const { change } = found;
-  const moved = change.dir && head(change.dir) !== change.head;
+  // Asks the branch, because a reviewer that died may have left the checkout on another commit.
+  const moved = change.branch && git(change.repo, "rev-parse", `refs/heads/${change.branch}`) !== change.head;
   const untouched =
     change.state === "passed" ||
     (change.state === "review" && !change.reviewers.some(text.reviewing)) ||
@@ -273,12 +274,20 @@ function atReviewedCommit(change, advice) {
   if (tip !== change.head) fail(`${change.branch} is at ${short(tip)}, not at ${short(change.head)}. ${advice}`);
 }
 
-/** Puts the worker's checkout back to the reviewed commit. It was clean when the review began. */
-function restore(change) {
-  atReviewedCommit(
-    change,
-    `If you committed there, undo it and submit again: git -C ${change.dir} reset --hard ${change.head}\nIf the worker did, end your turn and reply "branch moved".`,
-  );
+/** Lets a reviewer or judge begin. One before it may have died halfway and left its probes in the checkout. */
+function begin(change, { thread: known }) {
+  const moved = 'The worker has newer commits. End your turn and reply "branch moved".';
+  const shared = change.reviewers.some((entry) => text.reviewing(entry) && entry.dir === change.dir);
+  if (known || (change.state === "review" && shared)) atReviewedCommit(change, moved);
+  else restore(change, moved);
+}
+
+/** Puts the worker's checkout back to the reviewed commit. It was clean when the change was submitted. */
+function restore(
+  change,
+  advice = `If you committed there, undo it and submit again: git -C ${change.dir} reset --hard ${change.head}\nIf the worker did, end your turn and reply "branch moved".`,
+) {
+  atReviewedCommit(change, advice);
   git(change.dir, "checkout", "--quiet", "--force", change.branch);
   resetTo(change.dir, change.head);
 }
@@ -328,7 +337,7 @@ export async function review(ref, slot) {
     const me = outsider(change, reviewer.agent);
     if (reviewer.thread && reviewer.thread !== me)
       fail('Another reviewer has this review. End your turn and reply "duplicate".');
-    atReviewedCommit(change, 'The worker has newer commits. End your turn and reply "branch moved".');
+    begin(change, reviewer);
     Object.assign(reviewer, { thread: me, startedAt: now(), commit: change.head });
   });
   const { run, change } = again(found);
@@ -432,7 +441,7 @@ export async function judge(ref) {
       fail("A reviewer cannot judge its own findings. End your turn.");
     if (change.judge.thread && change.judge.thread !== me)
       fail('Another judge has this. End your turn and reply "duplicate".');
-    atReviewedCommit(change, 'The worker has newer commits. End your turn and reply "branch moved".');
+    begin(change, change.judge);
     Object.assign(change.judge, { thread: me, startedAt: now() });
   });
   const { run, change } = again(found);

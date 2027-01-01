@@ -88,4 +88,20 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     const out = await worker.tl("finish");
     assert.equal(calls(out, "delegate_task").length, 1, `nobody is launched:\n${out}`);
   });
+
+  test("a replacement reviewer or judge does not inherit what a dead one broke", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "good\n" });
+    await hand(worker);
+    w.write({ "a.txt": "sabotaged by a probe\n", "probe.txt": "x\n" }, worker.dir);
+    w.gitIn(worker.dir, "checkout", "-q", "--detach"); // To compare with the base. Then its session dies.
+    const [next] = await hand(worker, "finish --new-reviewer");
+    assert.equal(w.gitIn(worker.dir, "status", "--porcelain"), "", "it is told that this folder is at the commit");
+    await submit(next, block());
+    await hand(worker);
+    w.write({ "a.txt": "sabotaged\n" }, worker.dir);
+    await hand(worker, "finish --new-reviewer");
+    assert.equal(w.gitIn(worker.dir, "status", "--porcelain"), "");
+  });
 });
