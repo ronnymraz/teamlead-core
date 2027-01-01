@@ -7,6 +7,13 @@ export function to(change, state, event = state) {
 }
 
 export const INACTIVE = ["landed", "dropped"];
+/** Whether a run may start and land things: the owner agreed to it as it stands now, and has not stopped it. */
+export const going = (run) => run.phase === "active" && !run.asks;
+/** The changes that the owner has not agreed to yet. */
+export const unapproved = (run) =>
+  run.changes.filter(
+    (change) => !INACTIVE.includes(change.state) && (run.phase === "draft" || run.asks || change.asks),
+  );
 export const inProgress = (change) => ["launched", "building", "review", "judge", "fix"].includes(change.state);
 export const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
 export const openFindings = (change) => change.findings.filter((finding) => finding.status === "open");
@@ -29,6 +36,7 @@ function view(run, change) {
     case "planned": {
       const waiting = waitingOn(run, change);
       if (run.phase === "draft") return ["Planned", "Starts after the plan is approved"];
+      if (change.asks) return ["Waiting for you", "Starts after your OK, because it was not in the approved plan"];
       return waiting.length
         ? ["Waiting", `Starts after ${waiting.join(", ")}`]
         : ["Waiting", change.held ?? "Starts when there is room"];

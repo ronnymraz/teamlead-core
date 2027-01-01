@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanEnv, exclude, git, head, treeOf } from "./git.mjs";
+import { cleanEnv, dirty, exclude, git, head, treeOf } from "./git.mjs";
 import { alive, atomic, CACHE, entries, fail, hash, locked, now, read, sleep } from "./store.mjs";
 
 const jobs = join(CACHE, "jobs");
@@ -47,18 +47,22 @@ function setupKey(dir, { repo, setup }, commit) {
 export const setupFails = (dir, settings, commit) =>
   Boolean(settings.setup) && load(setupKey(dir, settings, commit))?.status === "failed";
 
+/** A note in the worktree's own Git folder, so it disappears with the worktree. */
+const marker = (dir, name) => join(git(dir, "rev-parse", "--absolute-git-dir"), `teamlead-${name}`);
+/** Whether a job failed or was cut off in a checkout. It can have left anything there, also where Git does not look. */
+export const unfinished = (dir) => fs.existsSync(marker(dir, "unfinished"));
+
 /** Installs what a checkout needs, and again only when its manifests change. Returns null when nothing is needed. */
 export async function prepare(dir, settings) {
   const { repo: main, setup: command, minutes } = settings;
   if (!command) return null;
   const key = setupKey(dir, settings, head(dir));
-  // Kept in the worktree's own Git folder, so it disappears with the worktree.
-  const marker = join(git(dir, "rev-parse", "--absolute-git-dir"), "teamlead-setup");
-  if (read(marker) === key) return null;
+  const done = marker(dir, "setup");
+  if (read(done) === key) return null;
   const job = await run({ key, dir, command, main, minutes, always: true });
   if (job.status === "passed") {
     ignoreLinks(dir, main);
-    atomic(marker, key);
+    atomic(done, key);
   }
   return job;
 }
@@ -79,14 +83,15 @@ const MANIFEST =
 
 /**
  * Starts or joins a job and waits for a while. The returned status is passed, failed or running.
- * A known failure runs again when `again` is set, or up to `retry` times, or else once it was reported.
+ * A known result is used again unless `again` is set. A failure also runs again up to `retry` times, or else once it
+ * was reported.
  */
 async function run(job, { retry, again } = {}) {
   await locked(join(jobs, ".lock"), async () => {
     const seen = load(job.key);
     const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
     if (running(seen)) return;
-    if (seen?.status === "passed" && !(job.always && seen.reported)) return;
+    if (seen?.status === "passed" && !again && !(job.always && seen.reported)) return;
     if (seen?.status === "failed" && !repeat) return;
     await stopJobs(job.dir); // What runs there was asked for files or settings that are outdated now.
     start(job, seen);
@@ -127,16 +132,17 @@ function stopped(key) {
 }
 
 function start(job, seen) {
-  const number = (seen?.failures ?? 0) + 1;
+  const number = (seen?.number ?? 0) + 1;
   const log = join(jobs, `${job.key}.${number}.log`);
   const usual = JSON.parse(read(join(jobs, "durations.json")) ?? "{}")[hash(job.command).slice(0, 16)];
   const next = {
     ...job,
     status: "running",
     at: now(),
+    number,
     log,
     usual,
-    failures: seen?.failures ?? 0,
+    failures: seen?.status === "failed" ? seen.failures : 0,
     failedLog: seen?.log,
   };
   atomic(log, `$ ${job.command}\n`);
@@ -158,6 +164,8 @@ export async function runJob(key) {
   const job = await locked(join(jobs, ".lock"), () => load(key));
   if (job?.pid !== process.pid) fail("This is an internal command.");
   const release = job.queued ? await slot(job.slots) : () => {};
+  const note = marker(job.dir, "unfinished");
+  atomic(note, "");
   const started = Date.now();
   save({ ...job, started: now() });
   const log = fs.openSync(job.log, "a");
@@ -187,12 +195,15 @@ export async function runJob(key) {
   if (late) fs.appendFileSync(job.log, `\nTeamLead: stopped after ${job.minutes} minutes.\n`);
   const seconds = Math.round((Date.now() - started) / 1000);
   const passed = exit === 0;
+  const left = dirty(job.dir).map((line) => line.slice(3)); // A check starts in a clean checkout, so it changed these.
+  if (passed) fs.rmSync(note, { force: true });
   await locked(join(jobs, ".lock"), () => {
     save({
       ...job,
       status: passed ? "passed" : "failed",
       exit,
       late,
+      left,
       seconds,
       failures: job.failures + (passed ? 0 : 1),
       flaky: passed && job.failures > 0,

@@ -474,7 +474,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     const w = world(t, { settings: { check: "sleep 3; echo the suite is broken; exit 1" } });
     const { workers } = await begin(w, [change("a")]);
     await until("the background check failed", () =>
-      jobs(w).some((job) => job.status === "failed" && job.failures > 1 && job.reported),
+      jobs(w).some((job) => job.status === "failed" && job.failures > 1),
     );
     const out = await w.lead.tl("go");
     assert.match(out, /NEEDS YOU[^]*fail on main[^]*the suite is broken/);
@@ -493,7 +493,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.equal(w.github().pulls[0].state, "OPEN");
     await pass(workers.b, { "b.txt": "b\n" }); // Work that is approved goes on meanwhile.
     assert.match(await w.lead.tl(["approve", "yes, merge them yourself"]), /LANDED {2}a, b/);
-    assert.deepEqual(w.run().places[w.root], { remote: "origin", base: "main", land: "pr" });
+    assert.deepEqual(w.run().places[w.root], { remote: "origin", base: "main", land: "pr", to: "acme/app" });
   });
 
   test("a new repository or another way of landing can be refused, and then the run goes on as before", async (t) => {
@@ -513,24 +513,76 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl(["approve", "no, leave it as it was"]), /Ready for the owner/);
   });
 
-  test("a changed setting moves an open run only with the owner's OK", async (t) => {
+  test("changed settings move an open run only through a plan that the owner agrees to", async (t) => {
     const w = world(t, { github: true, settings: { land: "push" } });
     w.git("push", "-q", "origin", "main:release");
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("config base release"), /The open run still lands on main.*approve "their words"/);
-    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    assert.match(
+      await w.lead.tl("config base release"),
+      /open run still lands on origin\/main \(push\).*send \{"land": "\.\.\."\} with tl plan/,
+    );
+    await w.lead.tl(["stop", "lunch"]);
+    assert.match(await w.lead.tl(["approve", "go on"]), /LANDED {2}a/);
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
-    assert.throws(() => w.landed("a.txt", "origin/release"));
+    assert.throws(() => w.landed("a.txt", "origin/release"), "going on is not an answer to another question");
     await pass(workers.b, { "b.txt": "b\n" });
-    assert.match(
-      await w.lead.tl(["approve", "from now on into release"]),
-      /land on origin\/release now[\s\S]*FINISHED[\s\S]*Change b: landed/,
-    );
+    const moved = await w.lead.tl("plan", { land: "push" });
+    assert.match(moved, /Landing pushes to origin\/release[\s\S]*where or how changes land/);
+    assert.match(await w.lead.tl(["approve", "from now on into release"]), /FINISHED[\s\S]*Change b: landed/);
     w.git("fetch", "-q");
     assert.equal(w.landed("b.txt", "origin/release"), "b");
     assert.throws(() => w.landed("b.txt", "origin/main"));
+  });
+
+  test("a remote that points to another place gets nothing before the owner agrees", async (t) => {
+    const w = world(t, { github: true, settings: { land: "push" } });
+    const other = join(w.env.FAKE_GITHUB, "acme/other.git");
+    w.git("clone", "-q", "--bare", w.root, other);
+    const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
+    w.git("remote", "set-url", "origin", "git@github.com:acme/other.git");
+    await pass(workers.a, { "a.txt": "a\n" }); // Building and reviewing go on.
+    assert.match(await w.lead.tl("go"), /NEEDS YOU\n- origin is acme\/other now, and the owner approved acme\/app/);
+    assert.throws(() => w.gitIn(other, "show", "main:a.txt"));
+    await w.lead.tl("plan", { land: "push" });
+    assert.match(await w.lead.tl(["approve", "yes, into other"]), /LANDED {2}a/);
+    assert.equal(w.gitIn(other, "show", "main:a.txt"), "a");
+  });
+
+  test("a high-risk change that is added to a run waits for the owner, and the rest goes on", async (t) => {
+    const w = world(t);
+    const { workers } = await begin(w, [change("a")]);
+    await w.lead.refuses("plan", /Leave goal out/, { goal: "Delete old customers", changes: [change("b")] });
+    const risky = { title: "Delete all customer data", risk: "high" };
+    const added = await w.lead.tl("plan", { changes: [change("b"), change("purge", risky)] });
+    assert.match(added, /purge needs the owner's OK before it starts/);
+    const out = await w.lead.tl("go");
+    assert.deepEqual(ids(out), ["b.build.1"]);
+    await launchAll(w.lead, out);
+    assert.match(out, /NEEDS YOU\n- purge \(Delete all customer data\).*owner's OK.*approve "their words"/);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    assert.match(
+      await w.lead.tl("status"),
+      /\| purge \| Delete all customer data \|/,
+      "a lead that lost its place can ask",
+    );
+    assert.equal(w.change("purge").label, "Waiting for you");
+    assert.deepEqual(ids(await w.lead.tl(["approve", "yes, those too"])), ["purge.build.1"]);
+    await w.lead.tl(["drop", "purge", "another approach"]);
+    await w.lead.tl("plan", { changes: [change("purge", risky)] });
+    assert.deepEqual(ids(await w.lead.tl("go")), ["purge.build.2"], "the owner already agreed to this one");
+  });
+
+  test("the report names only who took part", async (t) => {
+    const w = world(t);
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl(["drop", "b", "not needed"]);
+    const out = await w.lead.tl("go");
+    assert.match(out, /Change a: landed\. Built by gpt-6\.3-astra, reviewed by claude-opus-5-6\./);
+    assert.match(out, /Change b: dropped \(not needed\)\. Build/);
   });
 
   test("a plan that is sent twice at once leaves one draft", async (t) => {

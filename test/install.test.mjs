@@ -188,4 +188,15 @@ describe("installing", { concurrency: 6 }, () => {
     me.refuses(/settings\.json.*link/);
     assert.deepEqual(me.all(), before);
   });
+
+  test("a provider folder that moved stops rollback and removal before anything changes", (t) => {
+    const me = person(t);
+    me.run();
+    older(me);
+    me.run();
+    const before = me.all();
+    me.env.CODEX_HOME = me.at("elsewhere");
+    for (const command of ["install", "rollback", "remove"]) me.refuses(/Restore CODEX_HOME/, command);
+    assert.deepEqual(me.all(), before);
+  });
 });

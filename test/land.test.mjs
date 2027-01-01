@@ -245,18 +245,6 @@ describe("landing", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /FINISHED/);
   });
 
-  test("a check that is repeated does not use what the failed one left behind", async (t) => {
-    const check = "if test -e a.txt && test -e b.txt; then test -e made || { echo x > made; exit 1; }; fi\n";
-    const w = world(t, { files: { "check.sh": check } });
-    const { workers } = await begin(w, [change("a"), change("b")]);
-    await pass(workers.a, { "a.txt": "a\n" });
-    await pass(workers.b, { "b.txt": "b\n" });
-    const out = await w.lead.tl("go");
-    assert.match(out, /LANDED {2}a\n/);
-    assert.throws(() => w.landed("b.txt"), "the two fail together in a clean checkout");
-    assert.equal(calls(out, "t3_thread_send").length, 1);
-  });
-
   test("a failure that was seen in a worker's checkout is repeated on the commit that would land", async (t) => {
     const w = world(t, { files: { "check.sh": TOGETHER } });
     const { workers } = await begin(w, [change("a"), change("b")]);
@@ -309,5 +297,80 @@ describe("landing", { concurrency: 6 }, () => {
     assert.deepEqual(calls(out), []);
     assert.equal(w.change("b").state, "planned");
     assert.match(out, /The run is stopped/);
+  });
+
+  for (const ignored of [false, true])
+    test(`a check that is repeated does not use ${ignored ? "an ignored file" : "a file"} that the failed one left`, async (t) => {
+      const check = "if test -e a.txt && test -e b.txt; then test -e made || { echo x > made; exit 1; }; fi\n";
+      const w = world(t, { files: { "check.sh": check, ".gitignore": ignored ? "made\n" : "\n" } });
+      const { workers } = await begin(w, [change("a"), change("b")]);
+      await pass(workers.a, { "a.txt": "a\n" });
+      await pass(workers.b, { "b.txt": "b\n" });
+      const out = await w.lead.tl("go");
+      assert.match(out, /LANDED {2}a\n/);
+      assert.throws(() => w.landed("b.txt"), "the two fail together in a clean checkout");
+      assert.equal(calls(out, "t3_thread_send").length, 1);
+    });
+
+  test("a check that passed in the worker's checkout only after a failure is repeated in a clean one", async (t) => {
+    const check = "test ! -e a.txt || test -e made || { echo x > made; exit 1; }\n";
+    const w = world(t, { files: { "check.sh": check, ".gitignore": "made\n" } });
+    const { workers } = await begin(w, [change("a")]);
+    commit(workers.a, { "a.txt": "a\n" });
+    await workers.a.refuses("finish", /The checks failed/);
+    await pass(workers.a);
+    const out = await w.lead.tl("go");
+    assert.throws(() => w.landed("a.txt"), "a fresh checkout fails");
+    await w.lead.send(calls(out, "t3_thread_send")[0]);
+    assert.match(
+      workers.a.brief,
+      /FIX {2}The checks pass in your checkout but fail in a fresh one .*Correct that and commit/,
+    );
+  });
+
+  test("a check that changes files returns the change that causes it, but not for what it always changes", async (t) => {
+    const check = `date > stamp.txt; echo "$$" >> stamp.txt\nif test -e a.txt && test -e b.txt; then ls ?.txt > list.txt; fi\n`;
+    const w = world(t, { files: { "check.sh": check, "stamp.txt": "never\n", "list.txt": "a.txt\n" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    /** Commits, and puts back the file that every check changes. */
+    const built = async (worker, files) => {
+      commit(worker, files);
+      assert.match(await worker.refuses("finish", /The checks changed or created these files/), /stamp\.txt/);
+      w.gitIn(worker.dir, "checkout", "-q", "stamp.txt");
+    };
+    for (const name of ["a", "b"]) {
+      await built(workers[name], { [`${name}.txt`]: "x\n" });
+      await pass(workers[name]);
+    }
+    const out = await w.lead.tl("go");
+    assert.match(out, /LANDED {2}a\n/);
+    assert.throws(() => w.landed("b.txt"), "list.txt would be outdated");
+    await w.lead.send(calls(out, "t3_thread_send")[0]);
+    assert.match(workers.b.brief, /FIX {2}The checks pass together with .* but change list\.txt/);
+    assert.doesNotMatch(workers.b.brief, /stamp\.txt/);
+    w.gitIn(workers.b.dir, "merge", "-q", "--no-commit", workers.b.brief.match(/git merge (\w+)/)[1]);
+    await built(workers.b, {});
+    await built(workers.b, { "list.txt": "a.txt\nb.txt\n" });
+    await pass(workers.b);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.landed("list.txt"), "a.txt\nb.txt");
+  });
+
+  test("a go that was still checking when the plan changed lands and launches nothing before the owner agrees", async (t) => {
+    const w = world(t, { files: HELD });
+    const site = w.secondRepository("site");
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.commitAsOwner({ "other.txt": "x\n" }); // So landing has to check again.
+    hold(w);
+    const going = w.lead.tl("go");
+    await checking(w);
+    await w.lead.tl("plan", { changes: [change("b", { repo: site })] });
+    free(w);
+    const out = await going;
+    assert.throws(() => w.landed("a.txt"), "the owner was told that nothing lands");
+    assert.deepEqual(calls(out), []);
+    assert.match(out, /waiting for the owner's OK/);
+    assert.match(await w.lead.tl(["approve", "yes"]), /LANDED {2}a/);
   });
 });

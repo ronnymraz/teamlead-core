@@ -11,7 +11,7 @@ export const SETTINGS = {
   judge: "agents that judge blocking findings, same form, or none to fix every finding",
   check: "command that must pass before review and before landing, or none",
   setup: "command that prepares a fresh checkout, or none",
-  land: "pr (open and merge), ask (open, you merge), push (push to the base branch) or local",
+  land: "pr (open and merge), ask (open, and leave merging to you or the project's rules), push (to the base branch) or local",
   remote: "Git remote that changes land on",
   base: "branch that changes land on",
   approve: "plan (you approve each plan) or auto",
@@ -20,16 +20,22 @@ export const SETTINGS = {
   minutes: "when to stop a check that hangs",
 };
 
-/**
- * Everything that applies to one repository. Where and how the changes of a run land stays as the owner approved it,
- * whatever is checked out or set since. In a new plan the plan's own way of landing comes before the settings.
- */
-export function settings(repo, { land, places } = {}) {
+/** What was set for a repository and for every project. */
+export function savedSettings(repo) {
   const saved = {};
   for (const entry of tryGit(repo, "config", "-z", "--get-regexp", "^teamlead\\.").out.split("\0")) {
     const [key, ...value] = entry.split("\n");
     if (key) saved[key.slice("teamlead.".length)] = value.join("\n").trim();
   }
+  return saved;
+}
+
+/**
+ * Everything that applies to one repository. Where and how the changes of a run land stays as the owner approved it,
+ * whatever is checked out or set since. In a new plan the plan's own way of landing comes before the settings.
+ */
+export function settings(repo, { land, places } = {}) {
+  const saved = savedSettings(repo);
   const number = (name, fallback) => {
     const value = Number(saved[name] ?? fallback);
     return value > 0 ? value : fail(`teamlead.${name} must be a number above 0.`);
@@ -70,7 +76,7 @@ function destination(repo, saved) {
   if (remote && !remotes.includes(remote))
     fail(`teamlead.remote is ${remote}, but this repository has no such remote.`);
   if (saved.land === "local") remote = null;
-  const { url, github } = remote ? destinationOf(repo, remote) : {};
+  const { url, github, to } = remote ? destinationOf(repo, remote) : {};
   const hints = [];
   if (remote && !github && !saved.land) {
     hints.push(
@@ -106,7 +112,7 @@ function destination(repo, saved) {
     if (tryRun("gh", ["--version"]).code)
       fail(`Landing by pull request needs the GitHub CLI (gh). Install it or use: ${tlConfig(repo, "land local")}`);
   }
-  return { remote, base, ref, land, github: github ?? null, hints };
+  return { remote, base, ref, land, github: github ?? null, to: remote ? to : null, hints };
 }
 
 function deployment(repo, ref) {
@@ -218,13 +224,18 @@ export function detect(repo, ref = "HEAD", saved = {}) {
     .readdirSync(repo)
     .filter((name) => /^\.env(\.|$)/.test(name) || (name === ".venv" && !python))
     .filter((name) => !all.has(name) && !prepared.includes(name));
-  if (local.length) {
+  if (local.length && (!saved.setup || saved.setup === "none")) {
     const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -s" : "cp";
     const command = [prepared, `${copy} "$TEAMLEAD_MAIN/${local[0]}" .`].filter(Boolean).join(" && ");
     hints.push(
       `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, let the setup bring it: ${tlConfig(repo, `setup ${quote(command)}`)}`,
     );
   }
+  const own = tracked.find((file) => /worktree.*setup|setup.*worktree/i.test(basename(file)));
+  if (own && !saved.setup)
+    hints.push(
+      `${own} looks like this project's own way to prepare a worktree. To use it: ${tlConfig(repo, `setup ${quote(`./${own}`)}`)}`,
+    );
   return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };
 }
 

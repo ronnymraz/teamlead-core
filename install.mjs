@@ -124,11 +124,16 @@ const providers = [
 const current = (provider) =>
   Object.fromEntries(EVENTS.map((event) => [event, `${quote(process.execPath)} ${script} ${provider}`]));
 
-function install(record) {
-  const wanted = release();
-  const layout = [home, codex, claude];
+const layout = [home, codex, claude];
+/** What was installed went into certain folders, and only there can it be replaced or removed. */
+function samePlaces(record) {
   if (record && JSON.stringify(record.layout) !== JSON.stringify(layout))
     fail("The provider folders are not where they were at the last install. Restore CODEX_HOME and CLAUDE_CONFIG_DIR.");
+}
+
+function install(record) {
+  const wanted = release();
+  samePlaces(record);
   const old = record?.files ?? {};
   const steps = [apply(wanted, old), ...providers.map(([path, name]) => hooks(path, current(name)))];
   const files = Object.fromEntries(Object.entries(wanted).map(([path, text]) => [path, hash(text)]));
@@ -157,6 +162,7 @@ Agent sessions that are already open see the skill after a restart.`;
 function rollback(record) {
   const previous = JSON.parse(read(previousFile) ?? "null");
   if (!record || !previous) fail("There is no earlier version to go back to.");
+  samePlaces(record);
   const steps = [apply(previous.texts, record.files), ...providers.map(([path]) => hooks(path, previous.hooks[path]))];
   for (const step of steps) step();
   atomic(recordFile, JSON.stringify(previous.record, null, 2) + "\n");
@@ -166,6 +172,7 @@ function rollback(record) {
 
 function remove(record) {
   if (!record) fail("TeamLead is not installed.");
+  samePlaces(record);
   const steps = [apply({}, record.files), ...providers.map(([path]) => hooks(path, {}))];
   for (const step of steps) step();
   for (const file of [recordFile, previousFile]) fs.rmSync(file, { force: true });

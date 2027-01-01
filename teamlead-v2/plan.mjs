@@ -17,7 +17,12 @@ export function parsePlan(text, run, root) {
   if (run && input.land && !input.changes) input.changes = []; // Only another way of landing for a run in progress.
   const unknown = Object.keys(input).filter((key) => !["goal", "changes", "land"].includes(key));
   if (unknown.length) problems.push(`Unknown fields: ${unknown.join(", ")}.`);
-  if (!run && !input.goal?.trim?.()) problems.push("goal is missing.");
+  const goal = input.goal?.trim?.();
+  if (!run && !goal) problems.push("goal is missing.");
+  if (run && goal && goal !== run.goal)
+    problems.push(
+      `Leave goal out to add to this run. The owner approved "${run.goal}". For another goal, end this run and start a new one.`,
+    );
   if (input.land && !["pr", "ask", "push", "local"].includes(input.land))
     problems.push("land must be pr, ask, push or local.");
   if (!Array.isArray(input.changes) || !(input.changes.length || (run && input.land)))
@@ -67,7 +72,7 @@ export function parsePlan(text, run, root) {
     directions: [],
     log: [[now(), "planned"]],
   }));
-  return { goal: input.goal?.trim(), land: input.land, changes };
+  return { goal, land: input.land, changes };
 }
 
 /** Changes ordered so that each one comes after everything it builds on. */
@@ -111,6 +116,13 @@ const RISKY_PATH = new RegExp(
 );
 /** Files whose names say that they guard access, money or stored data. useAuth.ts counts like use-auth.ts. */
 export const riskyPaths = (files) => files.filter((file) => RISKY_PATH.test(file.replace(/([a-z])([A-Z])/g, "$1-$2")));
+
+/**
+ * Whether the files that a change touches call for a second reviewer. A plan that says normal has decided about the
+ * files and folders that it names, and about no others.
+ */
+export const turnsRisky = ({ risk, files }, touched) =>
+  risk !== "high" && riskyPaths(touched).some((file) => risk === null || !files.some((area) => inside(file, area)));
 
 /**
  * Picks agents for a change. A reviewer comes from another maker than the builder, and a judge from a third one,

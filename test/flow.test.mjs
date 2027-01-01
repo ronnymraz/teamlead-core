@@ -113,7 +113,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
   test("files in a risky area add the second reviewer even when the plan did not expect it", async (t) => {
     const w = world(t);
     const { a: worker } = (await begin(w, [change("a")])).workers;
-    commit(worker, { "src/billing/total.js": "1\n" });
+    commit(worker, { "billing/größe.js": "1\n" });
     assert.equal(calls(await worker.tl("finish"), "delegate_task").length, 2);
   });
 
@@ -140,6 +140,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const other = w.agent("thread:other", w.root, { CODEX_THREAD_ID: "x" });
     await other.refuses(worker.first, /duplicate/);
     await other.refuses(["finish", w.run().id + "/a"], /Another worker has a/);
+    await worker.refuses(["take", w.run().id], /You work on one change[\s\S]*Only its lead/);
     commit(worker, { "a.txt": "a\n" });
     const [reviewer] = await hand(worker);
     await worker.refuses(reviewer.first, /cannot review or judge it/);
@@ -148,6 +149,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await submit(reviewer, block());
     await reviewer.refuses(reviewer.first, /not waiting for a review/);
     await reviewer.refuses(["judge", reviewer.first[1]], /cannot judge its own findings/);
+    await reviewer.refuses("go", /Only its lead runs this command/);
   });
 
   test("an incomplete verdict or ruling names everything that is missing and changes nothing", async (t) => {
@@ -759,5 +761,75 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const { out } = await late;
     assert.equal(w.change("a").state, "dropped", out);
     assert.match(out, /The lead has a now \(the owner does not want it\)/);
+  });
+
+  test("a second reviewer's folder belongs to one agent, and all of them are removed in the end", async (t) => {
+    const w = world(t);
+    const repo = w.secondRepository("other");
+    const { workers } = await begin(w, [change("a", { repo, risk: "high" })]);
+    const finish = ["-C", w.root, "finish", `${w.run().id}/a`];
+    commit(workers.a, { "a.txt": "a\n" });
+    await hand(workers.a, finish);
+    const before = w.change("a").reviewers[1].dir;
+    w.write({ "probe.txt": "still testing\n" }, before);
+    const { a: next } = await launchAll(w.lead, await w.lead.tl("retry a --fresh"));
+    const [general] = await hand(next, finish);
+    const silent = w.change("a").reviewers[1].dir;
+    w.write({ "probe.txt": "still testing\n" }, silent);
+    const [risk] = await hand(next, [...finish, "risk", "--new-reviewer"]);
+    assert.equal(new Set([before, silent, w.change("a").reviewers[1].dir]).size, 3);
+    for (const dir of [before, silent])
+      assert.equal(fs.readFileSync(join(dir, "probe.txt"), "utf8"), "still testing\n", "nobody disturbs who was there");
+    for (const reviewer of [general, risk]) await submit(reviewer, approval());
+    await next.tl(finish);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.deepEqual(fs.readdirSync(join(w.env.TEAMLEAD_CACHE, "work")), []);
+  });
+
+  test("risky files count in every version, unless the plan named them and called them harmless", async (t) => {
+    const w = world(t);
+    const { workers } = await begin(w, [
+      change("a", { risk: "normal" }),
+      change("b", { risk: "normal", files: ["src/auth"] }),
+    ]);
+    commit(workers.a, { "a.txt": "bad\n" });
+    await submit((await hand(workers.a))[0], block());
+    await submit((await hand(workers.a))[0], fixAll("F1"));
+    commit(workers.a, { "src/billing/total.js": "1\n" });
+    assert.equal((await hand(workers.a)).length, 2, "nobody expected billing when the plan was approved");
+    commit(workers.b, { "src/auth/logo.css": "x\n" });
+    assert.equal((await hand(workers.b)).length, 1, "the plan said that this is harmless");
+  });
+
+  test("a file that leaves a risky area counts like one that enters it", async (t) => {
+    const w = world(t, { files: { "src/auth/verify.js": "export const verify = () => check();\n" } });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    w.gitIn(worker.cwd, "mv", "src/auth/verify.js", "src/verify.js");
+    commit(worker, {});
+    assert.equal((await hand(worker)).length, 2);
+  });
+
+  test("a new reviewer does not settle a finding on the code that it was found in", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    await submit((await hand(worker))[0], block());
+    await hand(worker); // The judge is at work when the owner wants another model.
+    const other = async (agent) => launchAll(w.lead, await w.lead.tl(["retry", "a", "--with", agent]));
+    const { a: second } = await other("claudeAgent claude-opus-5-6 high");
+    const [reviewer] = await hand(second);
+    assert.match(reviewer.brief, /REPORTED ON THIS COMMIT[\s\S]*F1 {2}Wrong text/);
+    await submit(reviewer, approval());
+    const [judge] = await hand(second);
+    assert.match(judge.brief, /You decide which findings are worth fixing[\s\S]*F1 {2}Wrong text/);
+    await submit(judge, fixAll("F1"));
+    assert.match(await second.tl("finish"), /FIX THESE FINDINGS/);
+    const { a: third } = await other("codex gpt-6.3-astra high");
+    assert.match(await third.tl("finish"), /FIX THESE FINDINGS/, "nothing was done about it yet");
+    commit(third, { "a.txt": "good\n" });
+    const [last] = await hand(third);
+    assert.match(last.brief, /STILL OPEN FROM AN EARLIER REVIEW[\s\S]*F1 {2}Wrong text/);
+    await submit(last, approval());
+    assert.equal(w.change("a").findings[0].status, "fixed");
   });
 });

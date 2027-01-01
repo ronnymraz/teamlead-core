@@ -268,8 +268,9 @@ const decided = (change) =>
   );
 
 export function reviewBrief(run, change, reviewer, settings, { dir }, findings) {
-  const open = `${findings.map(findingText).join("\n\n")}
-Run their steps again. To keep one open, list it with its "id" and say in "observed" what still happens. One you leave out counts as fixed.`;
+  const details = (items) => items.map(findingText).join("\n\n");
+  const older = findings.filter((finding) => finding.commit !== change.head);
+  const same = findings.filter((finding) => finding.commit === change.head);
   return `You independently review one change in the TeamLead run "${run.goal}". You did not write it. Judge the code, not its author's account of it.
 
 CHANGE  ${change.title}
@@ -280,7 +281,14 @@ WHAT TO REVIEW
   git diff ${change.reviewBase} ${change.head}   (${change.size})
 ${settings.check ? `The project checks passed on exactly this commit: ${settings.check}\nTheir log: ${change.checkLog}\nDo not run the whole suite again. Run what proves or disproves a specific doubt.` : "This project has no automatic checks, so try the change by hand."}
 ${MAY_EDIT}
-${section("STILL OPEN FROM AN EARLIER REVIEW", findings.length ? open : "")}${decided(change)}
+${section(
+  "STILL OPEN FROM AN EARLIER REVIEW",
+  older.length &&
+    `${details(older)}\nRun their steps again. To keep one open, list it with its "id" and say in "observed" what still happens. One you leave out counts as fixed.`,
+)}${section(
+    "ALREADY REPORTED ON THIS COMMIT",
+    same.length && `${details(same)}\nThese stay open whatever you answer, so leave them out.`,
+  )}${decided(change)}
 ${reviewer.slot === "risk" ? RISK_FOCUS : HOW_TO_REVIEW}
 WHAT BLOCKS
 Block only for a defect you reproduced on this commit, that ordinary use or a realistic failure reaches, and that matters: wrong results, lost or damaged data, something that used to work, a security hole, or a "done when" line that is not met. Name who reaches it. State the broken rule once for its whole class instead of one finding per example.
@@ -379,18 +387,20 @@ export function planTable(run, settingsOf) {
   for (const change of run.changes.filter((entry) => entry.reviewers.length)) {
     const settings = settingsOf(change.repo);
     const agents = change.reviewers.map((reviewer) => reviewer.agent);
-    if (change.risk === null) agents.push(nextReviewer(change, settings));
-    if (change.risk === null) seconds.add(agentName(agents.at(-1)));
+    if (change.risk !== "high") {
+      agents.push(nextReviewer(change, settings));
+      seconds.add(agentName(agents.at(-1)));
+    }
     if (change.judge) for (const agent of agents) judges.add(agentName(judgeOf(change, settings, [{ agent }])));
   }
   const repos = [...new Set(run.changes.map((change) => change.repo))];
   const places = repos.map((repo) => {
-    const { check, setup, base, land, remote } = settingsOf(repo);
+    const { check, setup, base, land, remote, to } = settingsOf(repo);
     const where = repos.length > 1 ? `${repo}: ` : "";
     const how = {
-      pr: `opens a pull request into ${remote}/${base} and merges it once everything passes`,
-      ask: `opens a pull request into ${remote}/${base} and waits for your OK to merge`,
-      push: `pushes to ${remote}/${base} once everything passes`,
+      pr: `opens a pull request into ${remote}/${base} (${to}) and merges it once everything passes`,
+      ask: `opens a pull request into ${remote}/${base} (${to}) and waits for your OK to merge`,
+      push: `pushes to ${remote}/${base} (${to}) once everything passes`,
       local: `merges into the local branch ${base}. Nothing is pushed`,
     }[land];
     const prepare = setup ? `Setup of a fresh checkout: \`${setup}\`. ` : "";

@@ -4,8 +4,20 @@ import { join, relative, resolve } from "node:path";
 import { agentName, family, host, settings } from "./config.mjs";
 import { contains, dirty, git, head, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
-import { addReviewer, judgeOf, nextAgent, riskyPaths } from "./plan.mjs";
-import { CACHE, fail, loadRun, mainCheckout, now, openRuns, quote, startedIn, thisThread, update } from "./store.mjs";
+import { addReviewer, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
+import {
+  CACHE,
+  entries,
+  fail,
+  loadRun,
+  mainCheckout,
+  now,
+  openRuns,
+  quote,
+  startedIn,
+  thisThread,
+  update,
+} from "./store.mjs";
 import { flaked, INACTIVE, inProgress, openFindings, to } from "./status.mjs";
 import * as text from "./text.mjs";
 
@@ -106,16 +118,25 @@ function given(run, repo) {
   return dir && !taken.includes(dir) && fs.existsSync(dir) && mainCheckout(dir) === repo ? dir : null;
 }
 
-/** Names the folders and branches of a change. Ids hold neither of the separators, so no two can be the same. */
-const nameOf = (run, change) => `${run.id}_${change.id}`;
+const WORK = join(CACHE, "work");
+/**
+ * Names the folders and the branch of one attempt at a change. Ids hold neither of the separators, so no two can be
+ * the same.
+ */
+const nameOf = (run, { id, attempt }) => `${run.id}_${id}${attempt > 1 ? `.${attempt}` : ""}`;
+/** The checkouts that TeamLead itself made for a change, in all its attempts. */
+export const ownFolders = (run, { id }) =>
+  entries(WORK)
+    .filter((name) => name.split(".")[0] === nameOf(run, { id }))
+    .map((name) => join(WORK, name));
 
 /** Uses the checkout T3 made for this worker, or makes one. */
 function checkout(run, change) {
   const { repo } = change;
   const own = given(run, repo);
-  const name = `${nameOf(run, change)}${change.attempt > 1 ? `.${change.attempt}` : ""}`;
+  const name = nameOf(run, change);
   const branch = `teamlead/${name}`;
-  const dir = own ?? join(CACHE, "work", name);
+  const dir = own ?? join(WORK, name);
   const exists = tryGit(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).code === 0;
   const from = change.resume ?? change.base;
   if (!own && !fs.existsSync(dir))
@@ -166,17 +187,15 @@ async function submit(found) {
     fail(`The checkout is not on ${change.branch}. Put your commits on that branch, then run this again.`);
   const commit = head(dir);
   const apart = onto && !contains(dir, commit, onto.commit);
-  // While nobody has looked at this version again, its findings may be fixed already.
-  const unfixed =
-    openFindings(change).some((finding) => finding.decision === "fix") &&
-    !change.reviewers.some((reviewer) => reviewer.pending);
+  // What was confirmed on an older commit may be fixed already. The next review tells.
+  const unfixed = openFindings(change).some((finding) => finding.decision === "fix" && finding.commit === commit);
   if (["building", "fix"].includes(change.state) && commit === change.head && (unfixed || apart)) return next(found);
   if (apart)
     fail(`This has to build on what it lands with. Run "git ${onto.how}", resolve it, commit and run this again.`);
   const ref = config.remote ? `refs/remotes/${config.remote}/${config.base}` : `refs/heads/${config.base}`;
   const upstream = tryGit(dir, "merge-base", commit, ref).out;
   const base = reviewBase(change, upstream);
-  const files = git(dir, "diff", "--name-only", base, commit).split("\n").filter(Boolean);
+  const files = git(dir, "diff", "-z", "--name-only", "--no-renames", base, commit).split("\0").filter(Boolean);
   if (!files.length)
     fail(
       `This branch has no changes yet. If nothing needs to change, run ${text.tlFor(run, change, "ask", ' "why no change is needed"')}`,
@@ -191,8 +210,7 @@ async function submit(found) {
       fail(`The lead has new direction for you. Run ${text.tlFor(run, change, "start")} and continue from there.`);
     if (fresh.state !== change.state || fresh.submitted !== change.submitted) return;
     if (checked.flaky) flaked(whole, change.id, checked.flaky);
-    // Unless the plan decided it, the files do. A fix can reach into a risky area too.
-    if (fresh.risk === null && fresh.reviewers.length && riskyPaths(files).length) {
+    if (fresh.reviewers.length && turnsRisky(fresh, files)) {
       fresh.risk = "high";
       addReviewer(fresh, config, "risk");
     }
@@ -220,7 +238,10 @@ async function runChecks({ run, change }, config, commit) {
   if (ready?.status === "running") return { wait: "The checkout is still being prepared. Run the same command again." };
   if (ready?.status === "failed")
     fail(`Preparing the checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
-  const job = await checkTree(dir, commit, config);
+  // Where a check changed files, whoever works there decides about them. So one that did it elsewhere is repeated here.
+  const known = knownCheck(commit, config);
+  const again = known?.status === "passed" && known.left?.length > 0 && known.dir !== dir;
+  const job = await checkTree(dir, commit, config, { again });
   if (job.status === "running")
     return { wait: `The checks are not done yet: ${progress(job)}. Run the same command again.` };
   if (job.status === "failed") {
@@ -334,7 +355,8 @@ async function stand(run, change, reviewer, config) {
   if (reviewer.slot !== "risk") return change.dir;
   const own = given(run, change.repo);
   const clean = own && (reviewer.dir === own || !dirty(own).length);
-  const dir = clean ? own : join(CACHE, "work", `${nameOf(run, change)}.risk`);
+  const name = `${nameOf(run, change)}.risk${reviewer.tries > 1 ? reviewer.tries : ""}`; // One may still be running.
+  const dir = clean ? own : join(WORK, name);
   if (!fs.existsSync(dir)) git(change.repo, "worktree", "add", "--quiet", "--force", "--detach", dir, change.head);
   resetTo(dir, "HEAD");
   git(dir, "checkout", "--quiet", "--detach", change.head);
@@ -456,8 +478,9 @@ export async function verdict(ref, slot, input) {
     if (slot !== "risk") restore(change);
     for (const finding of open) {
       const still = findings.find((entry) => entry.id === finding.id);
-      if (still) finding.still = still.observed;
-      else Object.assign(finding, { status: "fixed", fixedIn: change.head });
+      if (still) Object.assign(finding, { still: still.observed, commit: change.head });
+      // On the code that it was found in, leaving it out is another opinion and not a fix.
+      else if (finding.commit !== change.head) Object.assign(finding, { status: "fixed", fixedIn: change.head });
     }
     for (const finding of findings.filter((entry) => !entry.id)) {
       const details = Object.fromEntries(FINDING.map((key) => [key, finding[key]]));

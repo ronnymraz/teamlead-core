@@ -13,7 +13,7 @@ This is an independent, unofficial project. It is not affiliated with, endorsed 
 5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. A clean review skips this step.
 6. Finished changes are combined, checked once more together and merged. The lead tells you what landed and what was left for later.
 
-Changes that touch sign-in, payments, migrations or stored data get a second reviewer. Every reviewer of a change checks each new version of it.
+Changes that touch sign-in, payments, migrations or stored data get a second reviewer. One that is added while a run is in progress waits for your OK. Every reviewer of a change checks each new version of it.
 
 After two rounds of fixes that did not close a finding, the change goes back to the lead, which chooses another approach or asks you.
 
@@ -54,7 +54,7 @@ TeamLead works out how to install and check a project, where changes land and wh
 |---|---|
 | `check` | the command that must pass before review and before merging |
 | `setup` | the command that prepares a fresh checkout, such as `npm ci` |
-| `land` | `pr` opens and merges pull requests, `ask` opens them and you merge, `push` pushes to the base branch, `local` merges into your local branch |
+| `land` | `pr` opens and merges pull requests, `ask` opens them and leaves merging to you or the project's own rules, `push` pushes to the base branch, `local` merges into your local branch |
 | `base`, `remote` | the branch and the Git remote that changes land on |
 | `approve` | `plan` waits for your OK to each plan, `auto` does not |
 | `reviewer` | `none` turns TeamLead's review off, for projects that review pull requests some other way |
@@ -64,7 +64,7 @@ TeamLead works out how to install and check a project, where changes land and wh
 
 The default for `land` is `pr` on GitHub, `ask` when merging looks like it deploys, and `local` without a GitHub remote.
 
-A run lands where and how its plan said when you approved it. If `land`, `base` or `remote` change later, the open run follows only after you agree.
+A run lands where and how its plan said when you approved it. If `land`, `base`, `remote` or the address of that remote change later, the open run follows only after the lead shows you a new plan for it and you agree.
 
 A project can add rules for every worker in `.teamlead/rules.md`.
 

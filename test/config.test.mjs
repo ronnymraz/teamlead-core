@@ -85,6 +85,15 @@ describe("project settings", { concurrency: 6 }, () => {
     const w = world(t);
     w.write({ ".env": "KEY=1\n" });
     assert.match(detect(w.root).hints.join(), /fresh checkouts lack them: \.env\. .*cp "\$TEAMLEAD_MAIN\/\.env"/);
+    assert.deepEqual(detect(w.root, "HEAD", { setup: "./prepare.sh" }).hints, [], "whoever wrote that knows better");
+  });
+
+  test("a project's own script for new worktrees is pointed out", (t) => {
+    const found = detected(t, { "scripts/worktree_dev_setup.sh": "#!/bin/sh\n" });
+    assert.match(
+      found.hints.join(),
+      /scripts\/worktree_dev_setup\.sh .*config setup '\.\/scripts\/worktree_dev_setup\.sh'/,
+    );
   });
 
   test("where changes land follows the repository", (t) => {
@@ -352,5 +361,27 @@ describe("project settings", { concurrency: 6 }, () => {
     assert.throws(() => settings(w.root), /fetches from .*one\.git and pushes to .*two\.git/);
     w.git("config", "teamlead.land", "local"); // Nothing is pushed then.
     assert.equal(settings(w.root).land, "local");
+    w.git("config", "teamlead.land", "push");
+    const pairs = {
+      "git@git.example.com:acme/app": ["git@git.example.com:acme/app.git", "git@git.example.com:acme/App"],
+      "https://git.example.com/acme/app.git": ["git@git.example.com:acme/app", "git@example.com:acme/app.git"],
+      "repos/app": ["repos/app.git", "repos:app"],
+    };
+    for (const [from, others] of Object.entries(pairs)) {
+      w.git("remote", "set-url", "origin", from);
+      push(from);
+      assert.equal(settings(w.root).to, from);
+      for (const other of others) {
+        push(other);
+        assert.throws(
+          () => settings(w.root),
+          /fetches from .* and pushes to/,
+          `${from} and ${other} can be two places`,
+        );
+      }
+    }
+    w.git("remote", "set-url", "origin", "https://git.example.com/acme/app.git");
+    push("git@git.example.com:acme/app.git");
+    assert.equal(settings(w.root).land, "push");
   });
 });
