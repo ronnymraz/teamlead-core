@@ -51,7 +51,7 @@ describe("project settings", () => {
     uv: [{ "uv.lock": '[[package]]\nname = "pytest"\n', "pyproject.toml": "" }, "uv sync --frozen", "uv run pytest -q"],
     "plain pytest": [
       { "requirements.txt": "", "tests/test_a.py": "def test_a():\n    pass\n" },
-      "python3 -m venv .venv && .venv/bin/pip install -q pytest -r requirements.txt",
+      'python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest -r requirements.txt',
       ".venv/bin/python -m pytest -q",
     ],
     "cargo and go": [{ "Cargo.toml": "", "go.mod": "" }, null, "cargo test && go test ./..."],

@@ -162,7 +162,7 @@ export function detect(repo, ref = "HEAD") {
     setup.push("poetry install");
     check.push("poetry run pytest -q");
   } else if (!installed && source && pytest("pytest|^(async )?def test_", ":(glob)**/test_*.py", ":(glob)**/*_test.py")) {
-    setup.push(`python3 -m venv .venv && .venv/bin/pip install -q pytest ${source}`);
+    setup.push(`python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest ${source}`);
     check.push(".venv/bin/python -m pytest -q");
   }
   if (has("Cargo.toml")) check.push("cargo test");

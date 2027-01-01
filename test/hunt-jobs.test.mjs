@@ -179,4 +179,25 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
     });
     assert.deepEqual([two.setup, two.check], ["pnpm install --frozen-lockfile", "pnpm run test"]);
   });
+
+  test("the Python environment that setup makes does not count as uncommitted work", async (t) => {
+    const w = world(t, {
+      files: { "requirements.txt": "", "tests/test_a.py": "def test_a():\n    pass\n", "package.json": "{}" },
+    });
+    // Python before 3.13, such as the one macOS has, puts no .gitignore into a new environment.
+    const bin = join(w.dir, "old-python");
+    w.write(
+      {
+        python3: `#!/bin/sh\nmkdir -p .venv/bin\nprintf '#!/bin/sh\\n' > .venv/bin/pip\nprintf '#!/bin/sh\\n' > .venv/bin/python\nchmod +x .venv/bin/*\n`,
+      },
+      bin,
+    );
+    fs.chmodSync(join(bin, "python3"), 0o755);
+    w.env.PATH = `${bin}:${w.env.PATH}`;
+    w.git("config", "--unset", "teamlead.check");
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    assert.equal(w.gitIn(a.dir, "ls-files", ".venv"), "");
+    assert.match(await a.tl("finish"), /ready for review/);
+  });
 });
