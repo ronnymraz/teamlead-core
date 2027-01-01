@@ -61,6 +61,9 @@ if (area === "repo") {
 } else if (action === "edit") {
   Object.assign(pull, { title: option("--title"), body: fs.readFileSync(0, "utf8") });
   save();
+} else if (action === "close") {
+  pull.state = "CLOSED";
+  save();
 } else if (action === "view") {
   console.log(JSON.stringify(view(pull)));
 } else if (action === "merge") {

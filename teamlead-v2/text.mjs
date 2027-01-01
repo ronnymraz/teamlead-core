@@ -3,6 +3,7 @@
 import { fileURLToPath } from "node:url";
 import { agentName, delegateTarget } from "./config.mjs";
 import { short, tryGit } from "./git.mjs";
+import { age } from "./status.mjs";
 
 const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 const cli = "node " + quote(fileURLToPath(new URL("tl.mjs", import.meta.url)));
@@ -24,6 +25,10 @@ const list = (items, mark = "- ") => items.map((item) => mark + item).join("\n")
 const section = (title, body) => (body ? `\n${title}\n${body}\n` : "");
 
 // Launches. The task text is short because the child's first command prints its whole brief.
+// T3 starts one child per request id, so sending the same call twice does no harm.
+
+const requestId = (run, change, ...rest) => [run.id, change.id, ...rest].join(".");
+const risk = (reviewer) => (reviewer.slot === "risk" ? " risk" : "");
 
 export const launchWorker = (run, change) =>
   call("delegate_task", {
@@ -31,41 +36,41 @@ export const launchWorker = (run, change) =>
     role: "implementation",
     isolation: "worktree",
     target: delegateTarget(change.builder),
-    clientRequestId: `${ref(run, change)}/build-${change.attempt}`,
-    task: `You build one change for a TeamLead run: ${change.title}. First run ${tlFor(run, change, "start")} and follow what it prints until it says the change is done. That includes launching a reviewer, and sometimes a judge, with delegate_task when it gives you the call. Launching those is part of this task. Launch no other agents.`,
+    clientRequestId: requestId(run, change, "build", change.attempt),
+    task: `You build one change for a TeamLead run: ${change.title}. First run ${tlFor(run, change, "start", ` ${change.attempt}`)} and follow what it prints until it says the change is done. That includes launching a reviewer, and sometimes a judge, with delegate_task when it gives you the call. Launching those is part of this task. Launch no other agents.`,
   });
 
-export const launchReviewer = (run, change, reviewer) =>
+const launchReviewer = (run, change, reviewer) =>
   call("delegate_task", {
     title: `Review: ${change.title}${reviewer.slot === "risk" ? " (risk)" : ""}`,
     role: "review",
     // A second reviewer works at the same time, so it needs its own checkout.
     ...(reviewer.slot === "risk" ? { isolation: "worktree" } : {}),
     target: delegateTarget(reviewer.agent),
-    clientRequestId: `${ref(run, change)}/${reviewer.slot}-${change.attempt}-${reviewer.tries}`,
-    task: `You independently review one change that another agent built: ${change.title}. First run ${tlFor(run, change, "review", reviewer.slot === "risk" ? " risk" : "")} and follow what it prints. Do the review yourself. Launch no agents.`,
+    clientRequestId: requestId(run, change, reviewer.slot, change.attempt, reviewer.tries),
+    task: `You independently review one change that another agent built: ${change.title}. First run ${tlFor(run, change, "review", risk(reviewer))} and follow what it prints. Do the review yourself. Launch no agents.`,
   });
 
-export const launchJudge = (run, change) =>
+const messageReviewer = (run, change, reviewer) =>
+  call("t3_thread_send", {
+    threadId: reviewer.thread,
+    clientRequestId: requestId(run, change, reviewer.slot, "again", change.attempt, change.submitted),
+    message: `Please look at this change again. Run ${tlFor(run, change, "review", risk(reviewer))} and follow what it prints. It shows what to check now.`,
+  });
+
+const launchJudge = (run, change) =>
   call("delegate_task", {
     title: `Judge findings: ${change.title}`,
     role: "review",
     target: delegateTarget(change.judge.agent),
-    clientRequestId: `${ref(run, change)}/judge-${change.attempt}-${change.round}-${change.judge.tries}`,
+    clientRequestId: requestId(run, change, "judge", change.attempt, change.submitted, change.judge.tries),
     task: `You decide which review findings on one change are worth fixing: ${change.title}. First run ${tlFor(run, change, "judge")} and follow what it prints. Do it yourself. Launch no agents.`,
-  });
-
-export const messageReviewer = (run, change, reviewer) =>
-  call("t3_thread_send", {
-    threadId: reviewer.thread,
-    clientRequestId: `${ref(run, change)}/recheck-${change.attempt}-${change.submitted}`,
-    message: `There is a new version of the change you reviewed. Run ${tlFor(run, change, "review", reviewer.slot === "risk" ? " risk" : "")} again. It shows only what to check now.`,
   });
 
 export const messageWorker = (run, change) =>
   call("t3_thread_send", {
     threadId: change.thread,
-    clientRequestId: `${ref(run, change)}/message-${change.message.number}`,
+    clientRequestId: requestId(run, change, "message", change.attempt, change.message.number),
     message: `${change.message.text} Run ${tlFor(run, change, "start")} and continue from there.`,
   });
 
@@ -75,6 +80,17 @@ export const cancelWorker = (change) =>
     : `task_cancel for the task titled "Build: ${change.title}"`;
 
 // Worker
+
+/** Where the code of the changes this one builds on is, when it is not simply on the base branch. */
+const buildsOn = (run, change) =>
+  change.after
+    .map((id) => run.changes.find((other) => other.id === id))
+    .filter((other) => other.head && other.state !== "dropped")
+    .map((other) => {
+      const place = other.repo === change.repo ? "included in your checkout" : `in ${other.repo}, commit ${other.head}`;
+      return `- ${other.title} (${other.id}): ${place}`;
+    })
+    .join("\n");
 
 export function workerBrief(run, change, settings, rules) {
   const { dir, branch, base } = change;
@@ -86,7 +102,7 @@ ${change.do}
 
 DONE WHEN
 ${list(change.accept)}
-${section("WHERE TO LOOK", change.files.length ? change.files.join(", ") : "")}${section("DIRECTION FROM THE LEAD (newest last)", list(change.directions.map((entry) => entry.text)))}
+${section("WHERE TO LOOK", change.files.join(", "))}${section("BUILDS ON", buildsOn(run, change))}${section("DIRECTION FROM THE LEAD (newest last)", list(change.directions.map((entry) => entry.text)))}
 WHERE YOU WORK
   ${dir}
   Branch ${branch}, started from ${short(base)}. Work only in this folder. The owner's own checkout is ${change.repo}; do not change it.${change.resume ? `\n  An earlier attempt left commits here: git log ${short(base)}..HEAD. Keep what is useful. "git reset --hard ${short(base)}" starts over.` : ""}
@@ -123,21 +139,58 @@ const findingText = (finding) =>
     .filter(Boolean)
     .join("\n");
 
-export const fixBrief = (run, change, findings) => `${change.task ? `FIX  ${change.task}\n\n` : ""}${
-  findings.length
-    ? `FIX THESE FINDINGS
-
-${findings.map(findingText).join("\n\n")}
-
-- Reproduce each one first. If you cannot, change nothing for it and use "ask".
+const FIX_RULES = `- Reproduce each one first. If you cannot, change nothing for it and use "ask".
 - Fix the broken rule everywhere it applies, not only the reported example.
 - Add a regression test for each that fails without the fix.
-- Check that what worked before still works.
-${change.notes.length ? `\nThe reviewer also noted the following. Handle what is clearly right and cheap, skip the rest.\n${list(change.notes)}\n` : ""}`
-    : ""
+- Check that what worked before still works.`;
+
+export function fixBrief(run, change, findings) {
+  const notes = change.notes.length
+    ? `The reviewer also noted the following. Handle what is clearly right and takes a line or two. Skip the rest.\n${list(change.notes)}`
+    : "";
+  return [
+    ...(change.task ? [`FIX  ${change.task}`] : []),
+    ...(findings.length
+      ? [`FIX THESE FINDINGS\n\n${findings.map(findingText).join("\n\n")}`, FIX_RULES, ...(notes ? [notes] : [])]
+      : []),
+    `Commit, then run\n  ${tlFor(run, change, "finish")}`,
+  ].join("\n\n");
 }
-Commit, then run
-  ${tlFor(run, change, "finish")}`;
+
+/** A reviewer that has begun to look at the current version. */
+export const reviewing = (reviewer) => Boolean(reviewer.pending && reviewer.startedAt);
+
+const WAIT = "Then end your turn without changing any file. T3 wakes you when that agent ends. Then run";
+
+export function waitForReview(run, change) {
+  const pending = change.reviewers.filter((reviewer) => reviewer.pending);
+  const calls = pending
+    .filter((reviewer) => !reviewing(reviewer))
+    .map((reviewer) => (reachable(reviewer.thread) ? messageReviewer : launchReviewer)(run, change, reviewer));
+  const busy = pending
+    .filter(reviewing)
+    .map((reviewer) => `The${risk(reviewer)} review began ${age(reviewer.startedAt)}.`);
+  const replace = pending.map(
+    (reviewer) => `  ${tlFor(run, change, "finish", pending.length > 1 ? ` ${reviewer.slot}` : "")} --new-reviewer`,
+  );
+  return [
+    `${short(change.head)} is ready for review.${change.checkLog ? " The checks passed." : ""}`,
+    ...(calls.length ? [`Make ${calls.length > 1 ? "these calls" : "this call"} now:\n\n${calls.join("\n\n")}`] : []),
+    ...(busy.length ? [busy.join("\n")] : []),
+    `${WAIT}\n  ${tlFor(run, change, "finish")}`,
+    `If T3 says ${pending.length > 1 ? "a reviewer" : "the reviewer"} has ended and this text still appears, it gave no verdict. Replace it:\n${[...new Set(replace)].join("\n")}`,
+  ].join("\n\n");
+}
+
+export const waitForJudge = (run, change) =>
+  [
+    "A reviewer found something that may block. Do not fix anything yet. An independent judge first decides what is worth fixing.",
+    change.judge.startedAt
+      ? `The judge began ${age(change.judge.startedAt)}.`
+      : `Make this call now:\n\n${launchJudge(run, change)}`,
+    `${WAIT}\n  ${tlFor(run, change, "finish")}`,
+    `If T3 says the judge has ended and this text still appears, it gave no ruling. Replace it:\n  ${tlFor(run, change, "finish")} --new-reviewer`,
+  ].join("\n\n");
 
 // Reviewer
 
@@ -160,9 +213,9 @@ const VERDICT = `{
   "unchecked": ["what you could not verify"]
 }`;
 
-const submit = (run, change, slot, form) => `SUBMIT ONCE
-  ${tlFor(run, change, "verdict", slot === "risk" ? " risk" : "")} <<'JSON'
-${form}
+const submit = (run, change, reviewer) => `SUBMIT ONCE
+  ${tlFor(run, change, "verdict", risk(reviewer))} <<'JSON'
+${VERDICT}
 JSON
 An approval has an empty findings list. Afterwards reply with the single line that command gives you.`;
 
@@ -175,81 +228,75 @@ Another reviewer covers general correctness. You cover what makes this change ri
 - Concurrency: two requests at once, and a crash between two writes.
 `;
 
-export function reviewBrief(run, change, reviewer, settings, facts, findings) {
-  return `You independently review one change in the TeamLead run "${run.goal}". You did not write it. Judge the code, not its author's account of it.
-
-CHANGE  ${change.title}
-
-${change.do}
-
-DONE WHEN
-${list(change.accept)}
-${section("DIRECTION THE LEAD GAVE LATER", list(change.directions.map((entry) => entry.text)))}
-WHAT TO REVIEW
-  ${facts.dir}   commit ${change.head}
-  git diff ${facts.base} ${change.head}   (${facts.size})
-${settings.check ? `The project checks passed on exactly this commit: ${settings.check}\n  Log: ${change.checkLog}. Do not run the whole suite again. Run what proves or disproves a specific doubt.` : "This project has no automatic checks, so try the change by hand."}
-You may edit, add probes and break things in this checkout. It is put back to this commit when you submit. Do not commit or push.
-${section("STILL OPEN FROM AN EARLIER REVIEW", findings.length ? `${findings.map(findingText).join("\n\n")}\nRun their steps again. To keep one open, list it with its "id" and say in "observed" what still happens. One you leave out counts as fixed.` : "")}
-${
-  reviewer.slot === "risk"
-    ? RISK_FOCUS
-    : `LOOK FOR
+const LOOK_FOR = `LOOK FOR
 1. Does it do what was asked? Use it the way a user would, then go through every "done when" line.
 2. Follow every caller and every reader of what changed. Do they all agree with the new behavior?
 3. Cases that really happen here: empty, duplicate, failed, retried, interrupted, concurrent. Can each one finish?
 4. What worked before. Compare with the base where behavior could have shifted, including files and data written by the previous version.
 5. Where the same rule belongs in several places, is it in all of them?
 6. Would the new tests fail without the change, and do they use values the real system produces?
-`
-}
+`;
+
+const MAY_EDIT =
+  "You may edit, add probes and break things in this checkout. It is put back to this commit when you submit. Do not commit or push.";
+
+const asked = (change) => `${change.do}
+
+DONE WHEN
+${list(change.accept)}
+${section("DIRECTION THE LEAD GAVE LATER", list(change.directions.map((entry) => entry.text)))}`;
+
+export function reviewBrief(run, change, reviewer, settings, { dir }, findings) {
+  const open = `${findings.map(findingText).join("\n\n")}
+Run their steps again. To keep one open, list it with its "id" and say in "observed" what still happens. One you leave out counts as fixed.`;
+  return `You independently review one change in the TeamLead run "${run.goal}". You did not write it. Judge the code, not its author's account of it.
+
+CHANGE  ${change.title}
+
+${asked(change)}
+WHAT TO REVIEW
+  ${dir}   commit ${change.head}
+  git diff ${change.reviewBase} ${change.head}   (${change.size})
+${settings.check ? `The project checks passed on exactly this commit: ${settings.check}\nTheir log: ${change.checkLog}\nDo not run the whole suite again. Run what proves or disproves a specific doubt.` : "This project has no automatic checks, so try the change by hand."}
+${MAY_EDIT}
+${section("STILL OPEN FROM AN EARLIER REVIEW", findings.length ? open : "")}
+${reviewer.slot === "risk" ? RISK_FOCUS : LOOK_FOR}
 WHAT BLOCKS
 Block only for a defect you reproduced on this commit, that ordinary use or a realistic failure reaches, and that matters: wrong results, lost or damaged data, something that used to work, a security hole, or a "done when" line that is not met. Name who reaches it. State the broken rule once for its whole class instead of one finding per example.
 Everything else is a note: style, unlikely combinations, code nothing calls, ideas. Notes do not block. If nothing blocks, approve.
 
-${submit(run, change, reviewer.slot, VERDICT)}`;
+${submit(run, change, reviewer)}`;
 }
 
-export function recheckBrief(run, change, reviewer, settings, facts, findings) {
-  return `The change "${change.title}" has a new version. Check only what is new.
+export const recheckBrief = (run, change, reviewer, settings, { dir, from }, findings) =>
+  `The change "${change.title}" has a new version. Check only what is new.
 
 WHAT IS NEW
-  ${facts.dir}   ${short(facts.from)}..${short(change.head)}
-  git log --first-parent -p --remerge-diff ${facts.from}..${change.head}
-This shows the fix commits, and for merges only how conflicts were resolved.${change.task ? `\nReason: ${change.task}` : ""}
-${settings.check ? `The project checks passed on exactly this commit (log: ${change.checkLog}). Do not run the whole suite again.` : ""}
-You may edit, add probes and break things in this checkout. It is put back to this commit when you submit. Do not commit or push.
+  ${dir}   ${short(from)}..${short(change.head)}
+  git log --first-parent -p --remerge-diff ${from}..${change.head}
+This shows the new commits, and for merges only how conflicts were resolved.${change.task ? `\nReason: ${change.task}` : ""}
+${settings.check ? `The project checks passed on exactly this commit. Their log: ${change.checkLog}\nDo not run the whole suite again.\n` : ""}${MAY_EDIT}
 ${section("FINDINGS TO CONFIRM", findings.map(findingText).join("\n\n"))}
 CHECK
 1. For each finding, run its steps again and some other cases of the same rule. Is it closed for the whole class?
-2. What worked before this fix that no longer does? Run the neighboring cases against ${short(facts.from)} where you are unsure.
+2. What worked before this fix that no longer does? Run the neighboring cases against ${short(from)} where you are unsure.
 Anything else you notice about the original change is a note, unless it is a serious defect that ordinary use reaches.
 
-Findings: list only what is still wrong. Use "id" for one from the list above and say in "observed" what still happens. Leave "id" out for a problem the fix introduced, and fill in every field.
+Findings: list only what is still wrong. Use "id" for one from the list above and say in "observed" what still happens. Leave "id" out for a problem the new commits introduced, and fill in every field.
 
-${submit(run, change, reviewer.slot, VERDICT)}`;
-}
+${submit(run, change, reviewer)}`;
 
 // Judge
 
-export const judgeBrief = (
-  run,
-  change,
-  settings,
-  facts,
-  findings,
-) => `A reviewer blocked the change "${change.title}". You decide which findings are worth fixing before it ships. You work independently of its author and its reviewer.
+export const judgeBrief = (run, change, findings) =>
+  `A reviewer blocked the change "${change.title}". You decide which findings are worth fixing before it ships. You work independently of its author and its reviewer.
 
 WHAT WAS ASKED
-${change.do}
-
-DONE WHEN
-${list(change.accept)}
-
+${asked(change)}
 THE CHANGE
-  ${facts.dir}   commit ${change.head}
-  git diff ${facts.base} ${change.head}   (${facts.size})
-You may edit and add probes here. It is put back when you submit. Do not commit or push.
+  ${change.dir}   commit ${change.head}
+  git diff ${change.reviewBase} ${change.head}   (${change.size})
+${MAY_EDIT}
 
 FINDINGS
 
@@ -269,6 +316,14 @@ JSON
 Afterwards reply with the single line that command gives you.`;
 
 // Lead
+
+/** What to do about a base branch whose checks fail without any change from this run. */
+export const repairBase = (config, { log }, end) => `The command is: ${config.check}
+
+${end}
+
+Full log: ${log}
+Correct the command (${tl('config check "..."')}) or the preparation (${tl('config setup "..."')}), repair this machine, or plan a change that repairs the branch. Then run ${tl("go")} to check again.`;
 
 export const PLAN_FORM = `{
   "goal": "one sentence the owner will recognize",

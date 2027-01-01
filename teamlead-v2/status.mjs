@@ -1,5 +1,11 @@
 // What each change is doing and what happens next, in plain words. Pure functions over a run.
 
+/** Moves a change to a state and remembers when. */
+export function to(change, state, event = state) {
+  change.state = state;
+  change.log.push([new Date().toISOString(), event]);
+}
+
 export const INACTIVE = ["landed", "dropped"];
 export const inProgress = (change) => ["launched", "building", "review", "judge", "fix"].includes(change.state);
 export const openFindings = (change) => change.findings.filter((finding) => finding.status === "open");
@@ -63,8 +69,15 @@ export const age = (at) => {
   return value < 1 ? "just now" : value < 120 ? `${value} min ago` : `${Math.round(value / 60)} h ago`;
 };
 
-/** When a change first or last reached an event. */
+/** When a change first reached an event. */
 export const reached = (change, event) => change.log.find(([, name]) => name === event)?.[0];
+
+/** The last time anyone working on a change ran a command. */
+export const lastSign = (change) =>
+  [change.seenAt, change.judge?.startedAt, ...change.reviewers.map((entry) => entry.startedAt), change.log.at(-1)[0]]
+    .filter(Boolean)
+    .sort()
+    .at(-1);
 
 /** Minutes a change spent in each kind of work, from its event log. */
 export function timing(change) {
@@ -81,7 +94,7 @@ export function timing(change) {
 
 export function summary(run) {
   const rows = run.changes.map((change) => {
-    const active = inProgress(change) && change.seenAt ? ` (last active ${age(change.seenAt)})` : "";
+    const active = inProgress(change) && change.thread ? ` (last active ${age(lastSign(change))})` : "";
     return `- ${change.id}: ${change.label}. ${change.next}${active}`.replace(/[. ]+$/, "");
   });
   return [`${run.goal} (${run.id}): ${run.label.toLowerCase()}`, ...rows].join("\n");

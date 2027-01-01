@@ -7,7 +7,8 @@ const HELP = `Lead
   tl plan <<'JSON'            propose changes, or add some to a run in progress
   tl approve "their words"    the owner's OK to a plan, or to continue a stopped run
   tl go                       run on every wake: lands what passed, launches what is next
-  tl retry ID "direction"     new direction for a change   [--fresh] [--with "provider model effort"]
+  tl retry ID "direction"     new direction for a change, or without text wake its worker
+                              [--fresh] another worker   [--with "provider model effort"] another model
   tl drop ID "why"            give a change up
   tl waive ID "their words"   the owner accepts its open findings
   tl stop "why"               stop everything until the owner continues it
@@ -91,9 +92,9 @@ async function main([...args]) {
     case "config":
       return (await lead()).config(first, more.length ? words : undefined, flags);
     case "start":
-      return (await worker()).start(first);
+      return (await worker()).start(first, more[0]);
     case "finish":
-      return (await worker()).finish(first, flags);
+      return (await worker()).finish(first, more[0], flags);
     case "ask":
       return (await worker()).ask(first, words);
     case "review":

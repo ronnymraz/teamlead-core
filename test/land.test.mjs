@@ -98,7 +98,7 @@ describe("landing", { concurrency: 6 }, () => {
       calls(out).map((call) => call.tool),
       ["link_pull_request", "watch_pull_request"],
     );
-    const [merge] = calls(out.replace(/.*After their yes: /g, ""), "pull_request_merge");
+    const [merge] = calls(out.replace(/.*After their yes: (.*) and then run go\./, "$1"), "pull_request_merge");
     const [pull] = w.github().pulls;
     assert.equal(merge.input.expectedHeadSha, w.gitIn(`${w.env.FAKE_GITHUB}/acme/app.git`, "rev-parse", pull.head));
     assert.equal(pull.state, "OPEN");
@@ -169,6 +169,55 @@ describe("landing", { concurrency: 6 }, () => {
     const out = await w.lead.tl(["drop", "a", "the owner does not want it"]);
     assert.match(out, /Dropped a/);
     assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("dropping the only change of an open pull request closes it and ends the run", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    await w.lead.tl(["drop", "a", "changed my mind"]);
+    assert.match(await w.lead.tl("go"), /FINISHED[\s\S]*Closed .*pull\/1/);
+    assert.equal(w.github().pulls[0].state, "CLOSED");
+  });
+
+  test("a version merged while it is being changed again does not swallow the newer work", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "first\n" });
+    await w.lead.tl("go");
+    const head = w.change("a").head;
+    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Say second."]), "t3_thread_send")[0]);
+    await w.lead.exec("gh", ["pr", "merge", PR, "--repo", "acme/app", "--merge", "--match-head-commit", head]);
+    assert.match(await w.lead.tl("go"), /a: Fixing/);
+    commit(workers.a, { "a.txt": "second\n" });
+    await submit(await workers.a.send(calls(await workers.a.tl("finish"), "t3_thread_send")[0]), approval());
+    await workers.a.tl("finish");
+    assert.match(await w.lead.tl("go"), /pull\/2/);
+    await w.lead.exec("gh", [
+      "pr",
+      "merge",
+      PR.replace("1", "2"),
+      "--repo",
+      "acme/app",
+      "--merge",
+      "--match-head-commit",
+      w.run().landings[1].commit,
+    ]);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "second");
+  });
+
+  test("a change that came back has to contain what it lands with", async (t) => {
+    const w = world(t);
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "base.txt": "from a\n" });
+    await pass(workers.b, { "base.txt": "from b\n" });
+    await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+    assert.match(await workers.b.tl("finish"), /FIX {2}It conflicts with/, "nothing was done yet");
+    commit(workers.b, { "base.txt": "from b again\n" });
+    await workers.b.refuses("finish", /has to contain what it lands with\. Run "git merge \w+"/);
   });
 
   test("commits that someone else pushed to the landing branch are never overwritten", async (t) => {

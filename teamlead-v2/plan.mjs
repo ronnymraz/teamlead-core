@@ -1,6 +1,6 @@
 // Turns the lead's JSON into changes and picks who builds, reviews and judges each one.
 import fs from "node:fs";
-import { family, parseAgent } from "./config.mjs";
+import { family, host, parseAgent } from "./config.mjs";
 import { fail, mainCheckout, now } from "./store.mjs";
 
 const FIELDS = ["id", "title", "do", "accept", "files", "after", "risk", "build", "repo"];
@@ -122,7 +122,8 @@ export function assign(change, settings) {
   config --global reviewer "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high"
   config --global judge "antigravity gemini-4-neon high, claudeAgent claude-opus-5-6 high"
 List several in order of preference. Builder, reviewer and judge work best from three different makers.`);
-  change.builder = change.build && change.build !== "lead" ? parseAgent(change.build) : settings.builder[0];
+  if (change.build === "lead") change.builder = { provider: "lead", model: "the lead", family: host(), options: {} };
+  else change.builder = change.build ? parseAgent(change.build) : settings.builder[0];
   change.reviewers = [];
   if (settings.reviewer.length) {
     addReviewer(change, settings, "reviewer");

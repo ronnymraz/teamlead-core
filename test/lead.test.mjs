@@ -2,10 +2,23 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { approval, begin, block, calls, change, commit, launchAll, pass, submit, world } from "./world.mjs";
+import {
+  approval,
+  begin,
+  block,
+  calls,
+  change,
+  commit,
+  jobs,
+  launchAll,
+  pass,
+  submit,
+  until,
+  world,
+} from "./world.mjs";
 
 const ids = (out) =>
-  calls(out, "delegate_task").map((call) => call.input.clientRequestId.split("/").slice(1).join("/"));
+  calls(out, "delegate_task").map((call) => call.input.clientRequestId.split(".").slice(1).join("."));
 /** Edits the stored run the way passing time would. */
 function edit(w, fn) {
   const run = w.run();
@@ -54,20 +67,20 @@ describe("leading a run", { concurrency: 6 }, () => {
     });
     assert.match(again, /Better idea/);
     assert.match(again, /For you: c and d both list/);
-    assert.deepEqual(ids(await w.lead.tl(["approve", "ok"])), ["b/build-1", "c/build-1", "d/build-1"]);
+    assert.deepEqual(ids(await w.lead.tl(["approve", "ok"])), ["b.build.1", "c.build.1", "d.build.1"]);
     assert.equal(w.run().approvals[0].words, "ok");
   });
 
   test("changes can be added to a run, and ones that have not started can be replaced", async (t) => {
     const w = world(t, { settings: { parallel: "1" } });
     const { out, workers } = await begin(w, [change("a"), change("b")]);
-    assert.deepEqual(ids(out), ["a/build-1"], "one at a time");
+    assert.deepEqual(ids(out), ["a.build.1"], "one at a time");
     await w.lead.refuses("plan", /a is already in progress/, { changes: [change("a")] });
     const added = await w.lead.tl("plan", { changes: [change("b", { title: "Better b" }), change("c")] });
     assert.match(added, /\| b \| Better b/);
     assert.doesNotMatch(added, /\| a \|/);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.deepEqual(ids(await w.lead.tl("go")), ["b/build-1"]);
+    assert.deepEqual(ids(await w.lead.tl("go")), ["b.build.1"]);
     assert.equal(w.change("b").title, "Better b");
   });
 
@@ -77,29 +90,32 @@ describe("leading a run", { concurrency: 6 }, () => {
       await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] }),
       /approves plans automatically/,
     );
-    assert.deepEqual(ids(await w.lead.tl("go")), ["a/build-1"]);
+    assert.deepEqual(ids(await w.lead.tl("go")), ["a.build.1"]);
   });
 
   test("a launch is offered once, and again when no worker shows up", async (t) => {
     const w = world(t);
     const { out } = await begin(w, [change("a")]).catch(() => assert.fail());
     const run = w.run();
-    assert.deepEqual(ids(out), ["a/build-1"]);
+    assert.deepEqual(ids(out), ["a.build.1"]);
     edit(w, (fresh) =>
       Object.assign(fresh.changes[0], { state: "launched", thread: null, offeredAt: run.changes[0].offeredAt }),
     );
     assert.deepEqual(ids(await w.lead.tl("go")), []);
     edit(w, (fresh) => (fresh.changes[0].offeredAt = earlier(5)));
     const again = await w.lead.tl("go");
-    assert.deepEqual(ids(again), ["a/build-1"], "the same request id, so T3 does not start a second one");
+    assert.deepEqual(ids(again), ["a.build.1"], "the same request id, so T3 does not start a second one");
     assert.match(again, /no worker has started/);
   });
 
   test("a worker that went quiet is pointed out", async (t) => {
     const w = world(t);
     await begin(w, [change("a")]);
-    edit(w, (run) => (run.changes[0].seenAt = earlier(45)));
-    assert.match(await w.lead.tl("go"), /No command from a for over 30 minutes/);
+    edit(w, ({ changes: [only] }) => {
+      only.seenAt = earlier(45);
+      only.log = only.log.map(([, event]) => [earlier(45), event]);
+    });
+    assert.match(await w.lead.tl("go"), /Nothing was heard from a for a while/);
   });
 
   test("dropping a change ends its worker and frees what waited for it", async (t) => {
@@ -116,7 +132,23 @@ describe("leading a run", { concurrency: 6 }, () => {
       .catch(async () =>
         assert.match(await workers.a.tl(["finish", w.run().id + "/a"]), /The lead has a now \(not needed\)/),
       );
-    assert.deepEqual(ids(await w.lead.tl("go")), ["b/build-1"]);
+    assert.deepEqual(ids(await w.lead.tl("go")), ["b.build.1"]);
+  });
+
+  test("a dropped change can be planned again and starts from nothing", async (t) => {
+    const w = world(t);
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    commit(workers.a, { "a.txt": "wrong\n" });
+    await w.lead.tl(["drop", "a", "wrong idea"]);
+    await w.lead.tl("plan", { changes: [change("a", { title: "Another a" })] });
+    const out = await w.lead.tl("go");
+    assert.deepEqual(ids(out), ["a.build.2"]);
+    const { a } = await launchAll(w.lead, out);
+    await workers.a.refuses(["finish", a.first[1]], /Another worker has a/);
+    assert.equal(fs.existsSync(join(a.cwd, "a.txt")), false);
+    await pass(a, { "a.txt": "right\n" });
+    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    assert.equal(w.landed("a.txt"), "right");
   });
 
   test("a stopped run starts nothing until the owner continues it", async (t) => {
@@ -145,7 +177,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     const next = w.agent("lead-two", w.root);
     await next.refuses("go", /led from another T3 thread[\s\S]*take/);
     const out = await next.tl("take");
-    assert.deepEqual(ids(out), ["a/build-2", "b/build-2"]);
+    assert.deepEqual(ids(out), ["a.build.2", "b.build.2"]);
     await workers.a.refuses(["finish", w.run().id + "/a"], /Another worker has a/);
     await old.refuses(["verdict", w.run().id + "/b"], /not yours/, approval());
     const again = await launchAll(next, out);
@@ -155,6 +187,18 @@ describe("leading a run", { concurrency: 6 }, () => {
     await pass(again.b, { "b.txt": "b2\n" });
     await w.lead.refuses("go", /led from another T3 thread/);
     assert.match(await next.tl("go"), /FINISHED/);
+  });
+
+  test("taking a run over replaces launches that nobody had answered", async (t) => {
+    const w = world(t);
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    const [old] = calls(await w.lead.tl(["approve", "ok"]), "delegate_task");
+    const next = w.agent("lead-two", w.root);
+    const [fresh] = calls(await next.tl("take"), "delegate_task");
+    await assert.rejects(w.lead.launch(old), /Another worker has a/);
+    const worker = await next.launch(fresh);
+    await pass(worker, { "a.txt": "a\n" });
+    assert.match(await next.tl("take"), /You already lead/);
   });
 
   test("a new worker on another model continues, and its new reviewer confirms what was open", async (t) => {
@@ -188,13 +232,26 @@ describe("leading a run", { concurrency: 6 }, () => {
   });
 
   test("nothing is built on a base branch that already fails its checks", async (t) => {
+    const w = world(t, { files: { "check.sh": 'test -e "$TEAMLEAD_MAIN/../database"\n' } });
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    await until("the base branch is checked", () => jobs(w).some((job) => job.failures === 2));
+    const out = await w.lead.tl(["approve", "ok"]);
+    assert.match(out, /checks already fail on main[\s\S]*repair this machine/);
+    assert.deepEqual(ids(out), []);
+    assert.match(await w.lead.tl("go"), /checks already fail on main/, "asking again checks again");
+    fs.writeFileSync(join(w.dir, "database"), "");
+    assert.deepEqual(ids(await w.lead.tl("go")), ["a.build.1"]);
+  });
+
+  test("a change that repairs the base branch can start on it", async (t) => {
     const w = world(t, { files: { broken: "" } });
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
-    await new Promise((done) => setTimeout(done, 2500)); // The base branch is checked in the background.
-    const out = await w.lead.tl(["approve", "ok"]);
-    assert.match(out, /checks already fail on main/);
-    assert.deepEqual(ids(out), []);
-    assert.deepEqual(ids(await w.lead.tl("go --anyway")), ["a/build-1"], "the change that repairs it can start");
+    await until("the base branch is checked", () => jobs(w).some((job) => job.failures === 2));
+    assert.deepEqual(ids(await w.lead.tl(["approve", "ok"])), []);
+    const { a } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
+    w.gitIn(a.cwd, "rm", "-q", "broken");
+    await pass(a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
   });
 
   test("a run can include a change in another repository", async (t) => {
@@ -219,7 +276,9 @@ describe("leading a run", { concurrency: 6 }, () => {
       .split(" ");
     const [call] = calls(await b.tl(finish), "delegate_task");
     const reviewer = await b.launch(call);
+    w.write({ "probe.txt": "x\n" }, b.dir);
     await submit(reviewer, approval());
+    assert.equal(w.gitIn(b.dir, "status", "--porcelain"), "", "what the reviewer left behind is removed");
     await b.tl(finish);
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(w.gitIn(other, "show", "main:b.txt"), "b");

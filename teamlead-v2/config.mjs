@@ -203,7 +203,14 @@ const FAMILIES = [
   ["xai", /grok/i],
 ];
 /** Who made the model. One provider can offer models from several makers. */
-export const family = (agent) => FAMILIES.find(([, pattern]) => pattern.test(agent.model))?.[0] ?? agent.provider;
+export const family = (agent) =>
+  agent.family ?? FAMILIES.find(([, pattern]) => pattern.test(agent.model))?.[0] ?? agent.provider;
+
+/** Which maker's agent runs this command, when its shell tells. */
+export function host() {
+  const { CLAUDECODE, CODEX_THREAD_ID, ANTIGRAVITY_AGENT } = process.env;
+  return ANTIGRAVITY_AGENT ? "google" : CODEX_THREAD_ID ? "openai" : CLAUDECODE ? "anthropic" : null;
+}
 
 /** "gpt-6.3-astra high" */
 export function agentName(agent) {

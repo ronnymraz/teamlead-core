@@ -168,11 +168,25 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const [reviewer] = await hand(worker);
     w.write({ "a.txt": "probe\n", "probe.txt": "x\n" }, worker.dir);
     w.gitIn(worker.dir, "commit", "-qam", "Oops");
-    const refused = await reviewer.refuses(["verdict", reviewer.first[1]], /Reviewers do not commit/, approval());
-    reviewer.exec("sh", ["-c", refused.match(/Run: (git update-ref .*?) {2}and/)[1]]);
+    const refused = await reviewer.refuses(["verdict", reviewer.first[1]], /If you committed there/, approval());
+    reviewer.exec("sh", ["-c", refused.match(/git -C .* reset --hard \w+/)[0]]);
     await submit(reviewer, approval());
     assert.equal(w.gitIn(worker.dir, "rev-parse", "HEAD"), head);
     assert.equal(w.gitIn(worker.dir, "status", "--porcelain"), "");
+    assert.match(await worker.tl("finish"), /is done/);
+  });
+
+  test("a worker that commits during its review gets the new version reviewed, and nothing is lost", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const [reviewer] = await hand(worker);
+    const late = commit(worker, { "a.txt": "a2\n" }, "Late");
+    await reviewer.refuses(["verdict", reviewer.first[1]], /reply "branch moved"/, approval());
+    assert.match(await worker.tl("finish"), /The review began/);
+    const [next] = await hand(worker, "finish --new-reviewer");
+    assert.equal(w.change("a").head, late);
+    await submit(next, approval());
     assert.match(await worker.tl("finish"), /is done/);
   });
 
@@ -207,6 +221,42 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(worker.brief, /DIRECTION FROM THE LEAD \(newest last\)\n- Green\./);
     await pass(worker, { "a.txt": "green\n" });
     assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("an answer that needs no new commit lets the reviewed version through", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    await submit((await hand(worker))[0], approval());
+    await worker.tl(["ask", worker.first[1], "Is one line enough?"]);
+    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Yes, leave it."]), "t3_thread_send")[0]);
+    assert.match(worker.brief, /WHERE IT STANDS\nFIX {2}Direction from the lead: Yes, leave it\./);
+    assert.match(await worker.tl("finish"), /is done/);
+  });
+
+  test("a worker that ended too early is woken where it stopped", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    assert.match(await w.lead.tl("go"), /wake it: .* retry a/);
+    const [message] = calls(await w.lead.tl("retry a"), "t3_thread_send");
+    assert.match(message.input.message, /Your change is not done yet/);
+    await w.lead.send(message);
+    assert.equal(w.change("a").state, "building");
+    assert.deepEqual(w.change("a").directions, []);
+    await pass(worker, { "a.txt": "a\n" });
+  });
+
+  test("one silent reviewer of two is replaced without disturbing the other", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a", { risk: "high" })])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const [general, silent] = await hand(worker);
+    const [other] = await hand(worker, "finish " + worker.first[1] + " risk --new-reviewer");
+    assert.notEqual(other.thread, silent.thread);
+    await submit(general, approval());
+    await silent.refuses(["verdict", silent.first[1], "risk"], /not yours/, approval());
+    await submit(other, approval());
+    assert.match(await worker.tl("finish"), /is done/);
   });
 
   test("a silent reviewer is replaced by another one", async (t) => {
@@ -245,7 +295,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const again = calls(await worker.tl(["finish", ref]));
     assert.deepEqual(
       again.map((call) => [call.tool, call.input.clientRequestId]),
-      [["delegate_task", `${ref}/reviewer-1-2`]],
+      [["delegate_task", `${ref.replace("/", ".")}.reviewer.1.2`]],
     );
     const fresh = cursor("three", worker.dir);
     assert.match(await fresh.tl(["review", ref]), /Check only what is new[\s\S]*F1 {2}Wrong text/);

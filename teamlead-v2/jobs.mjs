@@ -16,22 +16,22 @@ const save = (job) => atomic(file(job.key), JSON.stringify(job, null, 1) + "\n")
 const deadline = Date.now() + Number(process.env.TEAMLEAD_WAIT || 90) * 1000;
 const running = (job) => job?.status === "running" && alive(job.pid, Date.parse(job.at));
 
+/** The same files, preparation and command give the same result, whichever commit or checkout holds them. */
+const checkKey = (dir, commit, { check, setup }) =>
+  hash(["check", treeOf(dir, commit), setup, check].join("\0")).slice(0, 32);
+
 /**
  * Checks one exact tree once. A pass is shared by everyone who needs that tree: worker, reviewer and landing.
  * A failure is reported to one caller and then runs again when asked for again.
  */
-export const checkTree = (dir, commit, settings, main, options) => {
-  const tree = treeOf(dir, commit);
-  const key = hash(["check", tree, settings.check].join("\0")).slice(0, 32);
-  return run(
-    { key, dir, command: settings.check, main, queued: true, slots: settings.slots, minutes: settings.minutes },
-    options,
-  );
-};
+export function checkTree(dir, commit, settings, main, options) {
+  const { check: command, slots, minutes } = settings;
+  return run({ key: checkKey(dir, commit, settings), dir, command, main, queued: true, slots, minutes }, options);
+}
 
 /** What is already known about a tree, without running anything: passed, failed, running or null. */
 export function knownCheck(dir, commit, settings) {
-  const job = load(hash(["check", treeOf(dir, commit), settings.check].join("\0")).slice(0, 32));
+  const job = load(checkKey(dir, commit, settings));
   return job?.status === "running" && !running(job) ? null : job;
 }
 
@@ -52,14 +52,17 @@ export async function prepare(dir, settings, main) {
 const MANIFEST =
   /^(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements.*\.txt|pyproject\.toml|uv\.lock|poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock)$/;
 
-/** Starts or joins a job and waits for a while. The returned status is passed, failed or running. */
-async function run(job, { retry } = {}) {
+/**
+ * Starts or joins a job and waits for a while. The returned status is passed, failed or running.
+ * A known failure runs again when `again` is set, or up to `retry` times, or else once it was reported.
+ */
+async function run(job, { retry, again } = {}) {
   await locked(join(jobs, ".lock"), () => {
     const seen = load(job.key);
-    const again = retry ? seen?.failures < retry : seen?.reported;
+    const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
     if (running(seen)) return;
     if (seen?.status === "passed" && !(job.always && seen.reported)) return;
-    if (seen?.status === "failed" && !again) return;
+    if (seen?.status === "failed" && !repeat) return;
     start(job, seen);
   });
   for (let announced = false; ; await sleep(200)) {
@@ -85,7 +88,7 @@ async function run(job, { retry } = {}) {
 function stopped(key) {
   const job = load(key);
   if (job.status !== "running" || running(job)) return job;
-  Object.assign(job, { status: "failed", exit: null, failures: job.failures + 1 });
+  Object.assign(job, { status: "failed", exit: null });
   fs.appendFileSync(job.log, "\nTeamLead: this process was stopped before it finished.\n");
   save(job);
   return job;

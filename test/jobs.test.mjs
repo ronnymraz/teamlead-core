@@ -2,17 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { begin, change, commit, world } from "./world.mjs";
+import { begin, change, commit, jobs, until, world } from "./world.mjs";
 
-const jobs = (w) =>
-  fs
-    .readdirSync(join(w.env.TEAMLEAD_CACHE, "jobs"))
-    .filter((name) => /^[0-9a-f]{32}\.json$/.test(name))
-    .map((name) => JSON.parse(fs.readFileSync(join(w.env.TEAMLEAD_CACHE, "jobs", name), "utf8")));
-const until = async (what, check) => {
-  for (let tries = 0; tries < 100; tries++, await new Promise((done) => setTimeout(done, 100))) if (check()) return;
-  assert.fail(`never happened: ${what}`);
-};
 const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : []);
 const alive = (pid) => {
   try {

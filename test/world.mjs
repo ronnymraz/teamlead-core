@@ -20,7 +20,7 @@ export class World {
     this.dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "teamlead-test-")));
     this.root = join(this.dir, "app");
     this.home = join(this.dir, "home");
-    this.threads = 0;
+    this.requests = new Map();
     fs.mkdirSync(this.root);
     fs.mkdirSync(this.home);
     this.env = {
@@ -164,8 +164,16 @@ export class Agent {
     assert.match(result.out, pattern);
     return result.out;
   }
+  /** T3 answers a repeated request id with what it already started, so one id must never mean two things. */
+  once({ input }) {
+    const { clientRequestId, ...rest } = input;
+    const before = this.world.requests.get(clientRequestId);
+    assert.ok(!before || before === JSON.stringify(rest), `request id ${clientRequestId} is used for two calls`);
+    this.world.requests.set(clientRequestId, JSON.stringify(rest));
+  }
   /** Does what T3 does with a delegate_task call, and returns the child after its first command. */
   async launch(call) {
+    this.once(call);
     const { task, isolation, clientRequestId, target } = call.input;
     const thread = `thread:delegated-task:${clientRequestId}`;
     let cwd = this.cwd;
@@ -192,6 +200,7 @@ export class Agent {
   }
   /** Delivers a t3_thread_send call and returns the child after it ran the command in the message. */
   async send(call, family = this) {
+    this.once(call);
     const child = family.children[call.input.threadId];
     assert.ok(child, `no child thread ${call.input.threadId}`);
     child.brief = await child.tl(command(call.input.message));
@@ -262,7 +271,7 @@ export async function launchAll(agent, out) {
   const workers = {};
   for (const call of calls(out, "delegate_task")) {
     const child = await agent.launch(call);
-    workers[child.first[child.first.length - 1].split("/").at(-1)] = child;
+    workers[child.first[child.first.indexOf("start") + 1].split("/").at(-1)] = child;
   }
   return workers;
 }
@@ -294,4 +303,17 @@ export async function pass(worker, files) {
 export async function submit(agent, answer) {
   const args = agent.first.map((word) => (word === "review" ? "verdict" : word === "judge" ? "ruling" : word));
   return agent.tl(args, answer);
+}
+
+/** The checks and preparations that TeamLead has run on this world's machine. */
+export function jobs(w) {
+  const dir = join(w.env.TEAMLEAD_CACHE, "jobs");
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /^[0-9a-f]{32}\.json$/.test(name)) : [];
+  return files.map((name) => JSON.parse(fs.readFileSync(join(dir, name), "utf8")));
+}
+
+/** Waits for something that happens in the background. */
+export async function until(what, check) {
+  for (let tries = 0; tries < 150; tries++, await new Promise((done) => setTimeout(done, 100))) if (check()) return;
+  assert.fail(`never happened: ${what}`);
 }
