@@ -286,7 +286,8 @@ async function launch(root, id, out, attempt) {
     .filter((change) => change.state === "planned" && !waitingOn(run, change).length)
     .slice(0, Math.max(0, room));
   const bases = new Map();
-  for (const repo of new Set(ready.map((change) => change.repo)))
+  // Also for work in progress, because the first check of a base branch can end after the launch.
+  for (const repo of new Set([...ready, ...run.changes.filter(inProgress)].map((change) => change.repo)))
     bases.set(repo, await attempt(() => startingPoint(root, id, repo, out)));
   for (const change of ready) {
     let base = bases.get(change.repo);

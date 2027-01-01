@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { family, host, settings } from "./config.mjs";
 import { contains, dirty, git, head, merge, resetTo, short, tryGit } from "./git.mjs";
-import { checkTree, duration, knownCheck, prepare, stopJobs, tail } from "./jobs.mjs";
+import { checkTree, duration, knownCheck, prepare, tail } from "./jobs.mjs";
 import { addReviewer, nextAgent, riskyPaths } from "./plan.mjs";
 import { CACHE, fail, loadRun, mainCheckout, now, openRuns, update } from "./store.mjs";
 import { INACTIVE, openFindings, to } from "./status.mjs";
@@ -198,23 +198,27 @@ async function submit(found) {
 }
 
 /** Runs the project's checks on a commit. Returns their log, or what to say while they run. */
-async function runChecks({ change }, config, commit) {
+async function runChecks({ run, change }, config, commit) {
   const { dir } = change;
   const ready = await prepare(dir, config, change.repo);
   if (ready?.status === "running") return { wait: "The checkout is still being prepared. Run the same command again." };
   if (ready?.status === "failed")
     fail(`Preparing the checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
-  // Checks of an older commit would run on these files, and get in the way of the new ones.
-  if (knownCheck(dir, commit, config)?.status !== "running") await stopJobs(dir);
   const job = await checkTree(dir, commit, config, change.repo);
   if (job.status === "running") {
     const usual = job.usual ? ` (usually about ${duration(job.usual)})` : "";
     return { wait: `The checks are still running${usual}. Run the same command again.` };
   }
-  if (job.status === "failed")
+  if (job.status === "failed") {
+    const older = knownCheck(change.repo, change.base, config);
+    const blame =
+      older?.status === "failed"
+        ? `The checks also fail on ${short(change.base)}, where this branch starts, without your change. Compare with ${older.log}. If it is the same failure and repairing it is not your task, leave it. Commit what you have and run ${text.tlFor(run, change, "ask", ' "the checks fail without my change"')}\n\nOtherwise: `
+        : "";
     fail(
-      `The checks failed (exit ${job.exit ?? "none, the process was stopped"}): ${config.check}\nFull log: ${job.log}\n\n${tail(job.log)}\n\nFix this, commit and run the same command again. Running it again without a change repeats the checks.`,
+      `The checks failed (exit ${job.exit ?? "none, the process was stopped"}): ${config.check}\nFull log: ${job.log}\n\n${tail(job.log)}\n\n${blame}Fix this, commit and run the same command again. Running it again without a change repeats the checks.`,
     );
+  }
   const left = dirty(dir);
   if (left.length)
     fail(
