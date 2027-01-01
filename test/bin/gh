@@ -27,9 +27,17 @@ const die = (text) => {
   process.exit(1);
 };
 if (option("--repo") && option("--repo") !== "acme/app") die(`unexpected repository ${option("--repo")}`);
-(state.log ??= []).push(args.slice(0, 2).join(" "));
-save();
 const [area, action] = args;
+(state.log ??= []).push(`${area} ${action}`);
+const broken = state.failOnce?.[`${area} ${action}`];
+if (broken) delete state.failOnce;
+// Checks that appear only after some looks at the pull request.
+if (state.late && area === "pr" && action === "view" && !state.late.looks--) {
+  state.checks = state.late.checks;
+  delete state.late;
+}
+save();
+if (broken) die(broken);
 const pull = state.pulls.find((entry) => entry.url === args[2]);
 
 function view(entry) {
@@ -51,8 +59,23 @@ function view(entry) {
   return { url: entry.url, state: entry.state, headRefOid: head, baseRefName: entry.base, mergeable, mergeStateStatus: status, mergeCommit: entry.merged ? { oid: entry.merged } : null, statusCheckRollup: state.checks ?? [] };
 }
 
+/** Copies the commits of a branch onto its base. Merges are left out, and with them what they resolved. */
+function rebase(base, head) {
+  const dir = fs.mkdtempSync(join(home, "rebase-"));
+  git("worktree", "add", "-q", "--detach", dir, head);
+  let copied = null;
+  try {
+    git("-C", dir, "rebase", "-q", "--no-ff", base);
+    copied = git("-C", dir, "rev-parse", "HEAD");
+  } catch {
+    // A conflict.
+  }
+  git("worktree", "remove", "--force", dir);
+  return copied ?? die("GraphQL: This branch can't be rebased (mergePullRequest)");
+}
+
 if (area === "repo") {
-  console.log(JSON.stringify({ mergeCommitAllowed: !state.squash, squashMergeAllowed: true, rebaseMergeAllowed: true }));
+  console.log(JSON.stringify({ mergeCommitAllowed: !state.squash && !state.rebase, squashMergeAllowed: !state.rebase, rebaseMergeAllowed: true }));
 } else if (action === "list") {
   console.log(JSON.stringify(state.pulls.filter((entry) => entry.head === option("--head") && entry.state === "OPEN").map(({ url }) => ({ url }))));
 } else if (action === "create") {
@@ -81,7 +104,9 @@ if (area === "repo") {
   const base = ref(pull.base);
   const tree = git("merge-tree", "--write-tree", base, now.headRefOid).split("\n")[0];
   const parents = args.includes("--squash") ? ["-p", base] : ["-p", base, "-p", now.headRefOid];
-  pull.merged = git("commit-tree", tree, ...parents, "-m", `Merge ${pull.title}`);
+  pull.merged = args.includes("--rebase")
+    ? rebase(base, now.headRefOid)
+    : git("commit-tree", tree, ...parents, "-m", `Merge ${pull.title}`);
   git("update-ref", `refs/heads/${pull.base}`, pull.merged, base);
   Object.assign(pull, { state: "MERGED", headOid: now.headRefOid });
   save();

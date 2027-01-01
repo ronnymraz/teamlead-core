@@ -1,4 +1,5 @@
 // What each change is doing and what happens next, in plain words. Pure functions over a run.
+import { isDeepStrictEqual } from "node:util";
 
 /** Moves a change to a state and remembers when. */
 export function to(change, state, event = state) {
@@ -7,13 +8,16 @@ export function to(change, state, event = state) {
 }
 
 export const INACTIVE = ["landed", "dropped"];
-/** Whether a run may start and land things: the owner agreed to it as it stands now, and has not stopped it. */
-export const going = (run) => run.phase === "active" && !run.asks;
-/** The changes that the owner has not agreed to yet. */
+/** Whether the owner agreed to where and how the changes of a repository land. */
+export const agreed = (run, repo) => isDeepStrictEqual(run.places[repo], run.agreed[repo]);
+/** Why a change has to wait for the owner's OK, or null. Everything else goes on meanwhile. */
+export const question = (run, change) => {
+  if (change.asks) return "high risk that was not in the approved plan";
+  return agreed(run, change.repo) ? null : "the way or place of landing was not in the approved plan";
+};
+/** The changes that the owner has not agreed to yet. In a draft that is all of them. */
 export const unapproved = (run) =>
-  run.changes.filter(
-    (change) => !INACTIVE.includes(change.state) && (run.phase === "draft" || run.asks || change.asks),
-  );
+  run.changes.filter((change) => !INACTIVE.includes(change.state) && question(run, change));
 export const inProgress = (change) => ["launched", "building", "review", "judge", "fix"].includes(change.state);
 export const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
 export const openFindings = (change) => change.findings.filter((finding) => finding.status === "open");
@@ -21,6 +25,9 @@ export const waitingOn = (run, change) =>
   change.after.filter((id) => !["passed", ...INACTIVE].includes(run.changes.find((other) => other.id === id).state));
 export const landingOf = (run, change) =>
   run.landings.find((landing) => landing.state === "open" && landing.members.some((member) => member.id === change.id));
+
+/** The landings of a repository whose content is on the base branch, but not their commits. */
+export const squashes = (run, repo) => run.landings.filter((landing) => landing.repo === repo && landing.squashed);
 
 export const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const LANDING = {
@@ -37,7 +44,7 @@ function view(run, change) {
     case "planned": {
       const waiting = waitingOn(run, change);
       if (run.phase === "draft") return ["Planned", "Starts after the plan is approved"];
-      if (change.asks) return ["Waiting for you", "Starts after your OK, because it was not in the approved plan"];
+      if (question(run, change)) return ["Waiting for you", `Starts after your OK: ${question(run, change)}`];
       return waiting.length
         ? ["Waiting", `Starts after ${waiting.join(", ")}`]
         : ["Waiting", change.held ?? "Starts when there is room"];
@@ -57,6 +64,7 @@ function view(run, change) {
     case "fix":
       return ["Fixing", change.task ? brief(change.task) : plural(open, "finding") + " to fix"];
     case "passed": {
+      if (question(run, change)) return ["Waiting for you", `Lands after your OK: ${question(run, change)}`];
       const { status, pr } = landingOf(run, change) ?? {};
       if (status === "blocked" && !pr) return ["Needs the lead", "It cannot land yet"];
       return LANDING[status] ?? ["Ready", "Lands next"];
@@ -75,9 +83,10 @@ const brief = (text) => (text.length > 160 || text.includes("\n") ? text.split("
 
 const phases = { draft: "Waiting for your approval", active: "Working", stopped: "Stopped", done: "Finished" };
 
-/** Stores the computed labels with the run, so the dashboard shows exactly what the lead sees. */
+/** Stores what follows from the rest with the run, so the dashboard shows exactly what the lead sees. */
 export function describe(run) {
-  run.label = phases[run.asks && run.phase === "active" ? "draft" : run.phase];
+  run.label = phases[run.phase];
+  run.asks = run.phase !== "draft" && unapproved(run).length > 0;
   for (const change of run.changes) [change.label, change.next] = view(run, change);
 }
 

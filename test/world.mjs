@@ -111,9 +111,9 @@ export class World {
     this.gitIn(dir, "push", "-q", "origin", "main");
   }
   /** Merges a pull request the way the owner would, with the commit that TeamLead named. */
-  mergePull(number, head = this.run().landings[number - 1].commit) {
+  mergePull(number, head = this.run().landings[number - 1].commit, how = "--merge") {
     const url = `https://github.com/acme/app/pull/${number}`;
-    this.lead.exec("gh", ["pr", "merge", url, "--repo", "acme/app", "--merge", "--match-head-commit", head]);
+    this.lead.exec("gh", ["pr", "merge", url, "--repo", "acme/app", how, "--match-head-commit", head]);
   }
   /** What GitHub's stand-in knows, and a way to change it. */
   github(edit) {
@@ -337,6 +337,10 @@ export async function submit(agent, answer) {
   const args = agent.first.map((word) => (word === "review" ? "verdict" : word === "judge" ? "ruling" : word));
   return agent.tl(args, answer);
 }
+
+/** Gives direction to the worker that has a change. */
+export const direct = async (w, ...args) =>
+  w.lead.send(calls(await w.lead.tl(["retry", ...args]), "t3_thread_send")[0]);
 
 /** A judge's ruling that these findings have to be fixed. */
 export const fixAll = (...ids) => ({

@@ -70,6 +70,7 @@ export function parsePlan(text, run, root) {
     findings: [],
     notes: [],
     directions: [],
+    told: 0, // How many of them its worker has been given to do.
     log: [[now(), "planned"]],
   }));
   return { goal, land: input.land, changes };
@@ -143,6 +144,7 @@ List several in order of preference. Builder, reviewer and judge work best from 
     if (change.risk === "high") addReviewer(change, settings, "risk");
     change.judge = settings.judge.length ? { agent: judgeOf(change, settings, [change.reviewers[0]]), tries: 1 } : null;
   }
+  if (change.stage === "judge") change.stage = "review"; // New reviewers read the whole change.
 }
 
 /** Who would review a change besides those who already do. */

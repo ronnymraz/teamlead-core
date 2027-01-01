@@ -11,6 +11,7 @@ import {
   change,
   checking,
   commit,
+  direct,
   finding,
   fixAll,
   free,
@@ -236,7 +237,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     }
     assert.match(await worker.tl("finish"), /The lead has a now/);
     const out = await w.lead.tl("go");
-    assert.match(out, /a: 2 rounds of fixes did not close F1 \(Wrong text\)/);
+    assert.match(out, /a: After 2 rounds of fixes this is open: F1 \(Wrong text\)\. The approach may be wrong/);
     assert.match(out, /waive a/);
     const last = await w.lead.tl(["waive", "a", "ship it"]);
     assert.match(last, /FINISHED[\s\S]*Shipped with the owner's OK\n- a F1: Wrong text .*ship it/);
@@ -381,15 +382,12 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const w = world(t);
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
-    const [reviewer] = await hand(worker); // Reads the first version for a while.
-    const [message] = calls(await w.lead.tl(["retry", "a", "Also write c.txt."]), "t3_thread_send");
-    await w.lead.send(message);
-    const second = commit(worker, { "c.txt": "never reviewed\n" });
-    const [again] = calls(await worker.tl("finish")); // The reviewer is about to answer and has not read it.
-    assert.equal(again.tool, "t3_thread_send");
-    const answer = await reviewer.try(["verdict", reviewer.first[1]], approval());
-    assert.notEqual(w.change("a").state, "passed", `${second} passed on a review of the version before it`);
-    assert.ok(!answer.ok);
+    const [reviewer] = await hand(worker);
+    await submit(reviewer, approval());
+    await direct(w, "a", "Also write c.txt.");
+    commit(worker, { "c.txt": "never reviewed\n" });
+    const [again] = calls(await worker.tl("finish"), "t3_thread_send");
+    await reviewer.refuses(["verdict", reviewer.first[1]], /newer version than the one you looked at/, approval());
     await worker.send(again);
     await submit(reviewer, approval());
     assert.match(await worker.tl("finish"), /is done/);
@@ -440,15 +438,20 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(await worker.tl("finish"), /is done/);
   });
 
-  test("new direction while a judge works does not leave the next judgment with the old judge", async (t) => {
+  test("new direction while a judge works waits for the ruling, and the next judgment goes to a new judge", async (t) => {
     const w = world(t);
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
     const [reviewer] = await hand(worker);
     await submit(reviewer, block());
     const [judge] = await hand(worker);
-    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Use capitals."]), "t3_thread_send")[0]);
-    await judge.refuses(["ruling", judge.first[1]], /not yours/, fixAll("F1")); // It ends here.
+    w.write({ "a.txt": "a probe of the judge\n" }, worker.dir);
+    const told = await w.lead.tl(["retry", "a", "Use capitals."]);
+    assert.match(told, /^The worker of a gets this when the review that is under way has ended\./);
+    assert.deepEqual(calls(told), [], "two agents in one checkout undo each other's edits");
+    await submit(judge, fixAll("F1"));
+    assert.match(await worker.tl("finish"), /FIX {2}Direction from the lead: Use capitals\.[\s\S]*FIX THESE FINDINGS/);
+    assert.equal(w.gitIn(worker.dir, "status", "--porcelain"), "");
     commit(worker, { "a.txt": "A\n" });
     await hand(worker);
     await submit(reviewer, block({ id: "F1", observed: "still bad" }));
@@ -517,8 +520,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await submit((await hand(worker))[0], block());
     await submit((await hand(worker))[0], fixAll("F1"));
     const { a: next } = await launchAll(w.lead, await w.lead.tl(["retry", "a", "--fresh", "Try another way."]));
-    assert.match(next.brief, /F1 {2}Wrong text/);
-    assert.match(await next.tl("finish"), /F1 {2}Wrong text/, "the rejected version is not reviewed again");
+    assert.match(next.brief, /FIX THESE FINDINGS\n\nF1 {2}Wrong text/);
   });
 
   test("two reviewers of a change in another repository do not share a folder", async (t) => {
@@ -723,8 +725,8 @@ describe("the way of one change", { concurrency: 6 }, () => {
     commit(worker, { "a.txt": "bad\n" });
     const [reviewer] = await hand(worker);
     await submit(reviewer, block());
-    await hand(worker);
-    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Use capitals."]), "t3_thread_send")[0]);
+    await worker.tl("finish"); // Names the judge, who has not begun yet.
+    await direct(w, "a", "Use capitals.");
     assert.match(worker.brief, /FIX {2}Direction from the lead: Use capitals\./);
     assert.doesNotMatch(worker.brief, /FIX THESE FINDINGS/);
     assert.match(worker.brief, /F1 {2}Wrong text/, "it knows what may come back");
@@ -852,4 +854,116 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await submit(last, approval());
     assert.equal(w.change("a").findings[0].status, "fixed");
   });
+
+  test("direction that arrives after the approval is carried out before the change lands", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    await submit((await hand(worker))[0], approval());
+    await w.lead.tl(["retry", "a", "Also write b.txt."]);
+    // T3 wakes the worker because its reviewer has ended, before the message reaches it.
+    assert.match(await worker.tl("finish"), /FIX {2}Direction from the lead: Also write b\.txt\./);
+    await pass(worker, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.landed("b.txt"), "b");
+  });
+
+  test("direction during a review waits until it has ended, and then it is what the worker does", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const [reviewer] = await hand(worker);
+    w.write({ "a.txt": "a probe of the reviewer\n" }, worker.dir);
+    const told = await w.lead.tl(["retry", "a", "Also write b.txt."]);
+    assert.match(told, /^The worker of a gets this when the review that is under way has ended\./);
+    assert.deepEqual(calls(told), [], "two agents in one checkout undo each other's edits");
+    assert.match(await worker.tl("finish"), /The review began/);
+    await submit(reviewer, approval());
+    assert.match(await worker.tl("finish"), /FIX {2}Direction from the lead: Also write b\.txt\./);
+    assert.equal(w.gitIn(worker.dir, "status", "--porcelain"), "", "nothing of the reviewer is left");
+    await pass(worker, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.landed("b.txt"), "b");
+  });
+
+  test("direction that waited for a reviewer or judge who never answered comes before a replacement", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const ends = async (words) => {
+      await w.lead.tl(["retry", "a", words]);
+      const out = await worker.tl("finish --new-reviewer");
+      assert.match(out, new RegExp(`FIX {2}Direction from the lead: ${words}`));
+      assert.deepEqual(calls(out), [], "nobody looks at a version that changes anyway");
+    };
+    await hand(worker);
+    await ends("Also write b");
+    commit(worker, { "b.txt": "b\n" });
+    await submit((await hand(worker))[0], block());
+    await hand(worker);
+    await ends("Also write c");
+  });
+
+  test("a branch that a dead reviewer set back is not taken for a new version", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    const first = commit(worker, { "a.txt": "a\n" });
+    await submit((await hand(worker))[0], approval());
+    await direct(w, "a", "Also write b.txt.");
+    const second = commit(worker, { "b.txt": "b\n" });
+    await hand(worker);
+    w.gitIn(worker.dir, "reset", "-q", "--hard", first); // To compare the two. Then its session dies.
+    const [next] = await hand(worker, "finish --new-reviewer");
+    assert.equal(w.change("a").head, second);
+    assert.equal(w.gitIn(worker.dir, "rev-parse", "HEAD"), second, "it looks at what was submitted");
+    await submit(next, approval());
+    assert.match(await worker.tl("finish"), /is done/);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.landed("b.txt"), "b");
+  });
+
+  test("whoever reviews a new version sees the request and everything the lead asked for since", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    await submit((await hand(worker))[0], approval());
+    await direct(w, "a", "Also write b.txt.");
+    await direct(w, "a", "And write c.txt.");
+    commit(worker, { "c.txt": "c\n" });
+    const asked =
+      /WHAT WAS ASKED\nCreate the file a\.txt[\s\S]*DONE WHEN\n- a\.txt exists[\s\S]*- Also write b\.txt\.\n- And write c\.txt\./;
+    const [same] = await hand(worker);
+    assert.match(same.brief, asked);
+    const [other] = await hand(worker, "finish --new-reviewer");
+    assert.match(other.brief, asked);
+  });
+
+  for (const judge of [true, false])
+    test(`a confirmed finding that is not real ends without a made-up change${judge ? "" : ", also in a project without a judge"}`, async (t) => {
+      const w = world(t, { settings: judge ? {} : { judge: "none" } });
+      const { a: worker } = (await begin(w, [change("a")])).workers;
+      commit(worker, { "a.txt": "a\n" });
+      await submit((await hand(worker))[0], block());
+      if (judge) await submit((await hand(worker))[0], fixAll("F1"));
+      assert.match(
+        await worker.tl("finish"),
+        /FIX THESE FINDINGS[\s\S]*If you cannot, change nothing for it and use "ask"/,
+      );
+      await worker.tl(["ask", worker.first[1], "F1 does not happen. What now?"]);
+      await direct(w, "a", "I do not see F1 either.");
+      const [again] = await hand(worker);
+      assert.match(again.brief, /F1 {2}Wrong text/);
+      assert.match(again.brief, /- I do not see F1 either\./);
+      if (judge) await submit(again, { rulings: [{ id: "F1", decision: "dismiss", reason: "it does not happen" }] });
+      else {
+        assert.match(
+          again.brief,
+          /no new commit\nWhy it comes back: Direction from the lead: I do not see F1 either\./,
+        );
+        await submit(again, approval());
+      }
+      assert.equal(w.change("a").findings[0].status, "dismissed");
+      assert.match(await worker.tl("finish"), /is done/);
+      assert.match(await w.lead.tl("go"), /FINISHED/);
+    });
 });

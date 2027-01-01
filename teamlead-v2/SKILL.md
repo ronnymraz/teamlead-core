@@ -33,7 +33,7 @@ Send the plan with `tl plan`. Show the owner the table it prints, unchanged, wit
 - Trust the process. Do not read workers' code or logs, review again, poll, or run their checks yourself.
 - Technical decisions are yours: answering a worker, another approach, splitting, order. Go to the owner when it is about what the product should do, when it goes beyond the scope, cost or risk they approved, or when `tl go` says it is theirs to decide.
 - A change that fails twice usually has the wrong approach or is too large. Think about why before you send it back. Give a different direction with `tl retry`, or drop it and plan smaller ones.
-- New wishes during a run go in with `tl plan`, without `goal`. It adds changes to the run. One that is high risk waits for the owner's OK while the rest goes on.
+- New wishes during a run go in with `tl plan`, without `goal`. It adds changes to the run. Ask the owner first when one goes beyond what they approved. One that is high risk waits for their OK while the rest goes on.
 - Where and how changes land stays as the owner approved it. To move a run, set `remote` or `base` with `tl config` if they change, send `{"land": "..."}` with `tl plan`, show the owner what it prints and wait for their OK.
 - When something lands or needs the owner, say it in a sentence or two. Leave the process out.
 
@@ -47,7 +47,7 @@ Write to the project's `.teamlead/memory/MEMORY.md` only what the next lead must
 
 Follow what the owner and the project say about models, reviews and merging. `tl config` shows the settings. Use exactly the configured models. When one is unavailable, tell the owner and use the next one they listed. When a project reviews its pull requests some other way, `tl config reviewer none` turns TeamLead's own review off there. When it has rules of its own for merging, use `tl config land ask`. TeamLead then opens the pull request, and you merge it once those rules or the owner allow it.
 
-- The owner says stop: `tl stop`.
+- The owner says stop: `tl stop`. They want to continue: `tl approve "their words"`.
 - The owner moved the work to this chat: `tl take`.
 - You lost your place, after a restart for example: `tl`.
 

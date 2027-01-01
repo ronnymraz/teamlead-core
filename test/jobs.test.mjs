@@ -16,6 +16,8 @@ const alive = (pid) => {
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const idle = (w) => until("all jobs end", () => jobs(w).every((job) => job.status !== "running"));
+/** A job that was stopped keeps its last status until somebody asks for it, so its process decides. */
+const busy = (w) => jobs(w).filter((job) => job.status === "running" && alive(job.pid));
 /** The owner keeps installed packages in an ignored folder, and setup links it into fresh checkouts. */
 function linked(t) {
   const w = world(t, {
@@ -317,5 +319,49 @@ describe("checks and setup", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "same\n" });
     commit(workers.b, { "a.txt": "same\n" });
     await workers.b.refuses(["-C", w.root, "finish", `${w.run().id}/b`], /The checks failed/);
+  });
+
+  for (const [name, before, after] of [
+    ["check", "sleep 60", "sleep 2; test -e base.txt"],
+    ["setup", "true", "touch tool"],
+  ])
+    test(`a ${name} that is corrected while the base branch is checked replaces the outdated one`, async (t) => {
+      const needs = name === "setup" ? { check: "sleep 4; test -e tool" } : {};
+      const w = world(t, { files: { ".gitignore": "tool\n" }, settings: { ...needs, [name]: before } });
+      const plan = { goal: "Improve the app", changes: [change("a")] };
+      await w.lead.tl("plan", plan);
+      await checking(w);
+      await w.lead.tl(["config", name, after]);
+      await w.lead.tl("plan", plan);
+      await until("the base branch passes", () => jobs(w).some((job) => job.queued && job.status === "passed"));
+      await wait(3000); // Longer than the background waits between two looks.
+      assert.deepEqual(busy(w), []);
+      assert.ok(Math.max(...jobs(w).map((job) => job.number)) < 3, "two checks kept stopping each other");
+    });
+
+  test("nothing is checked in the background after stop", async (t) => {
+    const w = world(t, { settings: { check: "sleep 60" } });
+    await begin(w, [change("a")]);
+    await checking(w);
+    await w.lead.tl(["stop", "enough"]);
+    await until("the check ends", () => busy(w).length === 0);
+    await wait(3000);
+    assert.deepEqual(busy(w), [], "it started again");
+  });
+
+  test("a change that brings the first package of a project lands", async (t) => {
+    const w = world(t, {
+      files: {
+        ".gitignore": "node_modules\n",
+        "tool/package.json": '{"name":"tool","version":"1.0.0"}\n',
+        "tool/index.js": "\n",
+        "check.sh": "test ! -e uses-tool.txt || test -e node_modules/tool/index.js\n",
+      },
+    });
+    Object.assign(w.env, { npm_config_offline: "true", npm_config_audit: "false" });
+    const { workers } = await begin(w, [change("a")]);
+    const manifest = { name: "app", dependencies: { tool: "file:./tool" } };
+    await pass(workers.a, { "package.json": JSON.stringify(manifest), "uses-tool.txt": "x\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
   });
 });

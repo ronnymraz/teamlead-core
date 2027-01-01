@@ -10,9 +10,17 @@ import { skill, tlFor, tlFrom } from "./text.mjs";
 const MAIN_ONLY =
   "This is only for the thread's main agent. If another agent in this session started you as a subagent, skip it and do only the task you were given.";
 
-/** What an agent is told when its own thread cannot be seen from a hook or a rule file. */
-export const guard = (dir = dirname(fileURLToPath(import.meta.url))) =>
-  `TeamLead check, only if .teamlead/runs/active exists at this Git root or you were launched by a TeamLead run: before answering a new message, and after a restart or compaction, call the teamlead_recover tool once, or run node '${join(dir, "tl.mjs")}' recover. ${MAIN_ONLY} If it gives this thread a role, follow it. Otherwise continue normally without mentioning the check. Never start a run because of it.`;
+const here = dirname(fileURLToPath(import.meta.url));
+const check = (when, dir) =>
+  `TeamLead check, ${when}: before answering a new message, and after a restart or compaction, call the teamlead_recover tool once, or run node '${join(dir, "tl.mjs")}' recover. ${MAIN_ONLY} If it gives this thread a role, follow it. Otherwise continue normally without mentioning the check. Never start a run because of it.`;
+/** What an agent is told by a hook that has found an open run, but cannot see which thread is asking. */
+export const openGuard = () => check("because a TeamLead run is open in this project", here);
+/** What agents are told all the time, by a rule file or the tool. Their checkout can be another one than the run's. */
+export const guard = (dir = here) =>
+  check(
+    'only if .teamlead/runs/active exists in the main checkout of this repository ("git worktree list" names it first) or you were launched by a TeamLead run',
+    dir,
+  );
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const open = (root) => listRuns(root).filter((row) => row.phase !== "done" && NAME.test(row.id));

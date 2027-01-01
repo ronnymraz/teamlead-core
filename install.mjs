@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { guard } from "./teamlead-v2/recover.mjs";
 import { atomic, hash, read } from "./teamlead-v2/store.mjs";
 
@@ -120,9 +121,40 @@ const providers = [
   [join(codex, "hooks.json"), "codex"],
   [join(claude, "settings.json"), "claude"],
 ];
+/**
+ * How to start this Node from now on. Homebrew deletes a version when it installs the next one, and keeps a link to the
+ * newest in a folder on the PATH. A folder that is itself a link can belong to a single shell.
+ */
+function findNode() {
+  const lasting = (dir) => dir.startsWith("/") && fs.existsSync(dir) && fs.realpathSync(dir) === resolve(dir);
+  const links = (process.env.PATH ?? "")
+    .split(":")
+    .filter(lasting)
+    .map((dir) => join(dir, "node"));
+  return links.find((path) => fs.existsSync(path) && fs.realpathSync(path) === process.execPath) ?? process.execPath;
+}
+const node = findNode();
+
 /** The hook commands of this release for one provider. */
 const current = (provider) =>
-  Object.fromEntries(EVENTS.map((event) => [event, `${quote(process.execPath)} ${script} ${provider}`]));
+  Object.fromEntries(EVENTS.map((event) => [event, `${quote(node)} ${script} ${provider}`]));
+/** The settings files in which a hook is missing or starts a Node that was removed. */
+const broken = () =>
+  providers
+    .filter(([path, name]) => {
+      const starts = (command) => fs.existsSync(command?.match(/^'(.*?)'/)?.[1] ?? "");
+      return Object.entries(hooksIn(path)).some(
+        ([event, command]) => command !== current(name)[event] && !starts(command),
+      );
+    })
+    .map(([path]) => path);
+
+/** T3 starts the recovery tool itself, and only a chat can tell it how. */
+const registration = () => {
+  const server = { command: node, args: [join(root, "stock.mjs")], enabled: true, eager: true };
+  return `Paste this into a T3 Code chat with full access:
+   Call t3_mcp_servers_read. Then register my TeamLead recovery tool with t3_mcp_server_update and ${JSON.stringify({ name: "teamlead", server })}. Leave an identical entry alone, and replace one that starts the same file with another command. If the name is used for something else, stop and tell me.`;
+};
 
 const layout = [home, codex, claude];
 /** What was installed went into certain folders, and only there can it be replaced or removed. */
@@ -138,6 +170,7 @@ function install(record) {
   const steps = [apply(wanted, old), ...providers.map(([path, name]) => hooks(path, current(name)))];
   const files = Object.fromEntries(Object.entries(wanted).map(([path, text]) => [path, hash(text)]));
   const same = record && JSON.stringify(record.files) === JSON.stringify(files);
+  const repaired = record && providers.some(([path, name]) => !isDeepStrictEqual(hooksIn(path), current(name)));
   // A complete older version is kept for `rollback`. After an interrupted update the saved one is still the right one.
   if (record && !same && Object.entries(old).every(([path, sum]) => hash(read(path) ?? "") === sum)) {
     const texts = Object.fromEntries(Object.keys(old).map((path) => [path, read(path)]));
@@ -146,14 +179,18 @@ function install(record) {
   }
   for (const step of steps) step();
   atomic(recordFile, JSON.stringify({ layout, files }, null, 2) + "\n");
-  if (record)
-    return same ? "TeamLead was already up to date." : "TeamLead is updated. Undo with: node install.mjs rollback";
-  const server = { command: process.execPath, args: [join(root, "stock.mjs")], enabled: true, eager: true };
+  if (record) {
+    const done = same
+      ? "TeamLead was already up to date."
+      : "TeamLead is updated. Undo with: node install.mjs rollback";
+    return repaired
+      ? `${done}\n\nIts hooks start ${node} now. The recovery tool has to do the same. ${registration()}`
+      : done;
+  }
   return `TeamLead is installed for Codex, Claude Code, Gemini and Grok.
 
 Two things are left to do once:
-1. Paste this into a T3 Code chat with full access:
-   Call t3_mcp_servers_read. Then register my TeamLead recovery tool with t3_mcp_server_update and ${JSON.stringify({ name: "teamlead", server })}. Leave an identical entry alone. If the name is used for something else, stop and tell me.
+1. ${registration()}
 2. Choose your agents. The README shows how.
 
 Agent sessions that are already open see the skill after a restart.`;
@@ -186,6 +223,8 @@ function status(record) {
   const edited = paths.filter((path) => hash(read(path) ?? "") !== record.files[path]);
   const same = paths.length === Object.keys(wanted).length && paths.every((path) => read(path) === wanted[path]);
   if (edited.length) return `These installed files are missing or were edited:\n${edited.join("\n")}`;
+  if (broken().length)
+    return `TeamLead's hooks are missing or start a Node that was removed:\n${broken().join("\n")}\nRepair them with: node install.mjs`;
   return same
     ? "TeamLead is installed and up to date."
     : "Another version of TeamLead is installed. Update with: node install.mjs";

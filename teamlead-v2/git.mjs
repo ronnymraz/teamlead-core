@@ -63,23 +63,43 @@ export function resetTo(dir, commit) {
  * Merges head into base and returns { commit } or { conflicts }.
  * When head already contains base the result is head itself. The same inputs always give the same commit,
  * so an interrupted landing can be worked out again instead of being remembered.
- * After a squash the base lacks the commits that head started from, but not their content. Then `start` is compared with.
  */
-export function merge(repo, base, head, message, start) {
+export function merge(repo, base, head, message) {
   if (contains(repo, head, base)) return { commit: head };
   if (contains(repo, base, head)) return { commit: base };
-  const shared = start && !contains(repo, base, start) && tryGit(repo, "merge-base", base, head).out;
-  const from = shared && contains(repo, head, start) && contains(repo, start, shared) ? [`--merge-base=${start}`] : [];
-  const result = tryGit(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", ...from, base, head);
+  const result = tryGit(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", base, head);
   const [tree, ...files] = result.out.split("\n");
   if (result.code === 1) return { conflicts: [...new Set(files.filter(Boolean))] };
   if (result.code) fail(`Git could not merge ${short(head)} into ${short(base)}: ${result.err}`);
-  const date = git(repo, "log", "-1", "--no-show-signature", "--format=%cI", head);
-  const made = tryRun("git", ["commit-tree", tree, "-p", base, "-p", head, "-m", message], {
+  return { commit: record(repo, tree, [base, head], message) };
+}
+
+/** Makes a commit with the date of its last parent. */
+function record(repo, tree, parents, message) {
+  const date = git(repo, "log", "-1", "--no-show-signature", "--format=%cI", parents.at(-1));
+  const made = tryRun("git", ["commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-m", message], {
     cwd: repo,
     env: { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
   });
-  return made.code ? fail(`Git could not record a merge: ${made.err}`) : { commit: made.out };
+  return made.code ? fail(`Git could not record a merge: ${made.err}`) : made.out;
+}
+
+/**
+ * What to merge head into, so that it is compared with the right commits. After a squash or rebase on GitHub the base
+ * branch has the content of a pull request and not its commits. Work that started from those commits would be compared
+ * with the state before them, and what it changed back would be lost. So they are recorded as part of the base, which
+ * keeps its files. `squashes` are the landings that this happened to.
+ */
+export function linked(repo, base, head, squashes) {
+  const shared = squashes
+    .filter(({ landed }) => contains(repo, base, landed) && !contains(repo, head, landed))
+    .flatMap(({ squashed }) => tryGit(repo, "merge-base", "--all", head, squashed).out.split("\n"))
+    .filter((commit) => commit && !contains(repo, base, commit));
+  if (!shared.length) return base;
+  const newest = git(repo, "merge-base", "--independent", ...shared)
+    .split("\n")
+    .sort();
+  return record(repo, `${base}^{tree}`, [base, ...newest], "Record the commits of what was squashed");
 }
 
 /** How a run that is open gets another place to land. */

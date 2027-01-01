@@ -72,10 +72,12 @@ describe("finding a role again", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a")]);
     assert.match(text(hook(w, "claude", event, { T3CODE_THREAD_ID: "lead-thread" })), /You lead the TeamLead run/);
     assert.deepEqual(hook(w, "claude", event, { T3CODE_THREAD_ID: "other" }), {});
-    assert.match(
-      text(hook(w, "codex", { ...event, hook_event_name: "UserPromptSubmit" })),
-      /call the teamlead_recover tool once/,
-    );
+    w.git("worktree", "add", "-q", join(w.dir, "tree")); // Where T3 can put a thread. No run is stored there.
+    for (const cwd of [w.root, join(w.dir, "tree")]) {
+      const told = text(hook(w, "codex", { hook_event_name: "UserPromptSubmit", cwd }));
+      assert.match(told, /because a TeamLead run is open in this project: .* call the teamlead_recover tool once/);
+      assert.doesNotMatch(told, /only if/, "the hook has looked already");
+    }
     assert.deepEqual(hook(w, "codex", { ...event, agent_id: "sub" }), {}, "a provider's own subagent has no role");
     assert.deepEqual(hook(w, "codex", { hook_event_name: "SessionStart", cwd: w.home }), {});
     await pass(workers.a, { "a.txt": "a\n" });
@@ -98,7 +100,10 @@ describe("finding a role again", { concurrency: 6 }, () => {
       { method: "tools/call", params: { name: "teamlead_recover" } },
     );
     assert.equal(answers[0].result.protocolVersion, "2025-06-18");
-    assert.match(answers[0].result.instructions, /teamlead_recover/);
+    assert.match(
+      answers[0].result.instructions,
+      /only if \.teamlead\/runs\/active exists in the main checkout of this repository .*teamlead_recover/,
+    );
     assert.deepEqual(
       answers[1].result.tools.map((tool) => tool.name),
       ["teamlead_recover"],

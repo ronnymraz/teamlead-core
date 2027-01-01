@@ -10,6 +10,7 @@ import {
   change,
   checking,
   commit,
+  direct,
   free,
   HELD,
   hold,
@@ -564,4 +565,140 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.throws(() => w.landed("a.txt", "origin/main"), "the owner had moved the run");
     assert.equal(w.landed("a.txt", "origin/release"), "a");
   });
+
+  test("a line that a newer version takes back stays back after the owner squashed the older one", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    w.github((state) => (state.squash = true));
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n", "base.txt": "one\ntwo\nTHREE\nfour\nfive\n" });
+    await w.lead.tl("go");
+    await direct(w, "a", "Leave three as it was.");
+    w.mergePull(1, undefined, "--squash");
+    await w.lead.tl("go");
+    await pass(a, { "base.txt": "one\ntwo\nthree\nfour\nfive\n" });
+    await w.lead.tl("go");
+    w.mergePull(2, undefined, "--squash");
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("base.txt", "origin/main"), "one\ntwo\nthree\nfour\nfive");
+  });
+
+  test("a conflict that was resolved with a change that was squashed lands as it was reviewed, without another round", async (t) => {
+    const lines = (limit, name) => `limit=${limit}\n2\n3\n4\n5\n6\n7\nname=${name}\n`;
+    const w = world(t, { github: true, files: { "base.txt": lines(10, "x") } });
+    w.github((state) => (state.squash = true));
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "base.txt": lines(20, "a") });
+    await pass(b, { "base.txt": lines(10, "b") });
+    await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+    const merge = b.brief.match(/"git (merge \w+)"/)[1].split(" ");
+    assert.throws(() => w.gitIn(b.dir, ...merge));
+    await pass(b, { "base.txt": lines(10, "a") }); // It needs the limit that it started with.
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("base.txt", "origin/main"), lines(10, "a").trim());
+  });
+
+  test("after a failure of GitHub or the network the lead is told to run go again, and then it lands", async (t) => {
+    const w = world(t, { github: true });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    const AGAIN = /NEEDS YOU\n- [\s\S]*Then run node .* go again, because nothing else may wake you/;
+    fs.renameSync(bare(w), join(w.dir, "away"));
+    assert.match(await w.lead.tl("go"), AGAIN);
+    fs.renameSync(join(w.dir, "away"), bare(w));
+    w.github((state) => (state.failOnce = { "pr view": "HTTP 502: Bad Gateway" }));
+    assert.match(await w.lead.tl("go"), AGAIN);
+    const moved = "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)";
+    w.github((state) => (state.failOnce = { "pr merge": moved }));
+    assert.match(await w.lead.tl("go"), /FINISHED/, "this one is tried again at once");
+  });
+
+  test("a pull request that could not be closed is not offered for merging", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await pass(b, { "b.txt": "b\n" });
+    await w.lead.tl("go");
+    await w.lead.tl(["drop", "b", "not now"]);
+    w.github((state) => (state.failOnce = { "pr close": "HTTP 502: Bad Gateway" }));
+    const out = await w.lead.tl("go");
+    assert.match(out, /NEEDS YOU\n- Could not close .*pull\/1\. Dropped: b\.[\s\S]*go again/);
+    assert.doesNotMatch(out, /Merge the pull request/);
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2/);
+    assert.equal(w.github().pulls[0].state, "CLOSED");
+  });
+
+  test("an older version that the owner merged is named when its change is dropped, and in the report", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    await direct(w, "a", "Say it nicer.");
+    w.mergePull(1);
+    assert.match(
+      await w.lead.tl("go"),
+      /An earlier version of a landed \(.*pull\/1\)\. Its newer work is still to come\./,
+    );
+    assert.match(
+      await w.lead.tl(["drop", "a", "good enough"]),
+      /An earlier version of it has landed \(.*pull\/1\) and stays/,
+    );
+    const out = await w.lead.tl("go");
+    assert.match(out, /0 of 1 changes landed[\s\S]*dropped \(good enough\)\. An earlier version landed: .*pull\/1/);
+  });
+
+  test("where GitHub only rebases, a conflict is resolved by a rebase and then the change merges", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.rebase = true));
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "base.txt": "from a\n" });
+    await pass(b, { "base.txt": "from b\n" });
+    await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+    const [, rebase] = b.brief.match(/"git (rebase --onto \w+ \w+)"/);
+    assert.throws(() => w.gitIn(b.dir, ...rebase.split(" ")));
+    w.write({ "base.txt": "from a and b\n" }, b.dir);
+    w.gitIn(b.dir, "add", "base.txt");
+    w.gitIn(b.dir, "-c", "core.editor=true", "rebase", "--continue");
+    await pass(b);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.git("fetch", "-q");
+    assert.equal(w.landed("base.txt", "origin/main"), "from a and b");
+  });
+
+  test("a branch that GitHub cannot rebase is explained to the lead", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.rebase = true));
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "base.txt": "from a\n" });
+    w.pushAsSomeoneElse({ "base.txt": "from someone\n" });
+    w.gitIn(a.dir, "fetch", "-q", "origin");
+    assert.throws(() => w.gitIn(a.dir, "merge", "origin/main"));
+    await pass(a, { "base.txt": "from both\n" });
+    assert.match(
+      await w.lead.tl("go"),
+      /NEEDS YOU\n- GitHub did not merge .*pull\/1: [\s\S]*only allows rebase merging, .*a merge resolved conflicts\. The owner can/,
+    );
+  });
+
+  test("a project whose checks run somewhere else than on GitHub gets time for them to appear", async (t) => {
+    const w = world(t, { github: true, files: { ".circleci/config.yml": "version: 2.1\n" } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    const checks = [{ context: "ci/circleci: test", state: "PENDING" }];
+    w.github((state) => (state.late = { looks: 1, checks }));
+    assert.match(await w.lead.tl("go"), /Waiting for checks on .*pull\/1: ci\/circleci: test\./);
+    assert.equal(w.github().pulls[0].state, "OPEN");
+  });
+
+  for (const land of ["push", "pr"])
+    test(`what a hook prints when it refuses a push is shown to the lead (${land})`, async (t) => {
+      const w = world(t, { github: true, settings: { land } });
+      const { a } = (await begin(w, [change("a")])).workers;
+      await pass(a, { "a.txt": "a\n" });
+      fs.mkdirSync(join(w.root, ".git/hooks"), { recursive: true });
+      const hook = "#!/bin/sh\necho 'lint: a.txt line 1 is bad'\nexit 1\n";
+      fs.writeFileSync(join(w.root, ".git/hooks/pre-push"), hook, { mode: 0o755 });
+      assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Pushing .* was refused:[\s\S]*lint: a\.txt line 1 is bad/);
+    });
 });

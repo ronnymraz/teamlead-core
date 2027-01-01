@@ -35,6 +35,7 @@ export function savedSettings(repo) {
  * whatever is checked out or set since. In a new plan the plan's own way of landing comes before the settings.
  */
 export function settings(repo, { land, places } = {}) {
+  if (!fs.existsSync(repo)) fail(`${repo} is not there any more. Put the repository back at that place first.`);
   const saved = savedSettings(repo);
   const number = (name, fallback) => {
     const value = Number(saved[name] ?? fallback);
@@ -58,6 +59,12 @@ export function settings(repo, { land, places } = {}) {
     slots: number("slots", 2),
     minutes: number("minutes", 45),
   };
+}
+
+/** The command that prepares a checkout of one commit, or null. A change can bring the first package of a project. */
+export function setupFor({ repo, saved }, commit) {
+  if (saved.setup) return saved.setup === "none" ? null : saved.setup;
+  return detect(repo, commit, saved).setup;
 }
 
 const oneOf = (value, name, allowed) =>
@@ -225,7 +232,7 @@ export function detect(repo, ref = "HEAD", saved = {}) {
     .filter((name) => /^\.env(\.|$)/.test(name) || (name === ".venv" && !python))
     .filter((name) => !all.has(name) && !prepared.includes(name));
   if (local.length && (!saved.setup || saved.setup === "none")) {
-    const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -s" : "cp";
+    const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -sfn" : "cp";
     const command = [prepared, `${copy} "$TEAMLEAD_MAIN/${local[0]}" .`].filter(Boolean).join(" && ");
     hints.push(
       `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, let the setup bring it: ${tlConfig(repo, `setup ${quote(command)}`)}`,

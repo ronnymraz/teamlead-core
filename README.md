@@ -11,9 +11,9 @@ This is an independent, unofficial project. It is not affiliated with, endorsed 
 3. Each change gets its own agent and its own Git worktree. Independent changes run at the same time.
 4. When a change is complete, the project's checks run on it. Then one reviewer from another provider reads the final diff and tries it out. Only a reproduced defect that matters blocks a change.
 5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. What a fix leaves open is judged again. A clean review skips this step.
-6. Finished changes are combined, checked once more together and merged. The lead tells you what landed and what was left for later.
+6. Finished changes are combined, checked together in a clean checkout and merged. The lead tells you what landed and what was left for later.
 
-Changes that touch sign-in, payments, migrations or stored data get a second reviewer. One that is added while a run is in progress waits for your OK. Every reviewer of a change checks each new version of it.
+Changes that touch sign-in, payments, migrations or stored data get a second reviewer. When one of them is added to a run in progress, it waits for your OK while the rest goes on. Every reviewer of a change checks each new version of it.
 
 After two rounds of fixes that did not close a finding, the change goes back to the lead, which chooses another approach or asks you.
 
@@ -43,7 +43,7 @@ Builder, reviewer and judge should come from three different companies. With few
 |---|---|
 | `git pull && node install.mjs` | updates |
 | `node install.mjs rollback` | returns to the version before the last update |
-| `node install.mjs status` | tells whether the installed version is this one |
+| `node install.mjs status` | tells whether the installed version is this one and its hooks can start |
 | `node install.mjs remove` | uninstalls |
 
 ## Settings
@@ -72,7 +72,7 @@ A project can add rules for every worker in `.teamlead/rules.md`.
 
 - `.teamlead/runs/` in the project holds one JSON file per run. It is never committed.
 - `.teamlead/memory/MEMORY.md` holds what the next lead needs to know. It stays out of Git unless the project already tracks it.
-- `~/.cache/teamlead` holds check results, their logs and the checkouts that changes are combined in. It can be deleted when no run is active.
+- `~/.cache/teamlead` holds check results, their logs and, for each repository, the clean checkout in which changes are combined and checked. It can be deleted when no run is active.
 
 Boards from earlier versions in `.teamlead/v2` stay on disk and are no longer used.
 

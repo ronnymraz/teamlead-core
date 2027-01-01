@@ -13,6 +13,7 @@ import {
   free,
   HELD,
   hold,
+  hurried,
   jobs,
   launchAll,
   pass,
@@ -41,7 +42,7 @@ describe("landing", { concurrency: 6 }, () => {
     commit(workers.b, { "base.txt": "ONE from a and b\ntwo\nthree\nfour\nfive\n" }, "Merge");
     const [recheck] = calls(await workers.b.tl("finish"), "t3_thread_send");
     const reviewer = await workers.b.send(recheck);
-    assert.match(reviewer.brief, /It conflicts with/);
+    assert.match(reviewer.brief, /Why it comes back: It conflicts with/);
     await submit(reviewer, approval());
     await workers.b.tl("finish");
     assert.match(await w.lead.tl("go"), /FINISHED/);
@@ -67,6 +68,7 @@ describe("landing", { concurrency: 6 }, () => {
 
   test("landing locally keeps the owner's uncommitted edits and refuses to overwrite them", async (t) => {
     const w = world(t);
+    w.git("config", "merge.autoStash", "true"); // Without more, Git would put edits aside and back with conflicts.
     w.write({ "base.txt": "my own edit\n" });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
@@ -346,10 +348,24 @@ describe("landing", { concurrency: 6 }, () => {
     assert.match(workers.a.brief, ELSEWHERE);
   });
 
-  test("a base branch that only passed in a worker's checkout is not blamed on the next change", async (t) => {
+  test("a change that only passes in its own checkout does not land alone either", async (t) => {
     const { w, workers } = await lacking(t);
+    const out = await w.lead.tl("go");
+    assert.throws(() => w.landed("a.txt"), "main would fail everywhere else");
+    await w.lead.send(calls(out, "t3_thread_send")[0]);
+    assert.match(workers.a.brief, ELSEWHERE);
+    commit(workers.a, { ".gitignore": "\n" }); // This brings the file into Git.
+    for (const call of calls(await workers.a.tl("finish"))) await submit(await workers.a.send(call), approval());
+    await workers.a.tl("finish");
     assert.match(await w.lead.tl("go"), /LANDED {2}a\n/);
-    await pass(workers.b, { "b.txt": "b\n" });
+    assert.equal(w.landed("made"), "by hand");
+  });
+
+  test("a base branch that the owner broke is not blamed on a change", async (t) => {
+    const w = world(t);
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.commitAsOwner({ broken: "x\n" });
     const out = await w.lead.tl("go");
     assert.match(out, /NEEDS YOU\n- The checks fail on main itself/);
     assert.deepEqual(calls(out), []);
@@ -383,21 +399,125 @@ describe("landing", { concurrency: 6 }, () => {
     assert.equal(w.landed("list.txt"), "a.txt\nb.txt");
   });
 
-  test("a go that was still checking when the plan changed lands and launches nothing before the owner agrees", async (t) => {
+  test("a go that was still checking when the plan changed does only what the owner has agreed to", async (t) => {
     const w = world(t, { files: HELD });
     const site = w.secondRepository("site");
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    w.commitAsOwner({ "other.txt": "x\n" }); // So landing has to check again.
     hold(w);
     const going = w.lead.tl("go");
     await checking(w);
     await w.lead.tl("plan", { changes: [change("b", { repo: site })] });
     free(w);
     const out = await going;
-    assert.throws(() => w.landed("a.txt"), "the owner was told that nothing lands");
-    assert.deepEqual(calls(out), []);
-    assert.match(out, /waiting for the owner's OK/);
-    assert.match(await w.lead.tl(["approve", "yes"]), /LANDED {2}a/);
+    assert.match(out, /LANDED {2}a\n/);
+    assert.deepEqual(calls(out), [], "nobody agreed to the other repository");
+    assert.match(out, /NEEDS YOU\n- b \(Change b\) needs the owner's OK: the way or place of landing/);
+    assert.deepEqual(calls(await w.lead.tl(["approve", "yes"])).length, 1);
+  });
+
+  test("a go that was still checking when the way of landing changed lands nothing before the owner agrees", async (t) => {
+    const w = world(t, { files: HELD });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.git("branch", "release");
+    hold(w);
+    const going = w.lead.tl("go");
+    await checking(w);
+    await w.lead.tl("config base release");
+    await w.lead.tl("plan", { land: "local" });
+    free(w);
+    const out = await going;
+    for (const branch of ["main", "release"]) assert.throws(() => w.landed("a.txt", branch), branch);
+    assert.match(out, /NEEDS YOU\n- a \(Change a\) needs the owner's OK: the way or place of landing/);
+    assert.match(await w.lead.tl(["approve", "yes, into release"]), /FINISHED/);
+    assert.equal(w.landed("a.txt", "release"), "a");
+  });
+
+  for (const end of ["abort", "continue"])
+    test(`a landing waits while the owner rebases the base branch, until they ${end} that`, async (t) => {
+      const w = world(t);
+      const { workers } = await begin(w, [change("a")]);
+      await pass(workers.a, { "a.txt": "a\n" });
+      w.commitAsOwner({ "owner.txt": "mine\n" });
+      w.git("-c", "sequence.editor=sed -i.bak s/^pick/edit/", "rebase", "-q", "-i", "HEAD~1");
+      assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Git does not move main now\. A rebase .* has to end first/);
+      assert.throws(() => w.landed("a.txt"));
+      w.git("-c", "core.editor=true", "rebase", `--${end}`);
+      assert.match(await w.lead.tl("go"), /FINISHED/);
+      assert.deepEqual([w.landed("a.txt"), w.landed("owner.txt")], ["a", "mine"]);
+    });
+
+  test("a commit that the owner took back does not return with a change that started from it", async (t) => {
+    const w = world(t);
+    w.commitAsOwner({ ".env": "KEY=secret\n", "feature.txt": "f\n" });
+    const { a } = (await begin(w, [change("a")])).workers;
+    w.git("rm", "-q", "--cached", ".env");
+    w.git("commit", "-q", "--amend", "-m", "Without the secret");
+    await pass(a, { "a.txt": "a\n" });
+    await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+    const [, rebase] = a.brief.match(
+      /contains commits that are not on main any more\. Run "git (rebase --onto \w+ \w+)"/,
+    );
+    w.gitIn(a.dir, ...rebase.split(" "));
+    await pass(a);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.git("log", "--oneline", "--full-history", "main", "--", ".env"), "", "also not in its history");
+    assert.equal(w.landed("a.txt"), "a");
+  });
+
+  test("checks use the version of a submodule that a change brings, and other changes are not sent back for it", async (t) => {
+    const w = world(t, {
+      files: { "check.sh": 'git -C lib rev-parse HEAD >> "$TEAMLEAD_MAIN/../checked"\n' },
+      settings: { setup: "git submodule update --init" },
+    });
+    w.git("config", "--global", "protocol.file.allow", "always");
+    const library = w.secondRepository("library");
+    w.git("submodule", "add", "-q", library, "lib");
+    w.git("commit", "-qm", "Add the library");
+    w.write({ "new.txt": "x\n" }, library);
+    w.gitIn(library, "add", "-A");
+    w.gitIn(library, "commit", "-qm", "Newer");
+    const { bump, c } = (await begin(w, [change("bump"), change("c")])).workers;
+    w.gitIn(join(bump.cwd, "lib"), "pull", "-q", "origin", "main");
+    await pass(bump, { "uses-new.txt": "x\n" });
+    assert.match(await w.lead.tl("go"), /LANDED {2}bump/);
+    await pass(c, { "c.txt": "c\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    const newest = w.gitIn(library, "rev-parse", "HEAD");
+    assert.equal(w.git("rev-parse", "main:lib"), newest);
+    assert.equal(fs.readFileSync(join(w.dir, "checked"), "utf8").trim().split("\n").at(-1), newest);
+  });
+
+  test("a change that repairs the base branch lands although another one that is ready does not fit", async (t) => {
+    const check = `! grep -q syntax-error *.txt || exit 1
+for file in *.use; do test ! -e $file || cmp -s $file api.txt || exit 1; done\n`;
+    const w = world(t, { files: { "api.txt": "v1\n", "check.sh": check } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.use": "v1\n" });
+    w.commitAsOwner({ "api.txt": "v2\n", "main.txt": "syntax-error\n" });
+    assert.match(await w.lead.tl("go"), /The checks fail on main itself/);
+    await w.lead.tl("plan", { changes: [change("fix")] });
+    const { fix } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
+    await pass(fix, { "main.txt": "fine\n" });
+    const out = await w.lead.tl("go");
+    assert.match(out, /LANDED {2}fix\n/);
+    await w.lead.send(calls(out, "t3_thread_send")[0]);
+    assert.match(a.brief, /The checks pass on your branch but fail together with the current main\./);
+  });
+
+  test("changes that pass while others are checked for landing do not make those wait", async (t) => {
+    const check = `case "$PWD" in */landing/*) while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done ;; esac\n`;
+    const w = world(t, { files: { "check.sh": check } });
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    hold(w);
+    assert.match(await hurried(w.lead).tl("go"), /Checking a together/);
+    await pass(b, { "b.txt": "b\n" });
+    assert.match(await hurried(w.lead).tl("go"), /Checking a together/, "its check is not wasted");
+    free(w);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    const batches = w.run().landings.map((landing) => landing.members.map((member) => member.id));
+    assert.deepEqual(batches, [["a"], ["b"]]);
   });
 });

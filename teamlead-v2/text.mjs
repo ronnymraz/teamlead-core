@@ -181,7 +181,7 @@ export function waitForReview(run, change) {
     (reviewer) => `  ${tlFor(run, change, "finish", pending.length > 1 ? ` ${reviewer.slot}` : "")} --new-reviewer`,
   );
   return [
-    `${short(change.head)} is ready for review.${change.checkLog ? " The checks passed." : ""}`,
+    `${short(change.head)} is ready for review.${change.checked ? " The checks passed." : ""}`,
     ...(calls.length ? [`Make ${calls.length > 1 ? "these calls" : "this call"} now:\n\n${calls.join("\n\n")}`] : []),
     ...(busy.length ? [busy.join("\n")] : []),
     `${WAIT}\n  ${tlFor(run, change, "finish")}`,
@@ -253,11 +253,17 @@ Block only for a defect you reproduced on this commit, that ordinary use or a re
 const MAY_EDIT =
   "You may edit, add probes and break things in this checkout. It is put back to this commit when you submit. Do not commit or push.";
 
+/** What a version had to achieve. Direction that its worker has not seen yet is for the next one. */
 const asked = (change) => `${change.do}
 
 DONE WHEN
 ${list(change.accept)}
-${section("DIRECTION THE LEAD GAVE LATER", list(change.directions.map((entry) => entry.text)))}`;
+${section("DIRECTION THE LEAD GAVE LATER", list(change.directions.slice(0, change.told).map((entry) => entry.text)))}`;
+
+const checks = ({ checked }) =>
+  checked
+    ? `The project checks passed on exactly this commit: ${checked.command}\nTheir log: ${checked.log}\nDo not run the whole suite again. Run what proves or disproves a specific doubt.`
+    : "This project has no automatic checks, so try the change by hand.";
 
 /** Without this a reviewer that still sees a dismissed finding reports it again, and it is judged again. */
 const decided = (change) =>
@@ -270,7 +276,7 @@ const decided = (change) =>
     ),
   );
 
-export function reviewBrief(run, change, reviewer, settings, { dir }, findings) {
+export function reviewBrief(run, change, reviewer, { dir }, findings) {
   const details = (items) => items.map(findingText).join("\n\n");
   const older = findings.filter((finding) => finding.commit !== change.head);
   const same = findings.filter((finding) => finding.commit === change.head);
@@ -282,7 +288,7 @@ ${asked(change)}
 WHAT TO REVIEW
   ${dir}   commit ${change.head}
   git diff ${change.reviewBase} ${change.head}   (${change.size})
-${settings.check ? `The project checks passed on exactly this commit: ${settings.check}\nTheir log: ${change.checkLog}\nDo not run the whole suite again. Run what proves or disproves a specific doubt.` : "This project has no automatic checks, so try the change by hand."}
+${checks(change)}
 ${MAY_EDIT}
 ${section(
   "STILL OPEN FROM AN EARLIER REVIEW",
@@ -299,18 +305,24 @@ Everything else is a note: style, unlikely combinations, code nothing calls, ide
 ${submit(run, change, reviewer)}`;
 }
 
-export const recheckBrief = (run, change, reviewer, settings, { dir, from }, findings) =>
-  `The change "${change.title}" has a new version. Check only what is new.
+const newCommits = ({ head, foreign = [] }, from) => `${short(from)}..${short(head)}
+  git log -p --remerge-diff ${[`${from}..${head}`, ...foreign.map((commit) => "^" + commit)].join(" ")}
+This shows the new commits, and for merges only how conflicts were resolved. Commits of others that came in with a merge are left out.`;
 
+export const recheckBrief = (run, change, reviewer, { dir, from }, findings) =>
+  `The change "${change.title}" comes back to you. Check only what is new.
+
+WHAT WAS ASKED
+${asked(change)}
 WHAT IS NEW
-  ${dir}   ${short(from)}..${short(change.head)}
-  git log -p --remerge-diff ${[`${from}..${change.head}`, ...(change.foreign ?? []).map((commit) => "^" + commit)].join(" ")}
-This shows the new commits, and for merges only how conflicts were resolved. Commits of others that came in with a merge are left out.${change.task ? `\nReason: ${change.task}` : ""}
-${settings.check ? `The project checks passed on exactly this commit. Their log: ${change.checkLog}\nDo not run the whole suite again.\n` : ""}${MAY_EDIT}
+  ${dir}   ${from === change.head ? `${short(from)}, no new commit` : newCommits(change, from)}${change.task ? `\nWhy it comes back: ${change.task}` : ""}
+${checks(change)}
+${MAY_EDIT}
 ${section("FINDINGS TO CONFIRM", findings.map(findingText).join("\n\n"))}${decided(change)}
 CHECK
 1. For each finding, run its steps again and some other cases of the same rule. Is it closed for the whole class?
 2. What worked before this fix that no longer does? Run the neighboring cases against ${short(from)} where you are unsure.
+3. Does it do what the lead asked for since the last review?
 
 ${BLOCKS} That also goes for what a fix left of a finding. If only rarer cases than the reported one remain, the finding is closed and they are a note.
 Everything else you notice is a note. Findings list only what still blocks. Use "id" for one from the list above and say in "observed" what still happens. Leave "id" out for a new one, and fill in every field.

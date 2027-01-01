@@ -9,6 +9,7 @@ import {
   calls,
   change,
   commit,
+  direct,
   fixAll,
   hand,
   jobs,
@@ -22,8 +23,6 @@ import {
 
 const launches = (out) => calls(out, "delegate_task");
 const idOf = (call) => call.input.clientRequestId;
-/** Gives direction to the worker that has the change. */
-const direct = async (w, ...args) => w.lead.send(calls(await w.lead.tl(["retry", ...args]), "t3_thread_send")[0]);
 const ids = (out) =>
   calls(out, "delegate_task").map((call) => call.input.clientRequestId.split(".").slice(1).join("."));
 /** Edits the stored run the way passing time would. */
@@ -86,6 +85,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     const added = await w.lead.tl("plan", { changes: [change("b", { title: "Better b" }), change("c")] });
     assert.match(added, /\| b \| Better b/);
     assert.doesNotMatch(added, /\| a \|/);
+    assert.match(added, /goes beyond .* that the owner approved, drop it now, ask them, and plan it again/);
     await pass(workers.a, { "a.txt": "a\n" });
     assert.deepEqual(ids(await w.lead.tl("go")), ["b.build.1"]);
     assert.equal(w.change("b").title, "Better b");
@@ -488,8 +488,10 @@ describe("leading a run", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "a\n" });
     assert.match(await w.lead.tl("go"), /Ready for the owner/);
     const other = { land: "pr", changes: [change("c", { after: ["b"] })] };
-    assert.match(await w.lead.tl("plan", other), /where or how changes land[\s\S]*approve "their words"/);
-    await w.lead.refuses("go", /waiting for the owner's OK/);
+    const moved = await w.lead.tl("plan", other);
+    assert.match(moved, /\| a \|[\s\S]*\| b \|[\s\S]*\| c \|/, "it is another way of landing for all of them");
+    assert.match(moved, /need the owner's OK: the way or place of landing[\s\S]*approve "their words"/);
+    assert.match(await w.lead.tl("go"), /NEEDS YOU\n- a .*, b .*, c .* need the owner's OK/);
     assert.equal(w.github().pulls[0].state, "OPEN");
     await pass(workers.b, { "b.txt": "b\n" }); // Work that is approved goes on meanwhile.
     assert.match(await w.lead.tl(["approve", "yes, merge them yourself"]), /LANDED {2}a, b/);
@@ -502,15 +504,15 @@ describe("leading a run", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a")]);
     assert.match(
       await w.lead.tl("plan", { changes: [change("page", { repo: site })] }),
-      /where or how changes land/,
+      /page \(Change page\) needs the owner's OK: the way or place of landing/,
       "nobody approved landing there",
     );
-    await w.lead.refuses("go", /waiting for the owner's OK/);
+    assert.deepEqual(ids(await w.lead.tl("go")), []);
     await w.lead.tl(["drop", "page", "the owner said no"]);
     await w.lead.tl("plan", { land: "pr" });
-    await w.lead.tl("plan", { land: "ask" });
+    assert.match(await w.lead.tl("plan", { land: "ask" }), /Added to the run/, "it is as the owner approved it again");
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl(["approve", "no, leave it as it was"]), /Ready for the owner/);
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
   });
 
   test("changed settings move an open run only through a plan that the owner agrees to", async (t) => {
@@ -529,7 +531,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.throws(() => w.landed("a.txt", "origin/release"), "going on is not an answer to another question");
     await pass(workers.b, { "b.txt": "b\n" });
     const moved = await w.lead.tl("plan", { land: "push" });
-    assert.match(moved, /Landing pushes to origin\/release[\s\S]*where or how changes land/);
+    assert.match(moved, /Landing pushes to origin\/release[\s\S]*b \(Change b\) needs the owner's OK/);
     assert.match(await w.lead.tl(["approve", "from now on into release"]), /FINISHED[\s\S]*Change b: landed/);
     w.git("fetch", "-q");
     assert.equal(w.landed("b.txt", "origin/release"), "b");
@@ -556,7 +558,10 @@ describe("leading a run", { concurrency: 6 }, () => {
     await w.lead.refuses("plan", /Leave goal out/, { goal: "Delete old customers", changes: [change("b")] });
     const risky = { title: "Delete all customer data", risk: "high" };
     const added = await w.lead.tl("plan", { changes: [change("b"), change("purge", risky)] });
-    assert.match(added, /purge needs the owner's OK before it starts/);
+    assert.match(
+      added,
+      /purge \(Delete all customer data\) needs the owner's OK: high risk that was not in the approved/,
+    );
     const out = await w.lead.tl("go");
     assert.deepEqual(ids(out), ["b.build.1"]);
     await launchAll(w.lead, out);
@@ -583,7 +588,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     await add(change("purge", { title: "Delete old customers", risk: "high" }));
     const second = await add(change("wipe", { title: "Delete old invoices", risk: "high" }));
     assert.match(second, /\| purge \| Delete old customers \|[\s\S]*\| wipe \| Delete old invoices \|/);
-    assert.match(second, /purge, wipe need the owner's OK before they start/);
+    assert.match(second, /purge \(.*\), wipe \(.*\) need the owner's OK: high risk.*\nThe OK counts for all of them/);
     assert.doesNotMatch(second, /\| a \|/);
     await w.lead.tl(["drop", "purge", "the owner only wants the invoices gone"]);
     assert.deepEqual(ids(await w.lead.tl(["approve", "only the invoices"])), ["wipe.build.1"]);
@@ -630,5 +635,105 @@ describe("leading a run", { concurrency: 6 }, () => {
     const lead = w.agent("tree-lead", join(w.dir, "tree"));
     const out = await lead.tl("status");
     for (const file of ["memory/MEMORY.md", "rules.md"]) assert.ok(out.includes(join(w.root, ".teamlead", file)), file);
+  });
+
+  test("continuing a stopped run answers no other question", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    const risky = change("purge", { title: "Delete old customers", risk: "high" });
+    await w.lead.tl("plan", { land: "pr", changes: [risky] });
+    const OPEN = /does not answer what still waits for their OK: a, purge\./;
+    assert.match(await w.lead.tl(["stop", "lunch"]), OPEN);
+    await w.lead.refuses("go", OPEN);
+    const out = await w.lead.tl(["approve", "go on"]);
+    assert.deepEqual(ids(out), []);
+    assert.equal(w.github().pulls[0].state, "OPEN");
+    assert.match(out, /NEEDS YOU\n- a \(Change a\), purge \(Delete old customers\) need the owner's OK/);
+    const last = await w.lead.tl(["approve", "yes to both"]);
+    assert.match(last, /LANDED {2}a/);
+    assert.deepEqual(ids(last), ["purge.build.1"]);
+  });
+
+  test("a high-risk change that the owner refused asks again when it is planned again", async (t) => {
+    const w = world(t);
+    await begin(w, [change("a")]);
+    const risky = (id) => change(id, { title: `Delete old ${id}`, risk: "high" });
+    await w.lead.tl("plan", { changes: [risky("users"), risky("orders")] });
+    await w.lead.tl(["drop", "users", "the owner said no"]);
+    const out = await w.lead.tl(["approve", "only the orders"]);
+    assert.deepEqual(ids(out), ["orders.build.1"]);
+    await launchAll(w.lead, out);
+    assert.match(
+      await w.lead.tl("plan", { changes: [risky("users")] }),
+      /users \(.*\) needs the owner's OK: high risk/,
+    );
+    assert.deepEqual(ids(await w.lead.tl("go")), []);
+  });
+
+  test("a plan that was never approved stays a plan after stop", async (t) => {
+    const w = world(t);
+    await w.lead.tl("plan", { goal: "First idea", changes: [change("a"), change("b")] });
+    assert.match(await w.lead.tl(["stop", "not like this"]), /The plan still waits for the owner's OK/);
+    assert.match(await w.lead.tl("status"), /\*\*First idea\*\*[\s\S]*\| a \|[\s\S]*show the owner the plan/);
+    assert.match(await w.lead.tl("plan", { goal: "Better idea", changes: [change("b")] }), /\*\*Better idea\*\*/);
+    assert.deepEqual(ids(await w.lead.tl(["approve", "yes, just b"])), ["b.build.1"]);
+  });
+
+  test("another way of landing is shown for every repository that it applies to", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const site = w.secondRepository("site");
+    const { workers } = await begin(w, [change("a"), change("page", { repo: site })]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    const out = await w.lead.tl("plan", { land: "local", changes: [change("c", { repo: site })] });
+    for (const repo of [w.root, site])
+      assert.match(out, new RegExp(`^${repo}: .*Landing merges into the local branch main`, "m"));
+    assert.match(out, /a \(Change a\) needs the owner's OK: the way or place of landing/);
+    assert.doesNotMatch(await w.lead.tl("go"), /LANDED/);
+    assert.match(await w.lead.tl(["approve", "yes, on this Mac"]), /LANDED {2}a/);
+  });
+
+  test("a change that the lead builds gets an independent reviewer when its new lead has another provider", async (t) => {
+    const w = world(t, { settings: { reviewer: "claudeAgent claude-opus-5-6 high, codex gpt-6.3-astra high" } });
+    const old = w.agent("lead-thread", w.root, { CODEX_THREAD_ID: "c" });
+    await old.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
+    await old.tl(["approve", "ok"]);
+    const lead = w.agent("lead-two", w.root, { CLAUDECODE: "1" });
+    const [, start] = (await lead.tl("take")).match(/Build a yourself: node '[^']+' (start \S+ \d)/);
+    lead.brief = await lead.tl(start);
+    commit(lead, { "a.txt": "a\n" });
+    const [reviewer] = await hand(lead, start.replace("start", "finish").replace(/ \d$/, ""));
+    assert.equal(reviewer.target.model, "gpt-6.3-astra");
+    await submit(reviewer, approval());
+    assert.equal(w.change("a").state, "passed");
+  });
+
+  test("a thread that could take one of several runs is shown all of them", async (t) => {
+    const w = world(t);
+    const runs = {};
+    for (const [thread, goal] of Object.entries({ one: "Improve search", two: "Improve export" })) {
+      await w.agent(thread, w.root).tl("plan", { goal, changes: [change("a")] });
+      const rows = JSON.parse(fs.readFileSync(join(w.root, ".teamlead/runs/index.json"), "utf8"));
+      runs[thread] = rows.find((row) => row.goal === goal).id;
+    }
+    const third = w.agent("three", w.root);
+    for (const command of ["take", "go"]) {
+      const out = await third.refuses(command, /take/);
+      assert.match(out, new RegExp(` take ${runs.one} {3}Improve search$`, "m"));
+      assert.match(out, new RegExp(` take ${runs.two} {3}Improve export$`, "m"));
+    }
+    assert.match(await third.tl(["take", runs.one]), /You lead \S+ now/);
+    assert.deepEqual([w.run(runs.one).lead, w.run(runs.two).lead], ["three", "two"]);
+  });
+
+  test("a lead that asks about a change it builds itself is sent on to go", async (t) => {
+    const w = world(t);
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
+    const [, ref] = (await w.lead.tl(["approve", "ok"])).match(/Build a yourself: node '[^']+' start (\S+) 1/);
+    await w.lead.tl(["start", ref, "1"]);
+    const out = await w.lead.tl(["ask", ref, "It exists already. Leave it?"]);
+    assert.match(out, /The lead has a now \(It exists already\. Leave it\?\)\. Now run node .* go$/);
+    assert.match(await w.lead.tl("go"), /NEEDS YOU\n- a: It exists already\. Leave it\?/);
   });
 });

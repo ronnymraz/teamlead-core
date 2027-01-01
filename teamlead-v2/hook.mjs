@@ -1,7 +1,7 @@
 // SessionStart and UserPromptSubmit hook for Claude Code and Codex. Reads the event from standard input.
 import fs from "node:fs";
 import { isAbsolute } from "node:path";
-import { guard, hasOpenRun, recover } from "./recover.mjs";
+import { hasOpenRun, openGuard, recover } from "./recover.mjs";
 import { Problem } from "./store.mjs";
 
 function context({ hook_event_name: event, cwd, agent_id, agent_type }) {
@@ -11,7 +11,7 @@ function context({ hook_event_name: event, cwd, agent_id, agent_type }) {
   // One Codex process serves many threads, so its hooks cannot tell which thread is asking.
   const thread = process.argv[2] === "claude" && process.env.T3CODE_THREAD_ID;
   for (const dir of new Set(folders.filter((dir) => fs.existsSync(dir)))) {
-    const text = thread ? recover(dir, thread) : hasOpenRun(dir) && guard();
+    const text = thread ? recover(dir, thread) : hasOpenRun(dir) && openGuard();
     if (text) return text;
   }
   return "";

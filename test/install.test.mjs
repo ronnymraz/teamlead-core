@@ -199,4 +199,24 @@ describe("installing", { concurrency: 6 }, () => {
     for (const command of ["install", "rollback", "remove"]) me.refuses(/Restore CODEX_HOME/, command);
     assert.deepEqual(me.all(), before);
   });
+
+  test("hooks start Node through a link that outlives an upgrade, and one that is gone is noticed and repaired", (t) => {
+    const me = person(t);
+    const link = me.at("bin/node"); // Homebrew keeps one to its newest version on the PATH.
+    fs.mkdirSync(dirname(link));
+    fs.symlinkSync(process.execPath, link);
+    me.env.PATH = `${dirname(link)}:${me.env.PATH}`;
+    me.run();
+    for (const path of SETTINGS) {
+      assert.ok(me.read(path).includes(`'${link}' `), path);
+      me.write(path, me.read(path).replaceAll(link, "/Cellar/node/24.1.0/bin/node"));
+    }
+    const files = [...SETTINGS].reverse().map(me.at).join("\n");
+    assert.ok(me.run("status").includes(`start a Node that was removed:\n${files}\nRepair them with`));
+    const out = me.run();
+    assert.match(out, /already up to date[\s\S]*t3_mcp_server_update and \{"name":"teamlead"/);
+    assert.ok(out.includes(`"command":"${link}"`), "the recovery tool has to start it the same way");
+    assert.match(me.run("status"), /up to date/);
+    for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /Cellar/);
+  });
 });

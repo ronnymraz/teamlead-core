@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setupFor } from "./config.mjs";
 import { cleanEnv, dirty, exclude, git, head, treeOf } from "./git.mjs";
 import { alive, atomic, CACHE, entries, fail, hash, locked, now, read, sleep } from "./store.mjs";
 
@@ -16,53 +17,60 @@ const save = (job) => atomic(file(job.key), JSON.stringify(job, null, 1) + "\n")
 const deadline = Date.now() + Number(process.env.TEAMLEAD_WAIT || 90) * 1000;
 const running = (job) => job?.status === "running" && alive(job.pid, Date.parse(job.at));
 
-/** In one project the same files, preparation and command give the same result, whichever checkout holds them. */
-const checkKey = ({ repo, check, setup }, commit) =>
-  hash(["check", repo, treeOf(repo, commit), setup, check].join("\0")).slice(0, 32);
+/** The one checkout of a repository in which everything is checked that lands. No agent works there. */
+export const landingFolder = (repo) => join(CACHE, "landing", hash(repo).slice(0, 16));
+
+/** Files that Git ignores can decide a check, so what passed in one checkout says nothing about another one. */
+const checkKey = (dir, { repo, saved, check }, commit) =>
+  hash(["check", dir, treeOf(repo, commit), saved.setup ?? "", check].join("\0")).slice(0, 32);
 
 /**
- * Checks one exact tree once. A pass is shared by everyone who needs that tree: worker, reviewer and landing.
+ * Checks one exact tree once in a checkout.
  * A failure is reported to one caller and then runs again when asked for again.
  */
 export function checkTree(dir, commit, settings, options) {
   const { repo: main, check: command, slots, minutes } = settings;
-  return run({ key: checkKey(settings, commit), dir, command, main, queued: true, slots, minutes }, options);
+  return run({ key: checkKey(dir, settings, commit), dir, command, main, queued: true, slots, minutes }, options);
 }
 
-/** What is already known about a tree, without running anything: passed, failed, running or null. */
+/** What is already known about a tree in the landing checkout: passed, failed, running or null. */
 export function knownCheck(commit, settings) {
-  const job = load(checkKey(settings, commit));
+  const job = load(checkKey(landingFolder(settings.repo), settings, commit));
   return job?.status === "running" && !running(job) ? null : job;
 }
 
-/** One preparation of a checkout. Every version of the files that say what to install needs its own. */
-function setupKey(dir, { repo, setup }, commit) {
-  const manifests = git(repo, "ls-tree", "-r", "-z", commit)
+/** How a checkout of a commit is prepared, or null. Every version of what it installs needs its own run. */
+function preparation(dir, settings, commit) {
+  const command = setupFor(settings, commit);
+  if (!command) return null;
+  const SUBMODULE = /^160000 /;
+  const installed = git(settings.repo, "ls-tree", "-r", "-z", commit)
     .split("\0")
-    .filter((line) => MANIFEST.test(basename(line.slice(line.indexOf("\t") + 1))));
-  return hash(["setup", dir, setup, ...manifests].join("\0")).slice(0, 32);
+    .filter((line) => SUBMODULE.test(line) || MANIFEST.test(basename(line.slice(line.indexOf("\t") + 1))));
+  return { command, key: hash(["setup", dir, command, ...installed].join("\0")).slice(0, 32) };
 }
 
 /** Whether preparing a checkout of this commit is known to fail. The checkout itself may not exist yet. */
-export const setupFails = (dir, settings, commit) =>
-  Boolean(settings.setup) && load(setupKey(dir, settings, commit))?.status === "failed";
+export function setupFails(dir, settings, commit) {
+  const needed = preparation(dir, settings, commit);
+  return needed !== null && load(needed.key)?.status === "failed";
+}
 
 /** A note in the worktree's own Git folder, so it disappears with the worktree. */
 const marker = (dir, name) => join(git(dir, "rev-parse", "--absolute-git-dir"), `teamlead-${name}`);
 /** Whether a job failed or was cut off in a checkout. It can have left anything there, also where Git does not look. */
 export const unfinished = (dir) => fs.existsSync(marker(dir, "unfinished"));
 
-/** Installs what a checkout needs, and again only when its manifests change. Returns null when nothing is needed. */
+/** Installs what a checkout needs, and again only when that changes. Returns null when nothing is needed. */
 export async function prepare(dir, settings) {
-  const { repo: main, setup: command, minutes } = settings;
-  if (!command) return null;
-  const key = setupKey(dir, settings, head(dir));
+  const { repo: main, minutes } = settings;
+  const needed = preparation(dir, settings, head(dir));
   const done = marker(dir, "setup");
-  if (read(done) === key) return null;
-  const job = await run({ key, dir, command, main, minutes, always: true });
+  if (!needed || read(done) === needed.key) return null;
+  const job = await run({ ...needed, dir, main, minutes, always: true });
   if (job.status === "passed") {
     ignoreLinks(dir, main);
-    atomic(done, key);
+    atomic(done, needed.key);
   }
   return job;
 }
@@ -165,7 +173,6 @@ export async function runJob(key) {
   if (job?.pid !== process.pid) fail("This is an internal command.");
   const release = job.queued ? await slot(job.slots) : () => {};
   const note = marker(job.dir, "unfinished");
-  const clean = !fs.existsSync(note); // Otherwise this can pass because of what an earlier job left.
   atomic(note, "");
   const started = Date.now();
   save({ ...job, started: now() });
@@ -197,7 +204,7 @@ export async function runJob(key) {
   const seconds = Math.round((Date.now() - started) / 1000);
   const passed = exit === 0;
   const left = dirty(job.dir).map((line) => line.slice(3)); // A check starts in a clean checkout, so it changed these.
-  if (passed && clean) fs.rmSync(note, { force: true });
+  if (passed) fs.rmSync(note, { force: true });
   await locked(join(jobs, ".lock"), () => {
     save({
       ...job,
@@ -205,7 +212,6 @@ export async function runJob(key) {
       exit,
       late,
       left,
-      clean,
       seconds,
       failures: job.failures + (passed ? 0 : 1),
       flaky: passed && job.failures > 0,
