@@ -236,9 +236,14 @@ export async function stopJobs(dir) {
 
 /** Waits for a place in the machine-wide queue, first come first served. */
 async function slot(slots) {
-  fs.mkdirSync(queue, { recursive: true, mode: 0o700 });
-  const ticket = `${Date.now()}-${process.pid}`;
-  atomic(join(queue, ticket), "");
+  // Tickets are written one at a time and each is later than all before it, so nobody can slip in ahead of a check
+  // that runs already.
+  const ticket = await locked(join(queue, ".lock"), () => {
+    const last = Math.max(0, ...entries(queue).map((name) => parseInt(name, 10) || 0));
+    const name = `${Math.max(Date.now(), last + 1)}-${process.pid}`;
+    atomic(join(queue, name), "");
+    return name;
+  });
   for (;;) {
     const ahead = fs.readdirSync(queue).filter((name) => {
       const [since, pid] = name.split("-").map(Number);

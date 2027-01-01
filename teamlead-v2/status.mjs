@@ -49,8 +49,10 @@ function view(run, change) {
       return change.round
         ? ["In review", "The reviewer checks the fix"]
         : ["In review", "An independent reviewer reads the final diff"];
-    case "judge":
-      return ["In review", `A judge decides which of ${plural(open, "finding")} to fix`];
+    case "judge": {
+      const undecided = openFindings(change).filter((finding) => !finding.decision).length;
+      return ["In review", `A judge decides whether ${plural(undecided, "finding")} must be fixed`];
+    }
     case "fix":
       return ["Fixing", change.task ? brief(change.task) : plural(open, "finding") + " to fix"];
     case "passed": {

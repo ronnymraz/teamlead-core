@@ -578,6 +578,8 @@ describe("the way of one change", { concurrency: 6 }, () => {
     commit(worker, { "a.txt": "good\n" });
     await hand(worker);
     assert.match(reviewer.brief, /F2[^\n]*Odd name/);
+    await submit(reviewer, block({ id: "F1", observed: "still bad" }, finding({ title: "Missing dot" })));
+    assert.equal(w.change("a").next, "A judge decides whether 1 finding must be fixed", "F1 has been decided");
   });
 
   test("a fix made on a side branch is shown to the reviewer, and other people's commits are not", async (t) => {

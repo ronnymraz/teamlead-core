@@ -40,6 +40,19 @@ describe("checks and setup", { concurrency: 6 }, () => {
     log.forEach((line, index) => assert.equal(line, index % 2 ? "end" : "start", `overlapping: ${log}`));
   });
 
+  test("a check waits for one that is running already, also when that one read the clock later", async (t) => {
+    const w = world(t, { settings: { slots: "1" } });
+    const queue = join(w.env.TEAMLEAD_CACHE, "queue");
+    const running = join(queue, `${Date.now() + 600_000}-${process.pid}`);
+    fs.mkdirSync(queue, { recursive: true });
+    fs.writeFileSync(running, "");
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    assert.match(await hurried(worker).tl("finish"), /waiting for its turn/);
+    fs.rmSync(running);
+    assert.match(await worker.tl("finish"), /ready for review/);
+  });
+
   test("a check that is killed while someone waits is reported, and asking again runs it again", async (t) => {
     const w = world(t, {
       files: { "check.sh": 'test -e a.txt || exit 0; test -e "$TEAMLEAD_MAIN/../fast" || sleep 5\n' },
