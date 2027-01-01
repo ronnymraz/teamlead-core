@@ -124,6 +124,14 @@ describe("hunt landing", { concurrency: 4 }, () => {
     assert.throws(() => w.landed("a.txt"), "the run was stopped");
   });
 
+  test("a base branch that requires a linear history gets the change by squash", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.linear = true));
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
   test("a conflict that only GitHub sees is solved by the merge that was already checked", async (t) => {
     const w = world(t, { github: true, settings: { land: "ask" }, files: { ".gitattributes": "NOTES.md merge=union\n", "NOTES.md": "# Notes\n" } });
     const { workers } = await begin(w, [change("a")]);

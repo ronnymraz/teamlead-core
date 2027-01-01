@@ -468,23 +468,20 @@ async function publish(at, landing, batch) {
       );
     // Merge only onto the base that was checked. If it moved in the last seconds, look again first.
     if (!contains(repo, batch.final, fetchBase(repo, config)) || !wanted(at, batch)) return true;
-    const merged = gh([
-      "pr",
-      "merge",
-      landing.pr,
-      "--repo",
-      config.github,
-      mergeMethod(config),
-      "--match-head-commit",
-      commit,
-    ]);
+    let merged;
+    const place = ["--repo", config.github, "--match-head-commit", commit];
+    // A rule on the branch can forbid a method that the repository allows. Then the next one is tried.
+    for (const method of mergeMethods(config)) {
+      merged = gh(["pr", "merge", landing.pr, ...place, method]);
+      if (!merged.code || !/not allowed|merge commits|linear/i.test(merged.err)) break;
+    }
     for (let tries = 0; tries < 10; tries++, await sleep(1500))
       if (view(config, landing).state === "MERGED") return true;
     return leave("blocked", `GitHub has not merged ${landing.pr} yet. ${merged.err}`.trim());
   }
 }
 
-function mergeMethod(config) {
+function mergeMethods(config) {
   const allowed = ghJson([
     "repo",
     "view",
@@ -492,7 +489,11 @@ function mergeMethod(config) {
     "--json",
     "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed",
   ]);
-  return allowed.mergeCommitAllowed ? "--merge" : allowed.squashMergeAllowed ? "--squash" : "--rebase";
+  return [
+    ...(allowed.mergeCommitAllowed ? ["--merge"] : []),
+    ...(allowed.squashMergeAllowed ? ["--squash"] : []),
+    ...(allowed.rebaseMergeAllowed ? ["--rebase"] : []),
+  ];
 }
 
 /** Records that a landing is on the base branch. */
