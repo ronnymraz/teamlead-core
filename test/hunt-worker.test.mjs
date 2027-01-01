@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { describe, test } from "node:test";
+import { approval, begin, block, calls, change, commit, finding, launchAll, pass, submit, until, world } from "./world.mjs";
+
+const fixAll = (...ids) => ({
+  rulings: ids.map((id) => ({ id, decision: "fix", reason: "seen", outcome: "it works" })),
+});
+async function hand(worker, args = "finish") {
+  const agents = [];
+  for (const call of calls(await worker.tl(args)))
+    agents.push(call.tool === "delegate_task" ? await worker.launch(call) : await worker.send(call));
+  return agents;
+}
+
+describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
+  test("a verdict on an older commit is not counted for the version that replaced it", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const [reviewer] = await hand(worker); // Reads the first version for a while.
+    const [message] = calls(await w.lead.tl(["retry", "a", "Also write c.txt."]), "t3_thread_send");
+    await w.lead.send(message);
+    const second = commit(worker, { "c.txt": "never reviewed\n" });
+    const [again] = calls(await worker.tl("finish")); // The reviewer is about to answer and has not read it.
+    assert.equal(again.tool, "t3_thread_send");
+    const answer = await reviewer.try(["verdict", reviewer.first[1]], approval());
+    assert.notEqual(w.change("a").state, "passed", `${second} passed on a review of the version before it`);
+    assert.ok(!answer.ok);
+    await worker.send(again);
+    await submit(reviewer, approval());
+    assert.match(await worker.tl("finish"), /is done/);
+  });
+});

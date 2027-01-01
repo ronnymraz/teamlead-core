@@ -321,7 +321,7 @@ export async function review(ref, slot) {
     if (reviewer.thread && reviewer.thread !== me)
       fail('Another reviewer has this review. End your turn and reply "duplicate".');
     atReviewedCommit(change, 'The worker has newer commits. End your turn and reply "branch moved".');
-    Object.assign(reviewer, { thread: me, startedAt: now() });
+    Object.assign(reviewer, { thread: me, startedAt: now(), commit: change.head });
   });
   const { run, change } = again(found);
   const config = settings(change.repo, run.land);
@@ -374,10 +374,14 @@ export async function verdict(ref, slot, input) {
   const answer = parse(input);
   const findings = Array.isArray(answer.findings) ? answer.findings : [];
   const me = thread();
-  await edit(found, (change) => {
+  await edit(found, (change, run) => {
     const reviewer = change.reviewers.find((entry) => entry.slot === slot && entry.pending && entry.thread === me);
     if (change.state !== "review" || !reviewer)
       fail("This review is not yours, or its verdict is already in. End your turn.");
+    if (reviewer.commit !== change.head)
+      fail(
+        `The change has a newer version than the one you looked at. Run ${text.tlFor(run, change, "review", slot === "risk" ? " risk" : "")} and look at that one.`,
+      );
     const open = openFindings(change).filter((finding) => finding.by === slot);
     const problems = verdictProblems(answer, findings, open);
     if (problems.length) fail(problems.join("\n"));
