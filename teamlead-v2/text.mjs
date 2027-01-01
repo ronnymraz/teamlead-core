@@ -197,7 +197,7 @@ export const waitForJudge = (run, change) =>
 const VERDICT = `{
   "verdict": "approve or block",
   "summary": "one or two sentences",
-  "tried": ["what you ran on the main path and what happened", "an adjacent or failing path you chose and what happened"],
+  "tried": ["what you ran for a \"done when\" line and what happened, one entry per line", "another path you chose and what happened"],
   "findings": [
     {
       "title": "short name of the defect",
@@ -228,13 +228,16 @@ Another reviewer covers general correctness. You cover what makes this change ri
 - Concurrency: two requests at once, and a crash between two writes.
 `;
 
-const LOOK_FOR = `LOOK FOR
-1. Does it do what was asked? Use it the way a user would, then go through every "done when" line.
-2. Follow every caller and every reader of what changed. Do they all agree with the new behavior?
-3. Cases that really happen here: empty, duplicate, failed, retried, interrupted, concurrent. Can each one finish?
-4. What worked before. Compare with the base where behavior could have shifted, including files and data written by the previous version.
-5. Where the same rule belongs in several places, is it in all of them?
-6. Would the new tests fail without the change, and do they use values the real system produces?
+const HOW_TO_REVIEW = `HOW TO REVIEW
+Nobody reads this whole change again after you. Later rounds look only at the fixes, so what you miss is shipped. Do not stop at the first defects you find.
+
+1. Before you read the code, list from the request alone the situations in which this has to work and the ways it could go wrong. Check all of them.
+2. Use it the way a user would, through its real entry points and with realistic values. Go through every "done when" line.
+3. Follow every caller and every reader of what changed, also in files the diff does not touch. Do they all agree with the new behavior?
+4. Try what really happens here: empty, duplicate, failed, retried, interrupted, concurrent, stopped and continued. Can each one finish?
+5. Compare with the base where behavior could have shifted, including files and data that the previous version wrote.
+6. Would the new tests fail without the change? Do they use values the real system produces?
+7. Go through the diff once more, hunk by hunk, and ask what input or state breaks it. Where you found a defect, look for the same mistake in its siblings.
 `;
 
 const MAY_EDIT =
@@ -271,7 +274,7 @@ WHAT TO REVIEW
 ${settings.check ? `The project checks passed on exactly this commit: ${settings.check}\nTheir log: ${change.checkLog}\nDo not run the whole suite again. Run what proves or disproves a specific doubt.` : "This project has no automatic checks, so try the change by hand."}
 ${MAY_EDIT}
 ${section("STILL OPEN FROM AN EARLIER REVIEW", findings.length ? open : "")}${decided(change)}
-${reviewer.slot === "risk" ? RISK_FOCUS : LOOK_FOR}
+${reviewer.slot === "risk" ? RISK_FOCUS : HOW_TO_REVIEW}
 WHAT BLOCKS
 Block only for a defect you reproduced on this commit, that ordinary use or a realistic failure reaches, and that matters: wrong results, lost or damaged data, something that used to work, a security hole, or a "done when" line that is not met. Name who reaches it. State the broken rule once for its whole class instead of one finding per example.
 Everything else is a note: style, unlikely combinations, code nothing calls, ideas. Notes do not block. If nothing blocks, approve.

@@ -388,15 +388,20 @@ const notes = (value) => [value ?? []].flat().filter(filled);
 
 const FINDING = ["title", "where", "impact", "steps", "expected", "observed", "rule"];
 
-function verdictProblems(answer, findings, open) {
+/** What is wrong with an answer. `paths` is how many things its reviewer had to try. */
+function verdictProblems(answer, findings, open, paths) {
   const problems = [];
   if (!["approve", "block"].includes(answer.verdict)) problems.push('verdict must be "approve" or "block".');
   if (answer.verdict === "approve" && findings.length)
     problems.push("An approval has no findings. Move them to notes, or block.");
   if (answer.verdict === "block" && !findings.length) problems.push("A block needs at least one finding.");
   if (!filled(answer.summary)) problems.push("summary is missing.");
-  if (notes(answer.tried).length < 2)
-    problems.push("tried needs at least two entries: the main path, and one adjacent or failing path you chose.");
+  if (notes(answer.tried).length < paths)
+    problems.push(
+      paths > 2
+        ? `tried needs at least ${paths} entries: one for each "done when" line, and another path you chose.`
+        : "tried needs at least two entries: the main path, and another one you chose.",
+    );
   for (const [index, finding] of findings.entries()) {
     const known = finding.id && open.some((entry) => entry.id === finding.id);
     if (finding.id && !known)
@@ -424,7 +429,8 @@ export async function verdict(ref, slot, input) {
         `The change has a newer version than the one you looked at. Run ${text.tlFor(run, change, "review", slot === "risk" ? " risk" : "")} and look at that one.`,
       );
     const open = openFindings(change).filter((finding) => finding.by === slot);
-    const problems = verdictProblems(answer, findings, open);
+    const whole = slot !== "risk" && !reviewer.head; // The first review of everything that was asked.
+    const problems = verdictProblems(answer, findings, open, whole ? change.accept.length + 1 : 2);
     if (problems.length) fail(problems.join("\n"));
     if (slot !== "risk") restore(change);
     for (const finding of open) {

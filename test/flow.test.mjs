@@ -165,6 +165,23 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.equal(w.change("a").state, "judge");
   });
 
+  test("the first review says what was tried for every line of done when", async (t) => {
+    const w = world(t);
+    const accept = ["a.txt exists", "it has one line", "b.txt is unchanged"];
+    const { a: worker } = (await begin(w, [change("a", { accept })])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    const [reviewer] = await hand(worker);
+    const verdict = ["verdict", reviewer.first[1]];
+    const tried = ["ls: a.txt", "wc: 1", "git diff: nothing", "twice: the same"];
+    await reviewer.refuses(verdict, /tried needs at least 4 entries: one for each "done when" line/, block());
+    await reviewer.tl(verdict, { ...block(), tried });
+    await submit((await hand(worker))[0], fixAll("F1"));
+    commit(worker, { "a.txt": "good\n" });
+    await hand(worker);
+    await submit(reviewer, approval()); // Only the fix, so two are enough.
+    assert.match(await worker.tl("finish"), /is done/);
+  });
+
   test("a reviewer may break things in the worker's checkout but not commit there", async (t) => {
     const w = world(t);
     const { a: worker } = (await begin(w, [change("a")])).workers;
