@@ -23,6 +23,7 @@ export class World {
     this.home = join(this.dir, "home");
     this.requests = new Map();
     this.tracked = [];
+    this.prefix = "t3"; // People can set another one for the branches that T3 makes.
     fs.mkdirSync(this.root);
     fs.mkdirSync(this.home);
     this.env = {
@@ -226,11 +227,11 @@ export class Agent {
     let branch;
     if (isolation === "worktree") {
       const { tracked, root } = this.world;
-      branch = `t3/${id.slice(0, 8)}`;
+      branch = `${this.world.prefix}/${id.slice(0, 8)}`;
       const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", branch, dir, "HEAD");
       // A project with several folders gets a checkout of each, placed like the originals.
       const places = tracked.map((repo) => relative(root, repo));
-      const folder = `t3-${id.slice(0, 8)}-${id.slice(-16)}`;
+      const folder = `${branch.replaceAll("/", "-").slice(0, 23)}-${id.slice(-16)}`;
       cwd = join(this.world.dir, "t3", folder, places.some((place) => place.startsWith("..")) ? "app" : "");
       add(this.cwd, cwd);
       for (const place of places) add(join(root, place), join(cwd, place));

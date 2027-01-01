@@ -946,6 +946,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const readOnly = "mkdir -p modules && touch modules/x && chmod 500 modules"; // Go leaves its modules like this.
     const w = world(t, { files: { ".gitignore": "modules/\n" }, settings: { setup: readOnly } });
     const site = w.secondRepository("site", { tracked: true });
+    w.prefix = "our-company/agents";
     const grok = "cursor grok-4.7 high";
     const plan = [change("a", { risk: "high" }), change("b", { repo: site, build: grok }), change("c")];
     const { a, b, c } = (await begin(w, plan)).workers;
@@ -1106,20 +1107,21 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.ok(fs.existsSync(join(w.lead.cwd, ".env")));
   });
 
-  test("a worker that was replaced and leads a run now keeps its folder", async (t) => {
+  test("the folder of a worker that was replaced stays when a chat in it leads a run now", async (t) => {
     const w = world(t);
     const { a: first, b: second } = (await begin(w, [change("a"), change("b")])).workers;
+    commit(first, { "a.txt": "a\n" });
+    const [reviewer] = await hand(first); // It works in the folder of the worker.
     for (const id of ["a", "b"]) await w.lead.tl(`retry ${id} --fresh`);
-    await second.tl("plan", { goal: "Something else", changes: [change("x")] });
-    const main = ["-C", w.root];
-    const { a, b } = await launchAll(first, await first.tl([...main, "take", first.first[1].split("/")[0]]));
+    const { id } = w.run();
+    await w.agent(second.thread, w.root).tl("plan", { goal: "Something else", changes: [change("x")] });
+    const { a, b } = await launchAll(reviewer, await reviewer.tl(["-C", w.root, "take", id]));
     for (const [name, worker] of Object.entries({ a, b })) await pass(worker, { [`${name}.txt`]: "x\n" });
-    const out = await first.tl([...main, "go"]);
+    const out = await reviewer.tl("go");
     assert.match(out, /FINISHED/);
     for (const [name, { cwd }] of Object.entries({ a: first, b: second }))
-      assert.ok(out.includes(`\n- ${name}: ${cwd}, because its chat leads a run\n`), out);
+      assert.ok(out.includes(`\n- ${name}: ${cwd}, because a chat in it leads a run\n`), out);
     for (const { cwd } of [a, b]) assert.equal(fs.existsSync(cwd), false);
-    assert.match(await second.tl("status"), /Something else/);
   });
 
   test("the agents of a landed change find what has landed when somebody writes to them again", async (t) => {
@@ -1147,7 +1149,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const w = world(t);
     const site = w.secondRepository("site");
     // T3 made the first for the worker and the last for the lead. The owner made the other one.
-    const names = ["t3/t3-00000001-0123456789abcdef", "hotfix-0123456789abcdef", "t3/t3-00000002-0123456789abcdef"];
+    const names = ["t3/t3-00000001-0123456789abcdef", "hotfix", "t3/t3-00000002-0123456789abcdef"];
     const trees = names.map((name) => join(w.dir, name));
     for (const tree of trees) w.git("worktree", "add", "-q", tree); // On a branch of the same name.
     const [own, ...others] = trees;

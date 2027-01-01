@@ -13,13 +13,14 @@ const WORK = join(CACHE, "work");
 const nameOf = (run, { id, attempt }) => `${run.id}_${id}${attempt > 1 ? `.${attempt}` : ""}`;
 
 /**
- * The folder that T3 made for this agent. In a project with several repositories it holds a checkout of each. Null for
- * a chat that TeamLead did not launch for this change, and for an agent that was put in someone else's folder.
+ * The folder that T3 made for this agent. Its name ends with a hash, and in a project with several repositories it holds
+ * a checkout of each. Null for a chat that TeamLead did not launch for this change, and for an agent that was put in
+ * someone else's folder.
  */
 function home(run, change) {
   // T3 names a thread after the request that launched it. Only Cursor does not tell its agents what theirs is.
   const launched = [`${run.id}.${change.id}.`, "cursor:"].some((part) => thisThread().includes(part));
-  const folder = launched && startedIn?.match(/^.*\/t3-[0-9a-f]{8}-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
+  const folder = launched && startedIn?.match(/^.*-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
   const taken = [run.leadDir, ...run.changes.map(({ dir }) => dir)].filter(Boolean);
   return folder && !taken.some((dir) => within(folder, dir)) ? folder : null;
 }
@@ -148,11 +149,13 @@ async function clear(change, { dir: folder, branch, scratch }) {
 /** Removes the folders that were made for the agents of a landed change. Returns what stays, with the reason. */
 export async function vacate(run, change) {
   const folders = change.folders ?? [];
-  const leads = openRuns(run.root).map(({ lead }) => lead);
+  const runs = openRuns(run.root);
   const stays = [];
   for (const entry of folders) {
-    const why = leads.includes(entry.thread)
-      ? "its chat leads a run"
+    // A reviewer that leads a run now sits in the folder of its worker.
+    const leads = ({ lead, leadDir }) => lead === entry.thread || (leadDir && within(entry.dir, leadDir));
+    const why = runs.some(leads)
+      ? "a chat in it leads a run"
       : await clear(change, entry).catch(
           ({ message }) => `it cannot be read completely (${message.replaceAll("\n", " ")})`,
         );
