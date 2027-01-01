@@ -142,4 +142,15 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     const [second] = calls(await worker.tl("finish"));
     assert.notEqual(second.input.clientRequestId, first.input.clientRequestId, "T3 answers with the one that ended");
   });
+
+  test("a new worker is told which findings are open", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    await submit((await hand(worker))[0], block());
+    await submit((await hand(worker))[0], fixAll("F1"));
+    const { a: next } = await launchAll(w.lead, await w.lead.tl(["retry", "a", "--fresh", "Try another way."]));
+    assert.match(next.brief, /F1 {2}Wrong text/);
+    assert.match(await next.tl("finish"), /F1 {2}Wrong text/, "the rejected version is not reviewed again");
+  });
 });

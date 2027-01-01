@@ -93,7 +93,8 @@ export async function start(ref, attempt = 1) {
   }
   const rules = join(change.repo, ".teamlead/rules.md");
   const brief = text.workerBrief(run, change, config, fs.existsSync(rules) ? rules : null);
-  return change.state === "building" ? brief : `${brief}\n\nWHERE IT STANDS\n${next(found)}`;
+  const fresh = change.state === "building" && !openFindings(change).length;
+  return fresh ? brief : `${brief}\n\nWHERE IT STANDS\n${next(found)}`;
 }
 
 /** Uses the checkout T3 made for this worker, or makes one when the worker sits in someone else's. */
@@ -155,7 +156,7 @@ async function submit(found) {
     fail(`The checkout is not on ${change.branch}. Put your commits on that branch, then run this again.`);
   const commit = head(dir);
   const unfinished = openFindings(change).length || (onto && !contains(dir, commit, onto));
-  if (change.state === "fix" && commit === change.head && unfinished) return next(found);
+  if (["building", "fix"].includes(change.state) && commit === change.head && unfinished) return next(found);
   if (onto && !contains(dir, commit, onto))
     fail(`This has to contain what it lands with. Run "git merge ${onto}", resolve it, commit and run this again.`);
   const base = reviewBase(change, config);
@@ -227,6 +228,7 @@ function next({ run, change }) {
       return text.waitForReview(run, change);
     case "judge":
       return text.waitForJudge(run, change);
+    case "building":
     case "fix":
       return text.fixBrief(run, change, openFindings(change));
     case "passed":
