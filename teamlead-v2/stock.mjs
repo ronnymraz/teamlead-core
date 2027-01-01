@@ -2,6 +2,7 @@
 // T3 starts it with each session and supplies the thread it runs in.
 import { createInterface } from "node:readline";
 import { guard, hasOpenRun, recover } from "./recover.mjs";
+import { startedIn } from "./store.mjs";
 
 const PROTOCOLS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const thread = process.env.T3CODE_THREAD_ID;
@@ -20,9 +21,9 @@ function check() {
       true,
     );
   try {
-    const role = recover(process.cwd(), thread);
+    const role = recover(startedIn, thread);
     // Cursor's shell does not know its T3 thread, so its agents are on record under another name.
-    const worker = hasOpenRun(process.cwd())
+    const worker = hasOpenRun(startedIn)
       ? " If a TeamLead run launched you, run the command in your task again instead."
       : "";
     return say(role || `No TeamLead role in this thread. Continue normally and do not mention this check.${worker}`);

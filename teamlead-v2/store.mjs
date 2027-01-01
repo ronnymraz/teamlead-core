@@ -8,13 +8,16 @@ import { describe } from "./status.mjs";
 
 export const VERSION = 3;
 export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
-/** Where the agent ran this command. With -C the working folder becomes the project that holds the run. */
-export let startedIn = null;
-try {
-  startedIn = process.cwd();
-} catch {
-  // T3 has removed that folder since.
+/** The folder that this command works in, or null when it was removed since. */
+export function workingFolder() {
+  try {
+    return process.cwd();
+  } catch {
+    return null;
+  }
 }
+/** Where the agent ran this command. With -C the working folder becomes the project that holds the run. */
+export const startedIn = workingFolder();
 
 /** An expected failure. The CLI prints its message without a stack and exits 1. */
 export class Problem extends Error {}
@@ -124,10 +127,12 @@ export function entries(dir) {
 }
 
 /**
- * The main checkout of the repository that contains cwd, or null outside one and for a bare repository.
+ * The main checkout of the repository that contains cwd, or null outside one, for a bare repository and for a folder
+ * that was removed.
  * Reads Git's own pointer files, so hooks never run Git in an unknown folder.
  */
 export function mainCheckout(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) return null;
   for (let dir = fs.realpathSync(cwd); ; dir = dirname(dir)) {
     const pointer = join(dir, ".git");
     const stat = fs.statSync(pointer, { throwIfNoEntry: false });

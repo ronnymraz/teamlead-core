@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The TeamLead command line. Every command prints what to do next.
-import { Problem, read, thisThread } from "./store.mjs";
+import { Problem, read, thisThread, workingFolder } from "./store.mjs";
 
 const HELP = `Lead
   tl                          where the run stands, or how this project is set up
@@ -111,7 +111,7 @@ async function main([...args]) {
       return (await worker()).ruling(first, await input());
     case "recover":
       return (
-        (await import("./recover.mjs")).recover(process.cwd(), thisThread()) ||
+        (await import("./recover.mjs")).recover(workingFolder(), thisThread()) ||
         "No TeamLead role in this thread. Continue normally."
       );
     // Internal, started in the background by other commands.

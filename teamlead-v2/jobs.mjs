@@ -85,6 +85,28 @@ export function renew(repo, commit) {
   atomic(marker(dir, "state"), "new");
 }
 
+/**
+ * Deletes folders. Some commands make theirs read-only, as Go does with the modules that it downloads. Files stay as
+ * they are, because package managers share them between checkouts.
+ */
+const DELETE = 'for path; do rm -rf "$path" || { find "$path" -type d -exec chmod u+rwx {} +; rm -rf "$path"; }; done';
+const outOfTheWay = () => entries(landings).flatMap((name) => (/\.old-/.test(name) ? [join(landings, name)] : []));
+
+/** Removes a worktree. `shared` is the Git folder of its repository. Its files are only moved away, see sweep. */
+export function discard(shared, dir) {
+  fs.mkdirSync(landings, { recursive: true, mode: 0o700 });
+  try {
+    fs.renameSync(dir, join(landings, `${hash(dir).slice(0, 16)}.old-${Date.now()}`));
+  } catch {
+    spawnSync("sh", ["-c", DELETE, "sh", dir], { stdio: "ignore" }); // It is on another disk.
+  }
+  tryGit(shared, "worktree", "remove", "--force", dir); // What Git knows of it.
+}
+
+/** Deletes in the background what was moved away. A large worktree takes a minute, and nobody has to wait for it. */
+export const sweep = () =>
+  spawn("sh", ["-c", DELETE, "sh", ...outOfTheWay()], { detached: true, stdio: "ignore" }).unref();
+
 /** Installs what a checkout needs, and again only when that changes. Returns null when nothing is needed. */
 export async function prepare(dir, settings) {
   const needed = preparation(dir, settings, head(dir));
@@ -382,11 +404,7 @@ function prune() {
       .map((name) => join(folder, name));
   const unused = (path) => Date.now() - (fs.statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > FORTNIGHT;
   const old = [...files(jobs, /^[^.]/), ...files(landings, /^[0-9a-f]+$/)].filter(unused);
-  // Some commands make folders read-only, as Go does with the modules that it downloads. Files stay as they are, because
-  // package managers share them between checkouts.
-  const script = 'rm -rf "$1" || { find "$1" -type d -exec chmod u+rwx {} +; rm -rf "$1"; }';
-  for (const path of [...old, ...files(landings, /\.old-/)])
-    spawnSync("sh", ["-c", script, "sh", path], { stdio: "ignore" });
+  spawnSync("sh", ["-c", DELETE, "sh", ...old, ...outOfTheWay()], { stdio: "ignore" });
 }
 const FORTNIGHT = 14 * 86_400_000;
 

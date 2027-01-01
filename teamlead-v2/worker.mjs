@@ -1,23 +1,10 @@
 // The steps of one change, run by its worker, its reviewers and its judge. Each command says what comes next.
-import fs from "node:fs";
-import { join, relative, resolve } from "node:path";
 import { agentName, family, host, settings } from "./config.mjs";
-import { contains, detach, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
-import { checkTree, knownCheck, prepare, progress, stopJobs, tail } from "./jobs.mjs";
+import { checkout, remember, stand } from "./folders.mjs";
+import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
+import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
 import { addReviewer, assign, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
-import {
-  CACHE,
-  entries,
-  fail,
-  loadRun,
-  mainCheckout,
-  now,
-  openRuns,
-  quote,
-  startedIn,
-  thisThread,
-  update,
-} from "./store.mjs";
+import { fail, loadRun, mainCheckout, now, openRuns, quote, thisThread, update, workingFolder } from "./store.mjs";
 import { flaked, INACTIVE, inProgress, openFindings, squashes, to, undelivered } from "./status.mjs";
 import * as text from "./text.mjs";
 
@@ -28,7 +15,7 @@ export const thread = () =>
 
 /** Finds a change from RUN/CHANGE, or from the thread that already works on it. */
 function find(ref) {
-  const root = mainCheckout(process.cwd()) ?? fail("This is not a Git repository.");
+  const root = mainCheckout(workingFolder()) ?? fail(text.NO_REPOSITORY);
   if (ref) {
     const [id, name] = ref.split("/");
     const run = loadRun(root, id);
@@ -79,6 +66,7 @@ export async function start(ref, attempt = 1) {
       if (change.build === "lead" && change.builder.family !== host()) assign(change, settings(change.repo, run));
       const stage = change.stage ?? "building"; // A new worker takes over where the last one was.
       Object.assign(change, { thread: thread(), host: host(), stage: null });
+      remember(run, change);
       to(change, stage, stage === "building" ? "started" : stage);
     }
     mine(change);
@@ -106,49 +94,6 @@ export async function start(ref, attempt = 1) {
   const brief = text.workerBrief(run, change, config);
   const fresh = change.state === "building" && !openFindings(change).length;
   return fresh ? brief : `${brief}\n\nWHERE IT STANDS\n${next(found)}`;
-}
-
-/**
- * The checkout of a repository that T3 made for this agent, or null when the agent sits in someone else's.
- * T3 lays out the repositories of a project like the originals, so the others are found from the one it started in.
- */
-function given(run, repo) {
-  const taken = [repo, run.leadDir, ...run.changes.map((change) => change.dir)];
-  const here = tryGit(startedIn, "rev-parse", "--show-toplevel").out;
-  const home = here && !taken.includes(here) && mainCheckout(here);
-  const dir = home && resolve(here, relative(home, repo));
-  return dir && !taken.includes(dir) && fs.existsSync(dir) && mainCheckout(dir) === repo ? dir : null;
-}
-
-const WORK = join(CACHE, "work");
-/**
- * Names the folders and the branch of one attempt at a change. Ids hold neither of the separators, so no two can be
- * the same.
- */
-const nameOf = (run, { id, attempt }) => `${run.id}_${id}${attempt > 1 ? `.${attempt}` : ""}`;
-/** The checkouts that TeamLead itself made for a change, in all its attempts. */
-export const ownFolders = (run, { id }) =>
-  entries(WORK)
-    .filter((name) => name.split(".")[0] === nameOf(run, { id }))
-    .map((name) => join(WORK, name));
-
-/** Uses the checkout T3 made for this worker, or makes one. */
-function checkout(run, change) {
-  const { repo } = change;
-  const own = given(run, repo);
-  const name = nameOf(run, change);
-  const branch = `teamlead/${name}`;
-  const dir = own ?? join(WORK, name);
-  const exists = tryGit(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).code === 0;
-  const from = change.resume ?? change.base;
-  if (!own && !fs.existsSync(dir))
-    git(repo, "worktree", "add", "--quiet", ...(exists ? [dir, branch] : ["-b", branch, dir, from]));
-  else if (git(dir, "branch", "--show-current") !== branch) {
-    const edits = dirty(dir);
-    if (edits.length) fail(`This checkout already has uncommitted files, so it cannot be used:\n${edits.join("\n")}`);
-    git(dir, "switch", "--quiet", ...(exists ? [branch] : ["-c", branch, from]));
-  }
-  return { dir, branch };
 }
 
 /** Whether it is the worker's turn. */
@@ -376,24 +321,6 @@ function restore(
   resetTo(change.dir, change.head);
 }
 
-/**
- * Where a reviewer works: normally in the worker's checkout. The second reviewer works at the same time, in the one
- * that T3 made for it, if that is clean and nobody else's. Otherwise TeamLead makes one.
- */
-async function stand(run, change, reviewer) {
-  if (reviewer.slot !== "risk") return change.dir;
-  const known = fs.existsSync(reviewer.dir ?? "") && reviewer.dir;
-  // What it has begun there stays, and so does a setup.
-  if (known && reviewer.commit === change.head && head(known) === change.head) return known;
-  const own = given(run, change.repo);
-  const name = `${nameOf(run, change)}.risk${reviewer.tries > 1 ? reviewer.tries : ""}`; // One may still be running.
-  const dir = known || (own && !dirty(own).length ? own : join(WORK, name));
-  await stopJobs(dir);
-  if (fs.existsSync(dir)) resetTo(dir, "HEAD");
-  detach(change.repo, dir, change.head);
-  return dir;
-}
-
 /** Makes sure that whoever judges a change neither wrote it nor runs on its author's provider by accident. */
 function outsider(change, agent) {
   const me = thread();
@@ -417,13 +344,14 @@ export async function review(ref, slot) {
     );
   };
   working(found.run);
-  await edit(found, (change) => {
+  await edit(found, (change, run) => {
     const reviewer = pending(change);
     const me = outsider(change, reviewer.agent);
     if (reviewer.thread && reviewer.thread !== me)
       fail('Another reviewer has this review. End your turn and reply "duplicate".');
     begin(change, reviewer);
     if (!reviewer.thread) reviewer.dir = null; // It belonged to one that ended.
+    if (slot === "risk") remember(run, change, true);
     Object.assign(reviewer, { thread: me, startedAt: now() });
   });
   const { run, change } = again(found);

@@ -1,9 +1,10 @@
 // A throwaway project with real Git repositories, real TeamLead commands and stand-ins for T3 and GitHub.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -74,7 +75,10 @@ export class World {
     for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
       this.gitIn(dir, "config", `teamlead.${name}`, value);
   }
-  /** Another repository beside this one. A tracked one belongs to the T3 project, so T3 gives each child a checkout. */
+  /**
+   * Another repository, beside this one or at a path in it. A tracked one belongs to the T3 project, so T3 gives each
+   * child a checkout.
+   */
   secondRepository(name, { tracked } = {}) {
     const dir = join(this.dir, name);
     if (tracked) this.tracked.push(dir);
@@ -218,12 +222,14 @@ export class Agent {
     let cwd = this.cwd;
     if (isolation === "worktree") {
       const name = clientRequestId.replaceAll("/", "-");
-      const { tracked } = this.world;
+      const { tracked, root } = this.world;
       const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", `t3/${name}`, dir, "HEAD");
       // A project with several folders gets a checkout of each, placed like the originals.
-      cwd = join(this.world.dir, "t3", name, tracked.length ? "app" : "");
+      const places = tracked.map((repo) => relative(root, repo));
+      const folder = `${name}-${createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
+      cwd = join(this.world.dir, "t3", folder, places.some((place) => place.startsWith("..")) ? "app" : "");
       add(this.cwd, cwd);
-      for (const repo of tracked) add(repo, join(cwd, "..", basename(repo)));
+      for (const place of places) add(join(root, place), join(cwd, place));
     }
     const child = this.world.agent(thread, cwd, PROVIDERS[target.providerInstanceId]);
     child.target = target;
@@ -232,6 +238,15 @@ export class Agent {
     this.children[thread] = child;
     child.brief = await child.tl(child.first);
     return child;
+  }
+  /** Before a turn begins, T3 makes the checkouts again that were removed, here on the branch that it made for them. */
+  wake() {
+    const { root, tracked } = this.world;
+    for (const place of ["", ...tracked.map((repo) => relative(root, repo))]) {
+      const dir = join(this.cwd, place);
+      const branch = `t3/${this.thread.replace("thread:delegated-task:", "").replaceAll("/", "-")}`;
+      if (!fs.existsSync(dir)) this.world.gitIn(join(root, place), "worktree", "add", "-q", dir, branch);
+    }
   }
   /** Delivers a t3_thread_send call and returns the child after it ran the command in the message. */
   async send(call, family = this) {
