@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The TeamLead command line. Every command prints what to do next.
-import { Problem, read } from "./store.mjs";
+import { Problem, read, thisThread } from "./store.mjs";
 
 const HELP = `Lead
   tl                          where the run stands, or how this project is set up
@@ -107,7 +107,7 @@ async function main([...args]) {
       return (await worker()).ruling(first, await input());
     case "recover":
       return (
-        (await import("./recover.mjs")).recover(process.cwd(), process.env.T3CODE_THREAD_ID) ||
+        (await import("./recover.mjs")).recover(process.cwd(), thisThread()) ||
         "No TeamLead role in this thread. Continue normally."
       );
     // Internal, started in the background by other commands.
@@ -124,7 +124,8 @@ try {
   const output = await main(process.argv.slice(2));
   if (output) console.log(output);
 } catch (error) {
-  if (!(error instanceof Problem)) throw error;
-  console.error(error.message);
+  const disk = ["EACCES", "EPERM", "EROFS", "ENOSPC"].includes(error.code);
+  if (!disk && !(error instanceof Problem)) throw error;
+  console.error(disk ? `TeamLead cannot use a file it needs. ${error.message}` : error.message);
   process.exitCode = 1;
 }

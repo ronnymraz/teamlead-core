@@ -16,6 +16,14 @@ export function fail(message) {
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export const now = () => new Date().toISOString();
+/** Text as one word for a shell. */
+export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+/** This agent's T3 thread, or null. Cursor's shell does not carry it, so its own conversation id stands in. */
+export function thisThread() {
+  const { T3CODE_THREAD_ID, CURSOR_CONVERSATION_ID } = process.env;
+  return T3CODE_THREAD_ID || (CURSOR_CONVERSATION_ID ? `cursor:${CURSOR_CONVERSATION_ID}` : null);
+}
 
 export function read(file) {
   try {
@@ -132,18 +140,43 @@ export function mainCheckout(cwd) {
 const RUN_ID = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const MAX_BYTES = 900_000; // The dashboard reads at most 1 MiB per file.
 
-export function runsFolder(root) {
+export const runsFolder = (root) => join(root, ".teamlead", "runs");
+
+/** Only one command at a time changes the runs of a project. */
+function exclusively(root, fn) {
   for (const part of [".teamlead", ".teamlead/runs"])
     if (fs.lstatSync(join(root, part), { throwIfNoEntry: false })?.isSymbolicLink())
       fail(`${join(root, part)} is a symbolic link. TeamLead only writes inside the project.`);
-  return join(root, ".teamlead", "runs");
+  return locked(join(runsFolder(root), ".lock"), fn);
 }
 
-/** One row per run, newest first. Deleting a run's file is how a broken one is given up. */
-export const listRuns = (root) =>
-  JSON.parse(read(join(runsFolder(root), "index.json")) ?? "[]").filter((row) =>
-    fs.existsSync(join(runsFolder(root), row.id + ".json")),
-  );
+const RUN_FILE = /^(?!index\.json$)[a-z0-9][a-z0-9-]{0,60}\.json$/;
+const row = ({ id, goal, lead, phase, createdAt, updatedAt }) => ({ id, goal, lead, phase, createdAt, updatedAt });
+const newestFirst = (rows) => rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+/** JSON from a file, or null when it is missing or damaged. */
+function parsed(file) {
+  try {
+    return JSON.parse(read(file));
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+/**
+ * One row per run, newest first. Deleting a run's file is how a broken one is given up.
+ * The list only saves reading every run, so it is made again from them when it is missing or damaged.
+ */
+export function listRuns(root) {
+  const dir = runsFolder(root);
+  const rows = parsed(join(dir, "index.json"));
+  if (rows) return rows.filter(({ id }) => fs.existsSync(join(dir, id + ".json")));
+  const runs = entries(dir)
+    .filter((name) => RUN_FILE.test(name))
+    .map((name) => parsed(join(dir, name)));
+  return newestFirst(runs.filter((run) => run?.createdAt).map(row));
+}
 
 export function loadRun(root, id) {
   if (!RUN_ID.test(id)) fail(`"${id}" is not a run name.`);
@@ -170,14 +203,15 @@ export const openRuns = (root) =>
       try {
         return [loadRun(root, row.id)];
       } catch (error) {
-        if (!(error instanceof Problem) || row.lead === process.env.T3CODE_THREAD_ID) throw error;
+        if (!(error instanceof Problem) || row.lead === thisThread()) throw error;
         return [];
       }
-    });
+    })
+    .filter((run) => run.phase !== "done"); // The list can be older than the run when a command was killed.
 
 /** Loads a run, lets edit change it and saves it, all under the project's lock. */
 export const update = (root, id, edit) =>
-  locked(join(runsFolder(root), ".lock"), async () => {
+  exclusively(root, async () => {
     const run = loadRun(root, id);
     const result = await edit(run);
     save(root, run);
@@ -185,7 +219,7 @@ export const update = (root, id, edit) =>
   });
 
 export const createRun = (root, run) =>
-  locked(join(runsFolder(root), ".lock"), () => {
+  exclusively(root, () => {
     if (read(join(runsFolder(root), run.id + ".json"))) fail(`Run ${run.id} already exists.`);
     save(root, run);
   });
@@ -199,10 +233,7 @@ function save(root, run) {
     fail(`Run ${run.id} is too large to save. Put the remaining changes in a new run.`);
   if (!fs.existsSync(join(dir, ".gitignore"))) atomic(join(dir, ".gitignore"), "*\n");
   atomic(join(dir, run.id + ".json"), text);
-  const { id, goal, lead, phase, createdAt, updatedAt } = run;
-  const rows = listRuns(root).filter((row) => row.id !== id);
-  rows.push({ id, goal, lead, phase, createdAt, updatedAt });
-  rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const rows = newestFirst([...listRuns(root).filter(({ id }) => id !== run.id), row(run)]);
   atomic(join(dir, "index.json"), JSON.stringify(rows, null, 1) + "\n");
   // Chats in this project only check for a TeamLead role while this file exists.
   const open = rows.filter((row) => row.phase !== "done").map((row) => row.id);

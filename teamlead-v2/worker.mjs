@@ -3,22 +3,16 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { family, host, settings } from "./config.mjs";
 import { contains, dirty, git, head, merge, resetTo, short, tryGit } from "./git.mjs";
-import { checkTree, duration, knownCheck, prepare, tail } from "./jobs.mjs";
+import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
 import { addReviewer, nextAgent, riskyPaths } from "./plan.mjs";
-import { CACHE, fail, loadRun, mainCheckout, now, openRuns, update } from "./store.mjs";
+import { CACHE, fail, loadRun, mainCheckout, now, openRuns, quote, thisThread, update } from "./store.mjs";
 import { flaked, INACTIVE, openFindings, to } from "./status.mjs";
 import * as text from "./text.mjs";
 
 const MAX_ROUNDS = 2; // Then the lead looks at the approach. `retry` continues the change.
 
-/** This agent's T3 thread. Cursor's shell does not carry it, so its own conversation id stands in. */
-export const thread = () => {
-  const { T3CODE_THREAD_ID, CURSOR_CONVERSATION_ID } = process.env;
-  if (T3CODE_THREAD_ID) return T3CODE_THREAD_ID;
-  return CURSOR_CONVERSATION_ID
-    ? `cursor:${CURSOR_CONVERSATION_ID}`
-    : fail("T3CODE_THREAD_ID is not set. Run this from an agent's own shell in T3 Code.");
-};
+export const thread = () =>
+  thisThread() ?? fail("T3CODE_THREAD_ID is not set. Run this from an agent's own shell in T3 Code.");
 
 /** Finds a change from RUN/CHANGE, or from the thread that already works on it. */
 function find(ref) {
@@ -140,10 +134,7 @@ export async function finish(ref, slot, { newReviewer } = {}) {
 }
 
 /** The commit a reviewer compares with: where the change started, plus any newer base the worker merged in. */
-function reviewBase(change, { remote, base: branch }) {
-  const { dir, base } = change;
-  const ref = remote ? `refs/remotes/${remote}/${branch}` : `refs/heads/${branch}`;
-  const upstream = tryGit(dir, "merge-base", "HEAD", ref).out;
+function reviewBase({ dir, base }, upstream) {
   // After a rebase onto the base branch, the start is no longer part of the work.
   if (upstream && !contains(dir, "HEAD", base)) return upstream;
   return upstream ? (merge(dir, base, upstream, "TeamLead review base").commit ?? base) : base;
@@ -154,7 +145,10 @@ async function submit(found) {
   const { dir, onto } = change;
   const config = settings(change.repo, run);
   const edits = dirty(dir);
-  if (edits.length) fail(`Commit or remove these files first, then run this again:\n${edits.join("\n")}`);
+  if (edits.length)
+    fail(
+      `Commit or remove these files first, then run this again. Remove what you did not make. A reviewer may have left it.\n${edits.join("\n")}`,
+    );
   if (git(dir, "branch", "--show-current") !== change.branch)
     fail(`The checkout is not on ${change.branch}. Put your commits on that branch, then run this again.`);
   const commit = head(dir);
@@ -164,7 +158,9 @@ async function submit(found) {
   if (["building", "fix"].includes(change.state) && commit === change.head && (judged || apart)) return next(found);
   if (apart)
     fail(`This has to build on what it lands with. Run "git ${onto.how}", resolve it, commit and run this again.`);
-  const base = reviewBase(change, config);
+  const ref = config.remote ? `refs/remotes/${config.remote}/${config.base}` : `refs/heads/${config.base}`;
+  const upstream = tryGit(dir, "merge-base", commit, ref).out;
+  const base = reviewBase(change, upstream);
   const files = git(dir, "diff", "--name-only", base, commit).split("\n").filter(Boolean);
   if (!files.length)
     fail(
@@ -184,6 +180,8 @@ async function submit(found) {
     }
     const size = text.diffSize(dir, base, commit);
     Object.assign(fresh, { head: commit, reviewBase: base, checkLog: checked.log ?? null, size, onto: null });
+    // Other people's commits that came in with a merge. They had their own review.
+    fresh.foreign = [...new Set([...(fresh.foreign ?? []), upstream, onto?.commit].filter(Boolean))];
     fresh.submitted += 1;
     if (fresh.judge) fresh.judge = { agent: fresh.judge.agent, tries: 1 };
     const reporters = new Set(openFindings(fresh).map((finding) => finding.by));
@@ -193,8 +191,7 @@ async function submit(found) {
       const wanted = reporters.size ? reporters.has(reviewer.slot) : index === 0 && reviewer.head !== commit;
       reviewer.pending = !reviewer.head || wanted;
       reviewer.startedAt = null;
-      if (reviewer.pending && reviewer.thread && !text.reachable(reviewer.thread))
-        reviewer.thread = null;
+      if (reviewer.pending && reviewer.thread && !text.reachable(reviewer.thread)) reviewer.thread = null;
     }
     if (fresh.reviewers.some((reviewer) => reviewer.pending)) to(fresh, "review");
     else settle(fresh);
@@ -210,18 +207,19 @@ async function runChecks({ run, change }, config, commit) {
   if (ready?.status === "failed")
     fail(`Preparing the checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
   const job = await checkTree(dir, commit, config, change.repo);
-  if (job.status === "running") {
-    const usual = job.usual ? ` (usually about ${duration(job.usual)})` : "";
-    return { wait: `The checks are still running${usual}. Run the same command again.` };
-  }
+  if (job.status === "running")
+    return { wait: `The checks are not done yet: ${progress(job)}. Run the same command again.` };
   if (job.status === "failed") {
     const older = knownCheck(change.repo, change.base, config);
     const blame =
       older?.status === "failed"
         ? `The checks also fail on ${short(change.base)}, where this branch starts, without your change. Compare with ${older.log}. If it is the same failure and repairing it is not your task, leave it. Commit what you have and run ${text.tlFor(run, change, "ask", ' "the checks fail without my change"')}\n\nOtherwise: `
         : "";
+    const how = job.late
+      ? `were stopped after ${config.minutes} minutes, the limit set with "config minutes"`
+      : `failed (exit ${job.exit ?? "none, the process was stopped"})`;
     fail(
-      `The checks failed (exit ${job.exit ?? "none, the process was stopped"}): ${config.check}\nFull log: ${job.log}\n\n${tail(job.log)}\n\n${blame}Fix this, commit and run the same command again. Running it again without a change repeats the checks.`,
+      `The checks ${how}: ${config.check}\nFull log: ${job.log}\n\n${tail(job.log)}\n\n${blame}Fix this, commit and run the same command again. Running it again without a change repeats the checks.`,
     );
   }
   const left = dirty(dir);
@@ -299,7 +297,7 @@ function begin(change, { slot, thread: known }) {
 /** Puts the worker's checkout back to the reviewed commit. It was clean when the change was submitted. */
 function restore(
   change,
-  advice = `If you committed there, undo it and submit again: git -C ${change.dir} reset --hard ${change.head}\nIf the worker did, end your turn and reply "branch moved".`,
+  advice = `If you committed there, undo it and submit again: git -C ${quote(change.dir)} reset --hard ${change.head}\nIf the worker did, end your turn and reply "branch moved".`,
 ) {
   atReviewedCommit(change, advice);
   git(change.dir, "checkout", "--quiet", "--force", change.branch);
@@ -368,16 +366,25 @@ export async function review(ref, slot) {
   return (from ? text.recheckBrief : text.reviewBrief)(run, change, reviewer, config, { dir, from }, open);
 }
 
-function parse(input) {
+/** Reads an answer. `list` names its main list, which may also be sent alone. */
+function parse(input, list) {
   const body = input.trim().replace(/^```\w*\n|\n```$/g, "");
+  let answer;
   try {
-    return JSON.parse(body) ?? {};
+    answer = JSON.parse(body) ?? {};
   } catch (error) {
-    return fail(`That is not valid JSON: ${error.message}. Correct it and submit again.`);
+    fail(`That is not valid JSON: ${error.message}. Correct it and submit again.`);
   }
+  if (Array.isArray(answer)) answer = { [list]: answer };
+  const entries = answer[list] ?? [];
+  if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== "object" || !entry))
+    fail(`${list} must be a list of objects, like in the form you were given.`);
+  return { ...answer, [list]: entries.map((entry) => Object.fromEntries(Object.entries(entry).map(plain))) };
 }
+/** Steps are often sent as a list. */
+const plain = ([key, value]) => [key, Array.isArray(value) ? value.join("\n") : value];
 const filled = (value) => typeof value === "string" && value.trim().length > 0;
-const notes = (value) => (Array.isArray(value) ? value.filter(filled) : []);
+const notes = (value) => [value ?? []].flat().filter(filled);
 
 const FINDING = ["title", "where", "impact", "steps", "expected", "observed", "rule"];
 
@@ -405,8 +412,8 @@ function verdictProblems(answer, findings, open) {
 export async function verdict(ref, slot, input) {
   const found = find(ref);
   working(found.run);
-  const answer = parse(input);
-  const findings = Array.isArray(answer.findings) ? answer.findings : [];
+  const answer = parse(input, "findings");
+  const { findings } = answer;
   const me = thread();
   await edit(found, (change, run) => {
     const reviewer = change.reviewers.find((entry) => entry.slot === slot && entry.pending && entry.thread === me);
@@ -468,13 +475,12 @@ const unjudged = (change) => openFindings(change).filter((finding) => !finding.d
 export async function ruling(ref, input) {
   const found = find(ref);
   working(found.run);
-  const { rulings } = parse(input);
-  if (!Array.isArray(rulings)) fail("rulings must be a list.");
+  const { rulings } = parse(input, "rulings");
   const me = thread();
   await edit(found, (change) => {
     if (change.state !== "judge" || change.judge.thread !== me)
       fail("This judgment is not yours, or it is already in. End your turn.");
-    const answers = unjudged(change).map((finding) => [finding, rulings.find((entry) => entry?.id === finding.id)]);
+    const answers = unjudged(change).map((finding) => [finding, rulings.find((entry) => entry.id === finding.id)]);
     const problems = answers.flatMap(([{ id }, answer]) => {
       if (!answer) return [`${id} has no ruling.`];
       if (!["fix", "defer", "dismiss"].includes(answer.decision))

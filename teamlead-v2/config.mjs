@@ -2,8 +2,8 @@
 // Setup and check commands are detected from the project's manifests until they are set.
 import fs from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { githubRepo, tryGit, tryRun } from "./git.mjs";
-import { fail } from "./store.mjs";
+import { destinationOf, tryGit, tryRun } from "./git.mjs";
+import { fail, quote } from "./store.mjs";
 
 export const SETTINGS = {
   builder: "agents that build, in order of preference: provider model effort, comma separated",
@@ -35,7 +35,7 @@ export function settings(repo, { land, places } = {}) {
     return value > 0 ? value : fail(`teamlead.${name} must be a number above 0.`);
   };
   const { ref, ...landing } = destination(repo, { ...places?.[repo], ...saved, ...(land && { land }) });
-  const found = detect(repo, ref);
+  const found = detect(repo, ref, saved);
   const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
   return {
     saved,
@@ -68,7 +68,12 @@ function destination(repo, saved) {
     (remotes.length === 1 ? remotes[0] : null);
   if (remote && !remotes.includes(remote))
     fail(`teamlead.remote is ${remote}, but this repository has no such remote.`);
-  const github = remote && githubRepo(repo, remote);
+  const { url, github } = remote ? destinationOf(repo, remote) : {};
+  const hints = [];
+  if (remote && !github && !saved.land)
+    hints.push(
+      `${remote} (${url}) is not on GitHub, so changes land on the local branch and nothing is pushed. Use "config land push" to push them.`,
+    );
   if ((saved.land ?? (github ? "pr" : "local")) === "local") remote = null;
   const pointer =
     remote && tryGit(repo, "symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`).out.slice(remote.length + 1);
@@ -89,7 +94,6 @@ function destination(repo, saved) {
     "push",
     "local",
   ]);
-  const hints = [];
   if (deploys && !saved.land)
     hints.push(
       `Merging here looks like it deploys (${deploys}), so TeamLead opens the pull request and the owner decides when to merge. Use "config land pr" if the owner wants it merged without asking.`,
@@ -99,7 +103,7 @@ function destination(repo, saved) {
     if (tryRun("gh", ["--version"]).code)
       fail('Landing by pull request needs the GitHub CLI (gh). Install it or use "config land local".');
   }
-  return { remote, base, ref, land, github, hints };
+  return { remote, base, ref, land, github: github ?? null, hints };
 }
 
 function deployment(repo, ref) {
@@ -117,7 +121,10 @@ function deployment(repo, ref) {
   const tracked = tryGit(repo, "ls-tree", "-r", "--name-only", ref, "--", ...files, ".github/workflows")
     .out.split("\n")
     .filter(Boolean);
-  return tracked.find((file) => files.includes(file) || /deploy|publish|release/i.test(basename(file)));
+  return (
+    tracked.find((file) => files.includes(file)) ??
+    tracked.find((file) => /deploy|publish|release/i.test(basename(file)))
+  );
 }
 
 const LOCKFILES = {
@@ -133,7 +140,7 @@ const LOCKFILES = {
 const FOREIGN = /(^|\/)(\.[^/]+|node_modules|vendor|fixtures?)\//;
 
 /** Best guess at how to install and check the project. Every result is shown in the plan before it is used. */
-export function detect(repo, ref = "HEAD") {
+export function detect(repo, ref = "HEAD", saved = {}) {
   const everything = tryGit(repo, "ls-tree", "-r", "-z", "--name-only", ref).out.split("\0");
   const tracked = everything.filter((file) => file && !FOREIGN.test(file));
   const text = (file) => tryGit(repo, "show", `${ref}:${file}`).out;
@@ -165,16 +172,14 @@ export function detect(repo, ref = "HEAD") {
     const chosen = ["typecheck", "type-check", "lint", "test"].filter(usable);
     if (!usable("test") && usable("build")) chosen.push("build");
     const others = Object.keys(scripts).filter((name) => /^(check$|(test|check)[:-])/.test(name));
-    if (others.length) hints.push(`${file} also has: ${others.join(", ")}.`);
+    if (others.length && !saved.check) hints.push(`${file} also has: ${others.join(", ")}.`);
     if (install) setup.push(at(dir, install));
     check.push(...chosen.map((name) => at(dir, `${run} run ${name}`)));
   }
   const has = (name) => all.has(name);
   // pytest is only guessed when the project shows that it uses it, and only where the manifest is.
   const pytest = (pattern, ...files) => tryGit(repo, "grep", "-qE", pattern, ref, "--", ...files).code === 0;
-  const source = has("requirements.txt")
-    ? "-r requirements.txt"
-    : (has("pyproject.toml") || has("setup.py")) && "-e .";
+  const source = has("requirements.txt") ? "-r requirements.txt" : (has("pyproject.toml") || has("setup.py")) && "-e .";
   const installed = ["uv.lock", "poetry.lock"].some(has);
   const tests = tracked.filter((file) => /(^|\/)(test_[^/]*|[^/]*_test)\.py$/.test(file));
   if (has("uv.lock") && pytest('^name = "pytest"', "uv.lock")) {
@@ -201,15 +206,20 @@ export function detect(repo, ref = "HEAD") {
     return name in covered ? !covered[name] : ["go.mod", "Package.swift"].includes(name) && file !== name;
   });
   if (tests.length && !python) rest.unshift(tests[0]);
-  if (check.length && rest.length)
+  if (check.length && rest.length && !saved.check)
     hints.push(
       `The detected check does not cover ${rest.slice(0, 5).join(", ")}${rest.length > 5 ? " and others" : ""}. If changes can touch them, set a check and a setup that include them.`,
     );
-  const local = fs.readdirSync(repo).filter((name) => /^\.env(\.|$)|^\.venv$/.test(name) && !all.has(name));
+  const prepared = saved.setup === "none" ? "" : saved.setup || setup.join(" && ");
+  const local = fs
+    .readdirSync(repo)
+    .filter((name) => /^\.env(\.|$)/.test(name) || (name === ".venv" && !python))
+    .filter((name) => !all.has(name) && !prepared.includes(name));
   if (local.length) {
     const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -s" : "cp";
+    const command = [prepared, `${copy} "$TEAMLEAD_MAIN/${local[0]}" .`].filter(Boolean).join(" && ");
     hints.push(
-      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, add it to setup, for example: ${copy} "$TEAMLEAD_MAIN/${local[0]}" .`,
+      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, let the setup bring it: config setup ${quote(command)}`,
     );
   }
   return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };

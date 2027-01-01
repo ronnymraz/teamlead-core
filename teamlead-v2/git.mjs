@@ -12,13 +12,13 @@ export function cleanEnv(extra = {}) {
   return env;
 }
 
-export function tryRun(command, args, { cwd, input, env } = {}) {
+export function tryRun(command, args, { cwd, input, env, minutes = 2 } = {}) {
   const result = spawnSync(command, args, {
     cwd,
     input,
     env: cleanEnv(env),
     encoding: "utf8",
-    timeout: 120_000,
+    timeout: minutes * 60_000,
     maxBuffer: 64 * 1024 * 1024,
   });
   return {
@@ -74,7 +74,7 @@ export function merge(repo, base, head, message, start) {
   const [tree, ...files] = result.out.split("\n");
   if (result.code === 1) return { conflicts: [...new Set(files.filter(Boolean))] };
   if (result.code) fail(`Git could not merge ${short(head)} into ${short(base)}: ${result.err}`);
-  const date = git(repo, "log", "-1", "--format=%cI", head);
+  const date = git(repo, "log", "-1", "--no-show-signature", "--format=%cI", head);
   const made = tryRun("git", ["commit-tree", tree, "-p", base, "-p", head, "-m", message], {
     cwd: repo,
     env: { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
@@ -90,14 +90,27 @@ export function fetchBase(repo, { remote, base }) {
     const result = tryGit(repo, "fetch", "--quiet", "--no-tags", remote, `+refs/heads/${base}:${ref}`);
     if (!result.code) return git(repo, "rev-parse", "--verify", `${ref}^{commit}`);
     // Two commands fetching at once can collide on the ref lock.
-    if (attempt === 3 || !/lock/i.test(result.err)) fail(`Cannot fetch ${base} from ${remote}: ${result.err}`);
+    if (attempt === 3 || !/lock/i.test(result.err))
+      fail(
+        `Cannot fetch ${base} from ${remote}: ${result.err}\nIf changes should land somewhere else, set it with "config remote NAME" and "config base BRANCH".`,
+      );
   }
 }
 
-/** owner/name for a GitHub remote, or null. Refuses a remote that pushes to several places. */
-export function githubRepo(repo, remote) {
+/** owner/name when a remote's address is on GitHub, also behind a host alias from the owner's SSH settings. */
+function onGithub(url) {
+  const address = /^(?:[\w+]+:\/\/)?(?:[^@/]*@)?(\w[\w.-]*)(?::\d+(?=\/))?[:/]+([^/]+\/[^/]+?)(?:\.git)?\/?$/;
+  const [, host, path] = url.match(address) ?? [];
+  if (!host) return null;
+  const real = host.includes(".") ? host : tryRun("ssh", ["-G", host]).out.match(/^hostname (\S+)$/m)?.[1];
+  return /^(?:ssh\.|www\.)?github\.com$/i.test(real ?? "") ? path : null;
+}
+
+/** Where a remote pushes to, and owner/name when that is GitHub. Refuses a remote that pushes to several places. */
+export function destinationOf(repo, remote) {
   const urls = tryGit(repo, "remote", "get-url", "--push", "--all", remote).out.split("\n").filter(Boolean);
   if (urls.length > 1)
     fail(`Remote ${remote} pushes to ${urls.length} places. Set teamlead.remote to one with a single destination.`);
-  return urls[0]?.match(/github\.com[:/]+([^/]+\/[^/]+?)(?:\.git)?\/?$/)?.[1] ?? null;
+  const url = urls[0] ?? "";
+  return { url, github: onGithub(url) };
 }

@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { agentName, delegateTarget } from "./config.mjs";
 import { short, tryGit } from "./git.mjs";
 import { age } from "./status.mjs";
+import { quote } from "./store.mjs";
 
-const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 const cli = "node " + quote(fileURLToPath(new URL("tl.mjs", import.meta.url)));
 export const skill = fileURLToPath(new URL("SKILL.md", import.meta.url));
 
@@ -284,8 +284,8 @@ export const recheckBrief = (run, change, reviewer, settings, { dir, from }, fin
 
 WHAT IS NEW
   ${dir}   ${short(from)}..${short(change.head)}
-  git log --first-parent -p --remerge-diff ${from}..${change.head}
-This shows the new commits, and for merges only how conflicts were resolved.${change.task ? `\nReason: ${change.task}` : ""}
+  git log -p --remerge-diff ${[`${from}..${change.head}`, ...(change.foreign ?? []).map((commit) => "^" + commit)].join(" ")}
+This shows the new commits, and for merges only how conflicts were resolved. Commits of others that came in with a merge are left out.${change.task ? `\nReason: ${change.task}` : ""}
 ${settings.check ? `The project checks passed on exactly this commit. Their log: ${change.checkLog}\nDo not run the whole suite again.\n` : ""}${MAY_EDIT}
 ${section("FINDINGS TO CONFIRM", findings.map(findingText).join("\n\n"))}${decided(change)}
 CHECK
@@ -368,7 +368,7 @@ export function planTable(run, settingsOf) {
   const risky = run.changes.filter((change) => change.risk === "high").map((change) => change.id);
   const repos = [...new Set(run.changes.map((change) => change.repo))];
   const places = repos.map((repo) => {
-    const { check, base, land, remote } = settingsOf(repo);
+    const { check, setup, base, land, remote } = settingsOf(repo);
     const where = repos.length > 1 ? `${repo}: ` : "";
     const how = {
       pr: `opens a pull request into ${remote}/${base} and merges it once everything passes`,
@@ -376,7 +376,8 @@ export function planTable(run, settingsOf) {
       push: `pushes to ${remote}/${base} once everything passes`,
       local: `merges into the local branch ${base}. Nothing is pushed`,
     }[run.land ?? land];
-    return `${where}Checks: ${check ? "`" + check + "`" : "none configured"}. Landing ${how}.`;
+    const prepare = setup ? `Setup of a fresh checkout: \`${setup}\`. ` : "";
+    return `${where}${prepare}Checks: ${check ? `\`${check}\`` : "none configured"}. Landing ${how}.`;
   });
   return [
     `**${run.goal}**`,

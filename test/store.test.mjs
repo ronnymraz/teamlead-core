@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { promisify } from "node:util";
-import { locked, mainCheckout } from "../teamlead-v2/store.mjs";
+import { listRuns, locked, mainCheckout } from "../teamlead-v2/store.mjs";
 import { begin, change, world } from "./world.mjs";
 
 const store = new URL("../teamlead-v2/store.mjs", import.meta.url).href;
@@ -82,5 +82,20 @@ describe("state on disk", { concurrency: 4 }, () => {
     const file = join(w.root, ".teamlead/runs", w.run().id + ".json");
     fs.writeFileSync(file, JSON.stringify({ ...w.run(), version: 9 }));
     await w.lead.refuses("go", /state version 9/);
+  });
+
+  test("the list of runs is made again when it is missing or damaged", async (t) => {
+    const w = world(t);
+    await begin(w, [change("a")]);
+    const list = join(w.root, ".teamlead/runs/index.json");
+    const before = JSON.parse(fs.readFileSync(list, "utf8"));
+    fs.writeFileSync(list, '[{"id":');
+    assert.deepEqual(listRuns(w.root), before);
+    fs.rmSync(list);
+    assert.match(await w.lead.tl("go"), /STATUS/);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(list, "utf8")).map(({ id }) => id),
+      [before[0].id],
+    );
   });
 });

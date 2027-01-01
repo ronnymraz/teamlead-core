@@ -9,32 +9,55 @@ import { cleanEnv, exclude, git, merge, tryGit } from "./git.mjs";
 import { stopJobs } from "./jobs.mjs";
 import { land, landingFolder, startingPoint, verify } from "./land.mjs";
 import { assign, inOrder, overlaps, parsePlan } from "./plan.mjs";
-import { age, inProgress, lastSign, openFindings, reached, summary, timing, to, waitingOn } from "./status.mjs";
+import {
+  age,
+  INACTIVE,
+  inProgress,
+  lastSign,
+  openFindings,
+  plural,
+  reached,
+  summary,
+  timing,
+  to,
+  waitingOn,
+} from "./status.mjs";
 import * as store from "./store.mjs";
-import { CACHE, fail, listRuns, loadRun, mainCheckout, now, openRuns, read, update } from "./store.mjs";
+import { CACHE, fail, listRuns, loadRun, mainCheckout, now, openRuns, read, thisThread, update } from "./store.mjs";
 import * as text from "./text.mjs";
 import { thread } from "./worker.mjs";
 
 const QUIET = 30 * 60_000; // After this long the lead is told that nothing was heard from a worker.
 const MEMORY_LIMIT = 6144;
 
-const project = () => mainCheckout(process.cwd()) ?? fail("Run this inside a Git repository with a normal checkout. A bare repository is not supported.");
+const project = () =>
+  mainCheckout(process.cwd()) ??
+  fail("Run this inside a Git repository with a normal checkout. A bare repository is not supported.");
 const get = (run, id) =>
   run.changes.find((change) => change.id === id) ??
   fail(`This run has no change "${id}". It has: ${run.changes.map((change) => change.id).join(", ")}.`);
 const repos = (run) => [...new Set(run.changes.map((change) => change.repo))];
 const since = (at) => (at ? Date.now() - Date.parse(at) : Infinity);
+const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
+const STOPPED = () => `The run is stopped. When the owner wants it to continue: ${text.tl('approve "their words"')}`;
+/** The command that moves a run on. Ending one in which everything landed or was dropped needs no OK. */
+const onward = (run) =>
+  run.phase === "stopped" && !finished(run)
+    ? `when the owner wants it to continue, ${text.tl('approve "their words"')}`
+    : text.tl("go");
 
 /** The run this thread leads. */
 function current(root) {
   const open = openRuns(root);
   const mine = open.filter((run) => run.lead === thread());
   if (mine.length) return mine[0];
-  return fail(
-    open.length
-      ? `${open.map((run) => run.id).join(", ")} is led from another T3 thread. Work there, or if the owner moved here: ${text.tl(`take ${open[0].id}`)}`
-      : `There is no open run here. Start with: ${text.tl("plan")}`,
-  );
+  if (open.length)
+    fail(
+      `${open.map((run) => run.id).join(", ")} is led from another T3 thread. Work there, or if the owner moved here: ${text.tl(`take ${open[0].id}`)}`,
+    );
+  const last = listRuns(root).find((row) => row.lead === thread());
+  const done = last ? ` Your last one, ${last.id}, is finished. What it did: ${text.tl(`report ${last.id}`)}\n` : "";
+  return fail(`There is no open run here.${done} Start a new one with: ${text.tl("plan")}`);
 }
 
 // Status and planning
@@ -42,7 +65,7 @@ function current(root) {
 export function overview() {
   const root = project();
   const open = openRuns(root);
-  const me = process.env.T3CODE_THREAD_ID;
+  const me = thisThread();
   const mine = open.filter((run) => run.lead === me);
   const shown = mine.length ? mine : open;
   // A draft is shown as the plan itself, because a lead that lost it has to put it before the owner again.
@@ -51,7 +74,7 @@ export function overview() {
   if (mine.length)
     return [
       ...lines,
-      `\nNext: ${mine[0].phase === "draft" ? `show the owner the plan, then ${text.tl('approve "their words"')}` : text.tl("go")}`,
+      `\nNext: ${mine[0].phase === "draft" ? `show the owner the plan, then ${text.tl('approve "their words"')}` : onward(mine[0])}`,
     ].join("\n");
   const config = settings(root);
   const agents = (list) => (list === null ? "not set" : list.length ? list.map(agentName).join(", then ") : "none");
@@ -106,7 +129,9 @@ export async function plan(input) {
       );
     assign(change, configOf(change.repo));
   }
-  const places = Object.fromEntries([...configs].map(([repo, { remote, base, land }]) => [repo, { remote, base, land }]));
+  const places = Object.fromEntries(
+    [...configs].map(([repo, { remote, base, land }]) => [repo, { remote, base, land }]),
+  );
   let id = open?.id;
   if (open) {
     await update(root, id, (run) => {
@@ -123,7 +148,7 @@ export async function plan(input) {
           run.changes[index] = { ...change, attempt: before.attempt + (before.state === "dropped" ? 1 : 0) };
         else
           fail(
-            `${change.id} is already in progress. Give its worker new direction with: ${text.tl(`retry ${change.id} "..."`)}`,
+            `${change.id} has already started. Give its worker new direction with: ${text.tl(`retry ${change.id} "..."`)}`,
           );
       }
       inOrder(run.changes);
@@ -165,11 +190,14 @@ export async function plan(input) {
     ? { ...run, changes: run.changes.filter((change) => parsed.changes.some((entry) => entry.id === change.id)) }
     : run;
   const table = text.planTable(added, configOf);
-  const after = started
-    ? `Added to the run. If this stays within the goal, cost and risk the owner approved, continue with: ${text.tl("go")}\nOtherwise ask the owner first, then: ${text.tl('approve "their words"')}`
-    : configOf(root).approve === "auto"
-      ? `This project approves plans automatically. Show the plan, then: ${text.tl("go")}`
-      : `Show the owner this plan as it is and wait for their answer. After their OK: ${text.tl('approve "their words"')}\nTo change it, send the whole plan again.`;
+  const after =
+    run.phase === "stopped"
+      ? `Added to the run. ${STOPPED()}`
+      : started
+        ? `Added to the run. If this stays within the goal, cost and risk the owner approved, continue with: ${text.tl("go")}\nOtherwise ask the owner first, then: ${text.tl('approve "their words"')}`
+        : configOf(root).approve === "auto"
+          ? `This project approves plans automatically. Show the plan, then: ${text.tl("go")}`
+          : `Show the owner this plan as it is and wait for their answer. After their OK: ${text.tl('approve "their words"')}\nTo change it, send the whole plan again.`;
   return [table, "", ...hints.map((hint) => `For you: ${hint}`), ...(hints.length ? [""] : []), after].join("\n");
 }
 
@@ -219,11 +247,8 @@ export async function go({ anyway } = {}) {
   const root = project();
   let run = current(root);
   const { id } = run;
-  // Nothing can start or land any more once every change has landed or was dropped, so ending the run needs no OK.
-  const left = run.changes.some((change) => !["landed", "dropped"].includes(change.state));
-  if (left && run.phase === "stopped")
-    fail(`The run is stopped. When the owner wants it to continue: ${text.tl('approve "their words"')}`);
-  if (left && run.phase === "draft") {
+  if (run.phase === "stopped" && !finished(run)) fail(STOPPED());
+  if (run.phase === "draft" && !finished(run)) {
     if (settings(root, run).approve !== "auto")
       fail(`The plan is waiting for the owner's OK. After they give it: ${text.tl('approve "their words"')}`);
     await update(root, id, (fresh) => {
@@ -256,11 +281,8 @@ export async function go({ anyway } = {}) {
   await deliver(root, id, out);
   run = loadRun(root, id);
   for (const change of run.changes.filter((entry) => entry.state === "stuck")) out.decisions.push(stuck(change));
-  const finished =
-    run.changes.every((change) => ["landed", "dropped"].includes(change.state)) &&
-    !run.verify?.length &&
-    !run.landings.some((landing) => landing.state === "open");
-  return finished ? finish(root, id, out) : say(run, out);
+  const over = finished(run) && !run.verify?.length && !run.landings.some((landing) => landing.state === "open");
+  return over ? finish(root, id, out) : say(run, out);
 }
 
 function say(run, out) {
@@ -278,7 +300,7 @@ function say(run, out) {
   if (quiet.length) parts.push(`Nothing was heard from ${quiet.map((change) => change.id).join(", ")} for a while.`);
   if (working.length)
     parts.push(
-      `If T3 says that a worker ended while its change is still in progress here, wake it: ${text.tl(`retry ${(quiet[0] ?? working[0]).id}`)}`,
+      `If T3 says that a worker ended while its change is still in progress here, wake it: ${text.tl(`retry ${working.length > 1 ? "ID" : working[0].id}`)}${working.length > 1 ? ", with the id of that change" : ""}`,
     );
   if (out.again)
     parts.push(
@@ -286,6 +308,10 @@ function say(run, out) {
     );
   else if (working.length || out.calls.length)
     parts.push("Then end your turn. T3 wakes you when a worker finishes. Run go again on every wake.");
+  else if (run.landings.some((landing) => landing.state === "open"))
+    parts.push(
+      "Then end your turn. T3 wakes you when something happens on the pull request. Run go again on every wake.",
+    );
   return parts.join("\n\n");
 }
 
@@ -297,12 +323,16 @@ async function launch(root, id, out, attempt) {
     .filter((change) => change.state === "planned" && !waitingOn(run, change).length)
     .slice(0, Math.max(0, room));
   const bases = new Map();
+  const held = {}; // Why a change whose turn it is cannot start.
   // Also for work in progress, because the first check of a base branch can end after the launch.
   for (const repo of new Set([...ready, ...run.changes.filter(inProgress)].map((change) => change.repo)))
     bases.set(repo, await attempt(() => startingPoint(root, id, repo, out)));
   for (const change of ready) {
     let base = bases.get(change.repo);
-    if (!base) continue;
+    if (!base) {
+      held[change.id] = "Starts when the problem with the base branch is solved";
+      continue;
+    }
     const built = {};
     let clash = false;
     for (const other of change.after.map((name) => get(run, name))) {
@@ -312,7 +342,10 @@ async function launch(root, id, out, attempt) {
       base = joined.commit ?? base;
       built[other.id] = other.head;
     }
-    if (clash) continue; // What it builds on has to land first.
+    if (clash) {
+      held[change.id] = "Starts when what it builds on has landed";
+      continue;
+    }
     await update(root, id, (fresh) => {
       const entry = get(fresh, change.id);
       if (entry.state !== "planned") return;
@@ -321,6 +354,7 @@ async function launch(root, id, out, attempt) {
     });
   }
   await update(root, id, (fresh) => {
+    for (const change of fresh.changes) change.held = held[change.id];
     for (const change of fresh.changes.filter((entry) => entry.state === "launched" && !entry.thread)) {
       if (change.build === "lead")
         out.notes.push(`Build ${change.id} yourself: ${text.tlFor(fresh, change, "start", ` ${change.attempt}`)}`);
@@ -393,6 +427,7 @@ export async function retry(name, direction, { fresh, agent } = {}) {
   const words = direction?.trim();
   const replacement = agent && parseAgent(agent);
   await update(root, run.id, (next) => {
+    if (next.phase === "stopped") fail(STOPPED());
     const change = get(next, name);
     if (["planned", "landed", "dropped"].includes(change.state))
       fail(
@@ -423,7 +458,7 @@ export async function drop(name, why) {
   const run = current(root);
   const calls = [];
   const freed = [];
-  await update(root, run.id, async (next) => {
+  const then = await update(root, run.id, async (next) => {
     const change = get(next, name);
     if (change.state === "landed") fail(`${name} has already landed.`);
     if (inProgress(change) && change.thread && change.thread !== next.lead) calls.push(text.cancelWorker(change));
@@ -435,6 +470,7 @@ export async function drop(name, why) {
       other.after = [...new Set(other.after.flatMap((id) => (id === name ? change.after : id)))];
       freed.push(other.id);
     }
+    return onward(next);
   });
   return [
     `Dropped ${name}.`,
@@ -444,7 +480,7 @@ export async function drop(name, why) {
           `${freed.join(", ")} waited for it and will now start without it. Drop or plan ${freed.length > 1 ? "them" : "it"} again if that is wrong.`,
         ]
       : []),
-    `Then: ${text.tl("go")}`,
+    `Then: ${then}`,
   ].join("\n");
 }
 
@@ -453,12 +489,13 @@ export async function waive(name, words) {
   const run = current(root);
   if (!words?.trim()) fail("Quote the owner. Only they can accept an open finding.");
   await update(root, run.id, (next) => {
+    if (next.phase === "stopped") fail(STOPPED());
     const change = get(next, name);
     const open = openFindings(change);
     if (!open.length || !change.head) fail(`${name} has no reviewed version with open findings.`);
     if (!reviewed(change))
       fail(
-        `The newest version of ${name} has not been reviewed yet, so there is more than these findings to accept. Get its review first: ${text.tl(`retry ${name} "Get the review that is missing."`)}`,
+        `The newest version of ${name} has not been reviewed yet, so there is more than these findings to accept. Wait for its reviewer. If that one has ended: ${text.tl(`retry ${name} "Get the review that is missing."`)}`,
       );
     for (const finding of open) Object.assign(finding, { status: "waived", reason: words.trim() });
     Object.assign(change, { why: null, task: null });
@@ -604,7 +641,7 @@ async function finish(root, id, out) {
     const count = Number(tryGit(repo, "rev-list", "--count", `HEAD..refs/remotes/${remote}/${base}`).out);
     return count
       ? [
-          `The checkout ${repo} is ${count} commits behind ${remote}/${base}. To update it: git -C ${repo} merge --ff-only ${remote}/${base}`,
+          `The checkout ${repo} is ${plural(count, "commit")} behind ${remote}/${base}. To update it: git -C ${repo} merge --ff-only ${remote}/${base}`,
         ]
       : [];
   });
@@ -628,5 +665,6 @@ function tidy(change) {
   const ours = (dir) => dir?.startsWith(join(CACHE, "work"));
   for (const { slot, dir } of change.reviewers)
     if (slot === "risk" && ours(dir)) tryGit(change.repo, "worktree", "remove", "--force", dir);
-  if (ours(change.dir) && !tryGit(change.dir, "status", "--porcelain").out) tryGit(change.repo, "worktree", "remove", change.dir);
+  if (ours(change.dir) && !tryGit(change.dir, "status", "--porcelain").out)
+    tryGit(change.repo, "worktree", "remove", change.dir);
 }

@@ -82,14 +82,6 @@ describe("finding a role again", { concurrency: 6 }, () => {
     assert.deepEqual(hook(w, "codex", event), {}, "a finished run is quiet");
   });
 
-  test("unreadable state is reported without ending the session", async (t) => {
-    const w = world(t);
-    await begin(w, [change("a")]);
-    fs.writeFileSync(join(w.root, ".teamlead/runs/index.json"), "{");
-    assert.match(hook(w, "codex", { hook_event_name: "SessionStart", cwd: w.root }).systemMessage, /could not read/);
-    assert.match(await role(w, "lead-thread"), /cannot be read/);
-  });
-
   test("the tool speaks MCP and answers bad requests with errors", async (t) => {
     const w = world(t);
     const answers = await ask(
@@ -116,5 +108,103 @@ describe("finding a role again", { concurrency: 6 }, () => {
       [-32601, -32602, -32700],
     );
     assert.equal(answers[6].result.isError, true);
+  });
+
+  test("the tool tells a role to the thread's main agent and not to its subagents", async (t) => {
+    // A provider's own subagent shares the thread's environment and MCP server, and nothing in the call tells them apart.
+    const w = world(t);
+    await begin(w, [change("a")]);
+    const told = await role(w, "lead-thread");
+    const [{ result }] = await ask(w, null, w.root, { method: "initialize", params: {} });
+    assert.match(told, /You lead/);
+    assert.match(told, /subagent/, "a helper that asks is told to run go");
+    assert.match(result.instructions, /subagent/, "helpers are told to ask");
+  });
+
+  test("one unreadable or deleted run does not block the other runs of a project", async (t) => {
+    const w = world(t);
+    await begin(w, [change("a")]);
+    const file = join(w.root, ".teamlead/runs", w.run().id + ".json");
+    const other = w.agent("other-lead", w.root);
+    await other.tl("plan", { goal: "Healthy", changes: [change("b")] });
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").slice(0, 900));
+    assert.match(await other.tl(["approve", "ok"]), /delegate_task/);
+    assert.match(await role(w, "other-lead"), /You lead/);
+    const event = { hook_event_name: "SessionStart", cwd: w.root };
+    assert.match(hook(w, "claude", event, { T3CODE_THREAD_ID: "lead-thread" }).systemMessage, /could not read/);
+    assert.match(await role(w, "lead-thread"), /cannot be read/);
+    await w.lead.refuses("go", /cannot be read.*[\s\S]*delete/i); // Its own lead is told which file it is.
+    fs.rmSync(file);
+    assert.match(await other.tl("go"), /STATUS/);
+    assert.match(await role(w, "lead-thread"), /No TeamLead role/);
+    await w.lead.tl("plan", { goal: "Start over", changes: [change("c")] });
+  });
+
+  test("a lead that lost its plan in a restart can show it again", async (t) => {
+    const w = world(t);
+    const proposal = await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    const table = proposal.slice(0, proposal.indexOf("\n\nShow the owner"));
+    assert.match(await role(w, "lead-thread"), /Show the plan again .* status/);
+    assert.ok((await w.lead.tl("status")).includes(table), "status shows what the owner has to approve");
+  });
+
+  test("a Cursor agent finds its role from its own shell, and the tool points it there", async (t) => {
+    const w = world(t, { settings: { builder: "cursor grok-4.7 high" } });
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    const ref = (await w.lead.tl(["approve", "ok"])).match(/start (\S+)/)[1];
+    const worker = w.agent(null, w.root, { CURSOR_AGENT: "1", CURSOR_CONVERSATION_ID: "one" });
+    await worker.tl(["start", ref]);
+    assert.match(await worker.tl("recover"), /You are the worker of \S+\/a/);
+    assert.match(
+      await role(w, "thread:as-T3-knows-it"),
+      /If a TeamLead run launched you, run the command in your task/,
+    );
+  });
+
+  test("hooks say nothing where there is no run to read", async (t) => {
+    const w = world(t);
+    await begin(w, [change("a")]);
+    const raw = (input) =>
+      execFileSync(process.execPath, [program("hook.mjs"), "codex"], {
+        cwd: w.dir,
+        env: w.env,
+        input,
+        encoding: "utf8",
+      });
+    for (const input of ["", "{", "null"]) assert.equal(raw(input).trim(), "{}", `input: ${input}`);
+    const linked = world(t);
+    fs.symlinkSync(w.home, join(linked.root, ".teamlead"));
+    const closed = join(w.dir, "closed");
+    fs.mkdirSync(closed, { mode: 0 });
+    const answers = [closed, linked.root].flatMap((cwd) =>
+      ["claude", "codex"].map((host) =>
+        hook(w, host, { hook_event_name: "SessionStart", cwd }, { T3CODE_THREAD_ID: "lead-thread" }),
+      ),
+    );
+    fs.chmodSync(closed, 0o700); // So that it can be removed.
+    assert.deepEqual(answers, [{}, {}, {}, {}]);
+  });
+
+  test("a lead that moved into a nested repository keeps its role", async (t) => {
+    const w = world(t);
+    await begin(w, [change("a")]);
+    const cwd = join(w.root, "nested");
+    w.git("init", "-q", cwd);
+    const event = { hook_event_name: "SessionStart", cwd };
+    const env = { T3CODE_THREAD_ID: "lead-thread", CLAUDE_PROJECT_DIR: w.root };
+    assert.match(text(hook(w, "claude", event, env)), /You lead the TeamLead run/);
+  });
+
+  test("a run that ended while its list was not written yet has ended", async (t) => {
+    const w = world(t);
+    const { workers } = await begin(w, [change("a")]);
+    const list = join(w.root, ".teamlead/runs/index.json");
+    const before = fs.readFileSync(list);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    fs.writeFileSync(list, before); // The command was killed between its two writes.
+    assert.match(await role(w, "lead-thread"), /No TeamLead role/);
+    await w.lead.refuses("go", /There is no open run here\. Your last one, \S+, is finished\. What it did: .* report /);
+    await w.lead.tl("plan", { goal: "Next", changes: [change("b")] });
   });
 });

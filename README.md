@@ -19,7 +19,7 @@ After two rounds of fixes that did not close a finding, the change goes back to 
 
 ## Install
 
-You need macOS or Linux, Node.js 22 or later, Git 2.38 or later, T3 Code and, for pull requests, the [GitHub CLI](https://cli.github.com).
+You need macOS or Linux, Node.js 22 or later, Git 2.40 or later, T3 Code and, for pull requests, the [GitHub CLI](https://cli.github.com).
 
 ```sh
 git clone https://github.com/ronnymraz/teamlead-core.git

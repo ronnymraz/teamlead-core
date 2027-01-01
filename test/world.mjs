@@ -54,8 +54,7 @@ export class World {
       this.git("fetch", "-q", "origin");
       this.git("branch", "-q", "--set-upstream-to=origin/main");
     }
-    for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
-      this.git("config", `teamlead.${name}`, value);
+    this.configure(this.root, settings);
     this.lead = this.agent("lead-thread", this.root);
   }
   git(...args) {
@@ -68,6 +67,28 @@ export class World {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
+  }
+  /** Gives a repository the settings that the tests expect. */
+  configure(dir, settings = {}) {
+    for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
+      this.gitIn(dir, "config", `teamlead.${name}`, value);
+  }
+  /** Another repository beside this one. */
+  secondRepository(name) {
+    const dir = join(this.dir, name);
+    fs.mkdirSync(dir);
+    this.gitIn(dir, "init", "-q", "-b", "main");
+    this.write({ "index.txt": "hello\n", "check.sh": "test -e index.txt\n" }, dir);
+    this.gitIn(dir, "add", "-A");
+    this.gitIn(dir, "commit", "-qm", "Start");
+    this.configure(dir);
+    return dir;
+  }
+  /** A commit by the owner on what is checked out in the main checkout. */
+  commitAsOwner(files) {
+    this.write(files);
+    this.git("add", ...Object.keys(files));
+    this.git("commit", "-qm", "Owner's own commit");
   }
   write(files, dir = this.root) {
     for (const [name, text] of Object.entries(files)) {
@@ -86,6 +107,11 @@ export class World {
     this.gitIn(dir, "add", "-A");
     this.gitIn(dir, "commit", "-qm", message);
     this.gitIn(dir, "push", "-q", "origin", "main");
+  }
+  /** Merges a pull request the way the owner would, with the commit that TeamLead named. */
+  mergePull(number, head = this.run().landings[number - 1].commit) {
+    const url = `https://github.com/acme/app/pull/${number}`;
+    this.lead.exec("gh", ["pr", "merge", url, "--repo", "acme/app", "--merge", "--match-head-commit", head]);
   }
   /** What GitHub's stand-in knows, and a way to change it. */
   github(edit) {
@@ -109,7 +135,8 @@ export class World {
     return this.git("show", `${branch}:${file}`);
   }
   close() {
-    fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 5 });
+    // Checks in the background can still write here for a moment.
+    fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 20 });
   }
 }
 
@@ -286,14 +313,18 @@ export function commit(worker, files, message = "Work") {
   return worker.world.gitIn(dir, "rev-parse", "HEAD");
 }
 
-/** Takes a change from a launched worker to "passed" with an approving review. */
+/** Runs finish and launches or messages whoever it names. */
+export async function hand(worker, args = "finish") {
+  const agents = [];
+  for (const call of calls(await worker.tl(args)))
+    agents.push(call.tool === "delegate_task" ? await worker.launch(call) : await worker.send(call));
+  return agents;
+}
+
+/** Takes a change that its worker has to "passed" with approving reviews. */
 export async function pass(worker, files) {
-  commit(worker, files);
-  const out = await worker.tl("finish");
-  for (const call of calls(out, "delegate_task")) {
-    const reviewer = await worker.launch(call);
-    await submit(reviewer, approval());
-  }
+  if (files) commit(worker, files);
+  for (const reviewer of await hand(worker)) await submit(reviewer, approval());
   const last = await worker.tl("finish");
   assert.match(last, /is done/);
   return last;
@@ -304,6 +335,14 @@ export async function submit(agent, answer) {
   const args = agent.first.map((word) => (word === "review" ? "verdict" : word === "judge" ? "ruling" : word));
   return agent.tl(args, answer);
 }
+
+/** A judge's ruling that these findings have to be fixed. */
+export const fixAll = (...ids) => ({
+  rulings: ids.map((id) => ({ id, decision: "fix", reason: "seen", outcome: "it works" })),
+});
+
+/** The same agent with commands that answer after about a second, whatever is still running. */
+export const hurried = (agent) => agent.world.agent(agent.thread, agent.cwd, { ...agent.env, TEAMLEAD_WAIT: "1" });
 
 /** The checks and preparations that TeamLead has run on this world's machine. */
 export function jobs(w) {

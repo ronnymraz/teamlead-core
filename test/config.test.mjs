@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { join } from "node:path";
 import { describe, test } from "node:test";
 import { detect, family, parseAgents, settings } from "../teamlead-v2/config.mjs";
+import { destinationOf } from "../teamlead-v2/git.mjs";
 import { riskyPaths } from "../teamlead-v2/plan.mjs";
-import { world } from "./world.mjs";
+import { begin, change, commit, pass, world } from "./world.mjs";
 
 // These tests call the modules directly, so keep this machine's own settings and GitHub out of them.
 Object.assign(process.env, {
@@ -22,7 +25,21 @@ function detected(t, files) {
   return detect(w.root);
 }
 
-describe("project settings", () => {
+/** A fork whose work happens on a branch that only the fork has, next to a remote for the original project. */
+function forked(t) {
+  const w = world(t, { github: true });
+  const github = w.env.FAKE_GITHUB;
+  fs.cpSync(join(github, "acme"), join(github, "official"), { recursive: true });
+  w.git("checkout", "-q", "-b", "ours");
+  w.commitAsOwner({ "ours.txt": "only in the fork\n" });
+  w.git("remote", "rename", "origin", "fork");
+  w.git("push", "-q", "-u", "fork", "ours:teamlead/v2");
+  w.git("remote", "add", "origin", "git@github.com:official/app.git");
+  w.git("remote", "set-head", "fork", "-d");
+  return w;
+}
+
+describe("project settings", { concurrency: 6 }, () => {
   const cases = {
     "npm with a nested package": [
       {
@@ -113,5 +130,207 @@ describe("project settings", () => {
     ];
     const plain = ["src/author.ts", "docs/readme.md", "src/tokenizer.ts", "src/keyboard.ts"];
     assert.deepEqual(riskyPaths([...risky, ...plain]), risky);
+  });
+
+  test("pytest is not guessed for Python projects that do not use it or that sit in a subfolder", (t) => {
+    const python = {
+      "a backend in a subfolder": {
+        "backend/requirements.txt": "fastapi\n",
+        "backend/app/main.py": "X = 1\n",
+        "backend/tests/test_main.py": "from app.main import X\ndef test_x():\n    assert X == 1\n",
+      },
+      "a uv project tested with unittest": {
+        "pyproject.toml": '[project]\nname = "lib"\nversion = "0.1.0"\n',
+        "uv.lock": 'version = 1\n[[package]]\nname = "lib"\n',
+        "tests/test_a.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n",
+      },
+      "a Django project": {
+        "requirements.txt": "django\n",
+        "manage.py": "",
+        "shop/tests/test_a.py": "from django.test import TestCase\nclass T(TestCase):\n    def test_a(self): pass\n",
+      },
+      "a helper script in another kind of project": {
+        "scripts/test_api.py": "import requests\ndef test_up():\n    assert requests\n",
+      },
+    };
+    const wrong = Object.keys(python).filter((name) => detected(t, python[name]).check);
+    assert.deepEqual(wrong, []);
+    const good = detected(t, { "pyproject.toml": "", "uv.lock": '[[package]]\nname = "pytest"\n' });
+    assert.equal(good.check, "uv run pytest -q");
+  });
+
+  test("JavaScript packages are installed without a lockfile, and by the manager the project names", (t) => {
+    const scripts = { test: "node test.js" };
+    const devDependencies = { "is-odd": "3.0.1" };
+    const none = detected(t, { "package.json": JSON.stringify({ scripts, devDependencies }) });
+    assert.deepEqual([none.setup, none.check], ["npm install --no-package-lock", "npm run test"]);
+    const two = detected(t, {
+      "package.json": JSON.stringify({ scripts, devDependencies, packageManager: "pnpm@9.15.4" }),
+      "package-lock.json": "{}", // Left over from before the project moved to pnpm.
+      "pnpm-lock.yaml": "",
+    });
+    assert.deepEqual([two.setup, two.check], ["pnpm install --frozen-lockfile", "pnpm run test"]);
+  });
+
+  test("the detected checks cover the whole project or say what they leave out", (t) => {
+    const member = '[package]\nname = "core"\nversion = "0.1.0"\n';
+    const workspace = detected(t, {
+      "Cargo.toml": '[package]\nname = "top"\nversion = "0.1.0"\n[workspace]\nmembers = ["crates/*"]\n',
+      "src/lib.rs": "",
+      "crates/core/Cargo.toml": member,
+      "crates/core/src/lib.rs": "#[test]\nfn broken() { panic!() }\n",
+    });
+    assert.equal(workspace.check, "cargo test --workspace");
+    const app = detected(t, {
+      "package.json": JSON.stringify({ scripts: { test: "vitest" } }),
+      "package-lock.json": "{}",
+      "src-tauri/Cargo.toml": member,
+      "backend/pyproject.toml": "",
+    });
+    assert.match(app.hints.join(), /does not cover[^.]*backend\/pyproject\.toml, src-tauri\/Cargo\.toml/);
+  });
+
+  test("vendored projects and fixtures are not installed or checked", async (t) => {
+    const w = world(t, {
+      files: {
+        "package.json": json({ test: "vp run -r test", "check:changed": "x", check: "y" }),
+        "pnpm-lock.yaml": "",
+        ".repos/effect/package.json": json({ test: "vitest" }),
+        ".repos/effect/pnpm-lock.yaml": "",
+        "test/fixtures/yarn/package.json": json({}),
+        "test/fixtures/yarn/yarn.lock": "",
+      },
+    });
+    const found = detect(w.root);
+    assert.equal(found.setup, "pnpm install --frozen-lockfile");
+    assert.equal(found.check, "pnpm run test");
+    assert.match(found.hints.join(), /also has: .*check:changed/);
+  });
+
+  test("parts of a project without a detected check are named", async (t) => {
+    const w = world(t, {
+      files: {
+        "package.json": json({ lint: "eslint" }),
+        "package-lock.json": "{}",
+        "scripts/test_ingest.py": "import numpy\n",
+        "src-tauri/Cargo.toml": "",
+      },
+    });
+    const found = detect(w.root);
+    assert.equal(found.check, "npm run lint");
+    assert.equal(found.setup, "npm ci");
+    assert.match(found.hints.join(), /src-tauri\/Cargo\.toml/);
+    assert.match(found.hints.join(), /scripts\/test_ingest\.py/);
+  });
+
+  test("what the owner has to know about the detected commands is shown", async (t) => {
+    const w = world(t, { files: { ".gitignore": ".env\n.venv/\n" }, settings: { setup: "none" } });
+    w.write({ ".env": "KEY=1\n" });
+    assert.match(await w.lead.tl([]), /fresh checkouts lack them: \.env\..*cp "\$TEAMLEAD_MAIN\/\.env"/);
+    const plan = await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    assert.match(plan, /fresh checkouts lack them: \.env\./);
+    // A folder cannot be copied with a plain cp.
+    fs.rmSync(join(w.root, ".env"));
+    w.write({ ".venv/bin/python": "\n" });
+    const advice = (await w.lead.tl("config")) && (await w.agent("other", w.root).tl([]));
+    const command = advice.match(/config setup '(.*)'/)[1].replaceAll("'\\''", "'");
+    const fresh = fs.mkdtempSync(join(w.dir, "fresh-"));
+    w.lead.exec("sh", ["-ec", `cd '${fresh}' && export TEAMLEAD_MAIN='${w.root}' && ${command}`]);
+    assert.ok(fs.existsSync(join(fresh, ".venv/bin/python")));
+  });
+
+  test("a package.json that is missing from the owner's checkout does not crash every command", async (t) => {
+    const w = world(t);
+    fs.rmSync(join(w.root, "package.json"));
+    assert.match(await w.lead.tl([]), /Plan with/);
+  });
+
+  test("an unfinished merge in the owner's package.json does not crash every command", async (t) => {
+    const w = world(t, {
+      files: { "package.json": JSON.stringify({ name: "app", scripts: { test: "sh check.sh" } }) },
+    });
+    w.git("config", "--unset", "teamlead.check");
+    const { workers } = await begin(w, [change("a")]);
+    w.write({ "package.json": "<<<<<<< HEAD\n{}\n" });
+    commit(workers.a, { "a.txt": "a\n" });
+    assert.match(await workers.a.tl("finish"), /ready for review/);
+  });
+
+  test("detected checks do not vanish when the owner switches the main checkout to another branch", async (t) => {
+    const w = world(t, {
+      files: { "package.json": JSON.stringify({ name: "app", scripts: { test: "sh check.sh" } }) },
+    });
+    w.git("config", "--unset", "teamlead.check");
+    w.git("switch", "-q", "--orphan", "gh-pages");
+    w.write({ "index.html": "hi\n" });
+    w.git("add", "-A");
+    w.git("commit", "-qm", "Site");
+    w.git("switch", "-q", "main");
+    const { proposal, workers } = await begin(w, [change("a")]);
+    assert.match(proposal, /Checks: `npm run test`/);
+    w.git("switch", "-q", "gh-pages"); // The owner looks at something else.
+    commit(workers.a, { broken: "the checks fail on this\n" });
+    const result = await workers.a.try("finish");
+    assert.ok(!result.ok, `a broken change was submitted without checks:\n${result.out}`);
+    assert.match(result.out, /The checks failed/);
+  });
+
+  test("a project that deploys keeps asking the owner when the main checkout is on another branch", (t) => {
+    const w = world(t, { github: true });
+    w.git("switch", "-q", "-c", "old-branch"); // From before the project deployed anywhere.
+    w.pushAsSomeoneElse({ "wrangler.toml": "" });
+    w.git("fetch", "-q");
+    assert.equal(settings(w.root).land, "ask");
+  });
+
+  test("changes land on the remote that the owner's branch follows, not on the original project", async (t) => {
+    const w = forked(t);
+    w.git("fetch", "-q", "origin");
+    const plan = await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    assert.match(plan, /into fork\//);
+    assert.doesNotMatch(plan, /into origin\//);
+  });
+
+  test("a branch with another name on the remote can be landed on", async (t) => {
+    const w = forked(t);
+    w.git("config", "remote.fork.fetch", "+refs/heads/teamlead/v2:refs/remotes/fork/teamlead/v2");
+    w.git("update-ref", "-d", "refs/remotes/fork/main");
+    const { workers } = await begin(w, [change("a")]);
+    assert.ok(workers.a, "the change was launched");
+    assert.equal(w.gitIn(workers.a.cwd, "show", `${w.change("a").base}:ours.txt`), "only in the fork");
+  });
+
+  test("remotes are told apart from GitHub, also behind an SSH alias", (t) => {
+    const w = world(t);
+    w.git("remote", "add", "origin", "git@gitlab.example.com:acme/app.git");
+    const found = settings(w.root);
+    assert.equal(found.land, "local");
+    assert.match(found.hints.join(), /origin \(git@gitlab\.example\.com:acme\/app\.git\) is not on GitHub/);
+    const urls = {
+      "git@github.com:acme/app.git": "acme/app",
+      "https://github.com/acme/app": "acme/app",
+      "https://me:token@github.com/acme/app.git": "acme/app",
+      "ssh://git@ssh.github.com:443/acme/app.git": "acme/app",
+      "git@github-work:acme/app.git": "acme/app", // The stand-in for ssh knows this alias.
+      "git@other-host:acme/app.git": null,
+      [join(w.dir, "app.git")]: null,
+    };
+    for (const [url, github] of Object.entries(urls)) {
+      w.git("remote", "set-url", "origin", url);
+      assert.equal(destinationOf(w.root, "origin").github, github, url);
+    }
+  });
+
+  test("changes land where the plan said, whatever the owner checks out later", async (t) => {
+    const w = world(t, { github: true });
+    const { proposal, workers } = await begin(w, [change("a")]);
+    assert.match(proposal, /into origin\/main/);
+    w.git("remote", "add", "contributor", "git@github.com:someone/app.git");
+    w.git("switch", "-q", "-c", "their-branch");
+    w.git("config", "branch.their-branch.remote", "contributor");
+    w.git("config", "branch.their-branch.merge", "refs/heads/fix");
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(w.github().pulls[0].base, "main");
   });
 });

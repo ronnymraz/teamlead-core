@@ -44,7 +44,7 @@ Write to `.teamlead/memory/MEMORY.md` only what the next lead must know and cann
 
 ## The owner decides how you work
 
-Follow what the owner and the project say about models, reviews and merging. `tl config` shows the settings. Use exactly the configured models. When one is unavailable, tell the owner and use the next one they listed. When a project reviews its pull requests some other way, `tl config reviewer none` turns TeamLead's own review off there.
+Follow what the owner and the project say about models, reviews and merging. `tl config` shows the settings. Use exactly the configured models. When one is unavailable, tell the owner and use the next one they listed. When a project reviews its pull requests some other way, `tl config reviewer none` turns TeamLead's own review off there. When it has rules of its own for merging, `tl config land ask` leaves the merge to the owner.
 
 - The owner says stop: `tl stop`.
 - The owner moved the work to this chat: `tl take`.

@@ -35,21 +35,22 @@ export function knownCheck(dir, commit, settings) {
   return job?.status === "running" && !running(job) ? null : job;
 }
 
-function setupKey(dir, settings) {
-  const manifests = git(dir, "ls-files", "-s")
-    .split("\n")
-    .filter((line) => MANIFEST.test(basename(line)));
+/** One preparation of a checkout. Every version of the files that say what to install needs its own. */
+function setupKey(dir, settings, repo, commit) {
+  const manifests = git(repo, "ls-tree", "-r", "-z", commit)
+    .split("\0")
+    .filter((line) => MANIFEST.test(basename(line.slice(line.indexOf("\t") + 1))));
   return hash(["setup", dir, settings.setup, ...manifests].join("\0")).slice(0, 32);
 }
 
-/** Whether preparing this checkout is known to fail. */
-export const setupFails = (dir, settings) =>
-  Boolean(settings.setup) && fs.existsSync(join(dir, ".git")) && load(setupKey(dir, settings))?.status === "failed";
+/** Whether preparing a checkout of this commit is known to fail. The checkout itself may not exist yet. */
+export const setupFails = (dir, settings, repo, commit) =>
+  Boolean(settings.setup) && load(setupKey(dir, settings, repo, commit))?.status === "failed";
 
 /** Installs what a checkout needs, and again only when its manifests change. Returns null when nothing is needed. */
 export async function prepare(dir, settings, main) {
   if (!settings.setup) return null;
-  const key = setupKey(dir, settings);
+  const key = setupKey(dir, settings, dir, "HEAD");
   // Kept in the worktree's own Git folder, so it disappears with the worktree.
   const marker = join(git(dir, "rev-parse", "--absolute-git-dir"), "teamlead-setup");
   if (read(marker) === key) return null;
@@ -89,6 +90,7 @@ async function run(job, { retry, again } = {}) {
     await stopJobs(job.dir); // What runs there was asked for files or settings that are outdated now.
     start(job, seen);
   });
+  const began = Date.now();
   for (let announced = false; ; await sleep(200)) {
     let current = load(job.key);
     if (current.status === "running" && !running(current))
@@ -98,14 +100,19 @@ async function run(job, { retry, again } = {}) {
       return current;
     }
     if (Date.now() >= deadline) return current;
-    if (!announced) {
-      const usual = current.usual ? `, usually about ${duration(current.usual)}` : "";
+    if (!announced && (current.started || Date.now() - began > 2000)) {
       console.log(
-        `Running: ${current.command}${usual}. If this is cut off, run the same command again; the job keeps going.`,
+        `${current.command}: ${progress(current)}. If this is cut off, run the same command again. The job keeps going.`,
       );
       announced = true;
     }
   }
+}
+
+/** What a job that has not ended is doing. */
+export function progress({ started, slots, usual }) {
+  if (!started) return `waiting for its turn, because this machine runs ${slots} at a time`;
+  return `running since ${duration(Math.round((Date.now() - Date.parse(started)) / 1000))}${usual ? `, usually about ${duration(usual)}` : ""}`;
 }
 
 /** Records a job whose process is gone. Looks again under the lock, because it may have finished a moment ago. */
@@ -151,9 +158,10 @@ export async function runJob(key) {
   if (job?.pid !== process.pid) fail("This is an internal command.");
   const release = job.queued ? await slot(job.slots) : () => {};
   const started = Date.now();
+  save({ ...job, started: now() });
   const log = fs.openSync(job.log, "a");
   const env = { ...process.env };
-  delete env.T3CODE_THREAD_ID; // A project's tests must not act as this agent.
+  for (const name of ["T3CODE_THREAD_ID", "CURSOR_CONVERSATION_ID"]) delete env[name]; // Tests must not act as this agent.
   const child = spawn("sh", ["-c", job.command], { cwd: job.dir, env, detached: true, stdio: ["ignore", log, log] });
   const stop = () => {
     try {
@@ -183,6 +191,7 @@ export async function runJob(key) {
       ...job,
       status: passed ? "passed" : "failed",
       exit,
+      late,
       seconds,
       failures: job.failures + (passed ? 0 : 1),
       flaky: passed && job.failures > 0,

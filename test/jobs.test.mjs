@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { begin, change, commit, jobs, until, world } from "./world.mjs";
+import { tail } from "../teamlead-v2/jobs.mjs";
+import { begin, change, commit, hurried, jobs, pass, until, world } from "./world.mjs";
 
 const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : []);
 const alive = (pid) => {
@@ -12,6 +13,18 @@ const alive = (pid) => {
     return false;
   }
 };
+
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const idle = (w) => until("all jobs end", () => jobs(w).every((job) => job.status !== "running"));
+/** The owner keeps installed packages in an ignored folder, and setup links it into fresh checkouts. */
+function linked(t) {
+  const w = world(t, {
+    files: { ".gitignore": "deps/\n" },
+    settings: { setup: 'ln -sfn "$TEAMLEAD_MAIN/deps" deps', check: "sh deps/check.sh" },
+  });
+  w.write({ "deps/check.sh": "true\n", "deps/big": "took ten minutes to install\n" });
+  return w;
+}
 
 describe("checks and setup", { concurrency: 6 }, () => {
   test("only as many checks run at once as the machine is allowed", async (t) => {
@@ -75,12 +88,31 @@ describe("checks and setup", { concurrency: 6 }, () => {
     assert.equal(count(), 1);
     assert.match(await worker.tl("finish"), /ready for review/);
     commit(worker, { "package-lock.json": "{}\n" });
-    await worker.tl("finish").catch(() => {});
-    assert.ok(count() <= 2);
+    await worker.tl("finish");
+    assert.equal(count(), 2);
+    commit(worker, { "web app/package.json": "{}\n" });
+    await worker.tl("finish");
+    assert.equal(count(), 3);
+    commit(worker, { "b.txt": "b\n" });
+    await worker.tl("finish");
+    assert.equal(count(), 3);
+  });
+
+  test("work starts while Git is still making the landing checkout", async (t) => {
+    const w = world(t, { settings: { setup: "true" } });
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    const landing = join(w.env.TEAMLEAD_CACHE, "landing");
+    await until("the base branch is checked", () => jobs(w).some((job) => job.queued && job.status === "passed"));
+    await until("the landing checkout is free", () => fs.readdirSync(landing).length === 1);
+    w.git("config", "teamlead.check", "true"); // Nothing is known about this one yet.
+    w.write({ ".git": "gitdir: /not/there/yet\n" }, join(landing, fs.readdirSync(landing)[0]));
+    assert.match(await w.lead.tl(["approve", "ok"]), /delegate_task/);
   });
 
   test("a failing setup names its log and can be repaired", async (t) => {
-    const w = world(t, { settings: { setup: 'test -e "$TEAMLEAD_MAIN/../ok" || { echo "no network"; exit 1; }' } });
+    const setup =
+      'case "$PWD" in */landing/*) ;; *) test -e "$TEAMLEAD_MAIN/../ok" || { echo "no network"; exit 1; } ;; esac';
+    const w = world(t, { settings: { setup } });
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
     const { a } = await w.lead.tl(["approve", "ok"]).then(async (out) => ({ a: out }));
     const ref = a.match(/start (\S+)/)[1];
@@ -108,5 +140,158 @@ describe("checks and setup", { concurrency: 6 }, () => {
     commit(worker, { "a.txt": "a\n" });
     await worker.tl("finish");
     assert.deepEqual(lines(join(w.dir, "env")), ["CI", "TEAMLEAD_MAIN"]);
+  });
+
+  test("two runs landing in one repository do not stop each other's checks forever", async (t) => {
+    const two = "[ $(ls a.txt b.txt c.txt d.txt 2>/dev/null | wc -l) -lt 2 ] || sleep 4\n";
+    const w = world(t, { files: { "check.sh": two } });
+    const first = await begin(w, [change("a"), change("b")]);
+    const other = w.agent("lead-2", w.root);
+    const mine = w.lead;
+    w.lead = other;
+    const second = await begin(w, [change("c"), change("d")]);
+    w.lead = mine;
+    for (const [name, worker] of Object.entries({ ...first.workers, ...second.workers })) {
+      commit(worker, { [`${name}.txt`]: "x\n" });
+      await pass(worker, { [`${name}.txt`]: "y\n" });
+    }
+    await idle(w);
+    const finished = [];
+    const loop = async (lead) => {
+      for (const end = Date.now() + 40_000; Date.now() < end;) {
+        const { out } = await hurried(lead).try("go");
+        if (/FINISHED/.test(out)) return finished.push(lead.thread);
+        await wait(300);
+      }
+    };
+    await Promise.all([loop(mine), loop(other)]);
+    assert.equal(finished.length, 2, `after 40 s of two 4 s checks only these finished: ${finished}`);
+  });
+
+  test("checking a landed base does not stop the next landing's check, and the other way round", async (t) => {
+    const two = "[ $(ls a.txt b.txt else.txt 2>/dev/null | wc -l) -lt 2 ] || sleep 4\n";
+    const w = world(t, { github: true, settings: { land: "ask" }, files: { "check.sh": two } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    w.pushAsSomeoneElse({ "else.txt": "x\n" });
+    w.mergePull(1);
+    await pass(workers.b, { "b.txt": "b\n" });
+    await idle(w);
+    let out;
+    for (const end = Date.now() + 40_000; Date.now() < end; await wait(300)) {
+      ({ out } = await hurried(w.lead).try("go"));
+      if (/Ready for the owner/.test(out)) return;
+    }
+    assert.fail(`after 40 s of two 4 s checks:\n${out}`);
+  });
+
+  test("a failure from before the machine was repaired is not blamed on a change", async (t) => {
+    const w = world(t, { files: { "check.sh": 'test ! -e "$TEAMLEAD_MAIN/../database-down"\n' } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.commitAsOwner({ "owner.txt": "x\n" });
+    fs.writeFileSync(join(w.dir, "database-down"), "");
+    assert.match(await w.lead.tl("go"), /The checks fail on main itself[\s\S]*repair this machine/);
+    fs.rmSync(join(w.dir, "database-down"));
+    const out = await w.lead.tl("go");
+    assert.match(out, /1 of 1 changes landed/);
+  });
+
+  test("a new check does not run beside an outdated one in the same checkout", async (t) => {
+    // Tests that need a port for themselves, as many server projects have.
+    const port = 20_000 + (process.pid % 20_000);
+    const server = `require("net").createServer().listen(${port}, "127.0.0.1", () => setTimeout(() => process.exit(0), 5000))`;
+    const w = world(t, {
+      files: { "check.sh": "test -e a.txt || exit 0\nexec node server.cjs\n", "server.cjs": server },
+    });
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    assert.match(await hurried(a).tl("finish"), /not done yet/);
+    await wait(500);
+    commit(a, { "a.txt": "better\n" }); // The worker saw something to improve while it waited.
+    assert.match(await a.tl("finish"), /ready for review/);
+  });
+
+  test("only the end of a log is read, however large it is", (t) => {
+    const log = join(world(t).dir, "huge.log");
+    const file = fs.openSync(log, "w");
+    fs.ftruncateSync(file, 6_000_000_000); // Sparse, so it takes no room on the disk.
+    fs.writeSync(file, "\nthe end\n", 6_000_000_000);
+    fs.closeSync(file);
+    assert.match(tail(log), /the end$/);
+  });
+
+  test("the Python environment that setup makes does not count as uncommitted work", async (t) => {
+    const w = world(t, {
+      files: { "requirements.txt": "", "tests/test_a.py": "def test_a():\n    pass\n", "package.json": "{}" },
+    });
+    // Python before 3.13, such as the one macOS has, puts no .gitignore into a new environment.
+    const bin = join(w.dir, "old-python");
+    w.write(
+      {
+        python3: `#!/bin/sh\nmkdir -p .venv/bin\nprintf '#!/bin/sh\\n' > .venv/bin/pip\nprintf '#!/bin/sh\\n' > .venv/bin/python\nchmod +x .venv/bin/*\n`,
+      },
+      bin,
+    );
+    fs.chmodSync(join(bin, "python3"), 0o755);
+    w.env.PATH = `${bin}:${w.env.PATH}`;
+    w.git("config", "--unset", "teamlead.check");
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    assert.equal(w.gitIn(a.dir, "ls-files", ".venv"), "");
+    assert.match(await a.tl("finish"), /ready for review/);
+  });
+
+  test("a folder that setup links from the main checkout is not committed over the owner's own folder", async (t) => {
+    const w = linked(t);
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" }); // Commits with git add -A, like most agents.
+    const out = await w.lead.tl("go");
+    assert.match(out, /FINISHED/);
+    assert.equal(fs.readFileSync(join(w.root, "deps/big"), "utf8"), "took ten minutes to install\n");
+  });
+
+  test("a folder that setup links from the main checkout does not stop finish or landing", async (t) => {
+    const w = linked(t);
+    const { workers } = await begin(w, [change("a")]);
+    w.commitAsOwner({ "other.txt": "x\n" }); // So landing has to check the combination.
+    const worker = workers.a;
+    commit(worker, { "a.txt": "a\n" });
+    if (w.gitIn(worker.dir, "ls-files", "deps")) {
+      w.gitIn(worker.dir, "rm", "-q", "--cached", "deps");
+      w.gitIn(worker.dir, "commit", "-q", "--amend", "--no-edit");
+    }
+    const out = await worker.tl("finish");
+    assert.match(out, /ready for review/);
+    await pass(worker, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a check that waits for its turn says so", async (t) => {
+    const w = world(t, {
+      settings: { slots: "1" },
+      files: { "check.sh": "test -e slow.txt && sleep 6; exit 0\n" },
+    });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    commit(workers.a, { "slow.txt": "x\n" });
+    commit(workers.b, { "b.txt": "b\n" });
+    const first = workers.a.tl("finish");
+    await until("the slow check runs", () =>
+      jobs(w).some((job) => job.dir === workers.a.dir && job.status === "running" && job.started),
+    );
+    assert.match(await hurried(workers.b).tl("finish"), /waiting for its turn, because this machine runs 1 at a time/);
+    await first;
+    assert.match(await workers.b.tl("finish"), /ready for review/);
+  });
+
+  test("a cache folder that cannot be written is named", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const closed = join(w.dir, "closed");
+    fs.mkdirSync(closed, { mode: 0o500 });
+    const other = w.agent(worker.thread, worker.cwd, { ...worker.env, TEAMLEAD_CACHE: closed });
+    await other.refuses("finish", /cannot use a file it needs\. EACCES.*closed/);
   });
 });

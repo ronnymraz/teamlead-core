@@ -14,7 +14,7 @@ export const waitingOn = (run, change) =>
 export const landingOf = (run, change) =>
   run.landings.find((landing) => landing.state === "open" && landing.members.some((member) => member.id === change.id));
 
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+export const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const LANDING = {
   checking: ["Landing", "Checking it together with the current base branch"],
   ci: ["Landing", "The pull request's checks are running"],
@@ -30,7 +30,7 @@ function view(run, change) {
       if (run.phase === "draft") return ["Planned", "Starts after the plan is approved"];
       return waiting.length
         ? ["Waiting", `Starts after ${waiting.join(", ")}`]
-        : ["Waiting", "Starts when there is room"];
+        : ["Waiting", change.held ?? "Starts when there is room"];
     }
     case "launched":
       return ["Starting", "The lead launches its worker"];

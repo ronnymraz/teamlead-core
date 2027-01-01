@@ -1,5 +1,9 @@
 #!/bin/sh
-# Stands in for GitHub over SSH: runs Git's own server side on a local bare repository.
+# Stands in for ssh. It knows one alias of GitHub, and runs Git's own server side on a local bare repository.
+if [ "$1" = -G ]; then
+  case "$2" in github-*) echo "hostname github.com" ;; *) echo "hostname $2" ;; esac
+  exit
+fi
 cd "$FAKE_GITHUB" || exit 1
 for last; do :; done
 exec sh -c "$last"
