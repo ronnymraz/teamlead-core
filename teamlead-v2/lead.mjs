@@ -18,7 +18,7 @@ import { thread } from "./worker.mjs";
 const QUIET = 30 * 60_000; // After this long the lead is told that nothing was heard from a worker.
 const MEMORY_LIMIT = 6144;
 
-const project = () => mainCheckout(process.cwd()) ?? fail("Run this inside a Git repository.");
+const project = () => mainCheckout(process.cwd()) ?? fail("Run this inside a Git repository with a normal checkout. A bare repository is not supported.");
 const get = (run, id) =>
   run.changes.find((change) => change.id === id) ??
   fail(`This run has no change "${id}". It has: ${run.changes.map((change) => change.id).join(", ")}.`);

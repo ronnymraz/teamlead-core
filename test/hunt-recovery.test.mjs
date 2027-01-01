@@ -128,3 +128,27 @@ test("a plan that the owner turned down, or a stopped run that they gave up, can
   assert.match(await w.lead.tl("go"), /FINISHED/);
   assert.equal(fs.existsSync(active), false);
 });
+
+test("a worker in a worktree of a submodule finds the run, and a bare repository is refused before planning", async (t) => {
+  const w = world(t);
+  const library = join(w.dir, "library");
+  w.git("clone", "-q", w.root, library);
+  w.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", library, "lib");
+  const sub = join(w.root, "lib");
+  for (const name of ["check", "builder", "reviewer", "judge"])
+    w.gitIn(sub, "config", `teamlead.${name}`, w.git("config", `teamlead.${name}`));
+  const lead = w.agent("sub-lead", sub);
+  await lead.tl("plan", { goal: "Improve the library", changes: [change("a")] });
+  const [launch] = calls(await lead.tl(["approve", "ok"]), "delegate_task");
+  const worker = await lead.launch(launch);
+  await pass(worker, { "a.txt": "a\n" });
+  assert.match(await lead.tl("go"), /FINISHED/);
+
+  const project = join(w.dir, "project"); // A bare clone with one worktree per branch beside it.
+  w.git("clone", "-q", "--bare", w.root, join(project, ".bare"));
+  w.write({ ".git": "gitdir: ./.bare\n" }, project);
+  for (const name of ["check", "builder", "reviewer", "judge"])
+    w.gitIn(project, "config", `teamlead.${name}`, w.git("config", `teamlead.${name}`));
+  const plan = { goal: "Improve the app", changes: [change("a")] };
+  await w.agent("bare-lead", project).refuses("plan", /bare/i, plan);
+});

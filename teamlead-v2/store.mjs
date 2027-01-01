@@ -102,7 +102,7 @@ export function entries(dir) {
 }
 
 /**
- * The main checkout of the repository that contains cwd, or null outside one.
+ * The main checkout of the repository that contains cwd, or null outside one and for a bare repository.
  * Reads Git's own pointer files, so hooks never run Git in an unknown folder.
  */
 export function mainCheckout(cwd) {
@@ -118,9 +118,12 @@ export function mainCheckout(cwd) {
           .trim(),
       );
       const common = read(join(gitDir, "commondir"));
-      if (common === null) return dir; // A submodule keeps its own state.
-      const shared = resolve(gitDir, common.trim());
-      return basename(shared) === ".git" ? dirname(shared) : null;
+      const shared = resolve(gitDir, common?.trim() ?? "");
+      if (basename(shared) === ".git") return dirname(shared);
+      // A submodule's Git folder lies elsewhere and names its checkout. A bare repository has none.
+      const config = ["config", "config.worktree"].map((name) => read(join(shared, name)) ?? "").join("\n");
+      const checkout = config.match(/^\s*worktree\s*=\s*(.+)$/m)?.[1];
+      return checkout ? resolve(shared, checkout.trim()) : null;
     }
     if (dirname(dir) === dir) return null;
   }
