@@ -20,8 +20,11 @@ export const SETTINGS = {
   minutes: "when to stop a check that hangs",
 };
 
-/** Everything that applies to one repository. A plan can choose its own way of landing. */
-export function settings(repo, land) {
+/**
+ * Everything that applies to one repository. A plan can choose its own way of landing, and where its changes land
+ * stays as it was when the plan was made, whatever the owner checks out since.
+ */
+export function settings(repo, { land, places } = {}) {
   const saved = {};
   for (const entry of tryGit(repo, "config", "-z", "--get-regexp", "^teamlead\\.").out.split("\0")) {
     const [key, ...value] = entry.split("\n");
@@ -31,7 +34,7 @@ export function settings(repo, land) {
     const value = Number(saved[name] ?? fallback);
     return value > 0 ? value : fail(`teamlead.${name} must be a number above 0.`);
   };
-  const { ref, ...landing } = destination(repo, land ? { ...saved, land } : saved);
+  const { ref, ...landing } = destination(repo, { ...places?.[repo], ...saved, ...(land && { land }) });
   const found = detect(repo, ref);
   const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
   return {
@@ -56,7 +59,13 @@ const oneOf = (value, name, allowed) =>
 function destination(repo, saved) {
   const has = (ref) => tryGit(repo, "rev-parse", "--verify", "--quiet", ref).code === 0;
   const remotes = tryGit(repo, "remote").out.split("\n").filter(Boolean);
-  let remote = saved.remote || (remotes.includes("origin") ? "origin" : remotes.length === 1 ? remotes[0] : null);
+  // Where the checked out branch is pushed to. In a fork, origin is often the original project.
+  const branch = tryGit(repo, "branch", "--show-current").out;
+  const followed = (key) => tryGit(repo, "config", `branch.${branch}.${key}`).out;
+  let remote =
+    saved.remote ||
+    [followed("remote"), "origin"].find((name) => remotes.includes(name)) ||
+    (remotes.length === 1 ? remotes[0] : null);
   if (remote && !remotes.includes(remote))
     fail(`teamlead.remote is ${remote}, but this repository has no such remote.`);
   const github = remote && githubRepo(repo, remote);
@@ -68,7 +77,8 @@ function destination(repo, saved) {
     saved.base ||
     pointer ||
     ["main", "master"].find((name) => has(prefix + name)) ||
-    tryGit(repo, "branch", "--show-current").out ||
+    (remote === followed("remote") && followed("merge").replace("refs/heads/", "")) ||
+    branch ||
     fail("Cannot tell which branch changes land on. Set it with: config base BRANCH");
   // The project is read from the branch that changes land on. The owner's checkout can be on any other one.
   const ref = has(prefix + base) ? prefix + base : "HEAD";
@@ -119,21 +129,32 @@ const LOCKFILES = {
   "bun.lockb": { run: "bun", install: "bun install --frozen-lockfile" },
 };
 
+// Hidden, vendored and fixture folders hold other people's projects.
+const FOREIGN = /(^|\/)(\.[^/]+|node_modules|vendor|fixtures?)\//;
+
 /** Best guess at how to install and check the project. Every result is shown in the plan before it is used. */
 export function detect(repo, ref = "HEAD") {
-  const tracked = tryGit(repo, "ls-tree", "-r", "-z", "--name-only", ref).out.split("\0").filter(Boolean);
+  const everything = tryGit(repo, "ls-tree", "-r", "-z", "--name-only", ref).out.split("\0");
+  const tracked = everything.filter((file) => file && !FOREIGN.test(file));
   const text = (file) => tryGit(repo, "show", `${ref}:${file}`).out;
+  const json = (file) => {
+    try {
+      return JSON.parse(text(file));
+    } catch {
+      return fail(`${file} on ${ref} is not valid JSON, so the project cannot be read.`);
+    }
+  };
   const all = new Set(tracked);
   const setup = [];
   const check = [];
   const hints = [];
   const at = (dir, command) => (dir === "." ? command : `(cd '${dir}' && ${command})`);
-  const packages = tracked.filter((file) => basename(file) === "package.json" && !file.includes("node_modules/"));
+  const packages = tracked.filter((file) => basename(file) === "package.json");
   for (const file of packages) {
     const dir = dirname(file);
     const locks = Object.keys(LOCKFILES).filter((name) => all.has(join(dir, name)));
     if (!locks.length && dir !== ".") continue; // Part of a workspace that the root installs and checks.
-    const { scripts = {}, packageManager, dependencies, devDependencies } = JSON.parse(text(file));
+    const { scripts = {}, packageManager, dependencies, devDependencies } = json(file);
     // A project that changed its package manager can still carry the old lockfile.
     const named = locks.find((name) => packageManager?.startsWith(LOCKFILES[name].run + "@"));
     const { run, install } = LOCKFILES[named ?? locks[0]] ?? {
@@ -155,13 +176,14 @@ export function detect(repo, ref = "HEAD") {
     ? "-r requirements.txt"
     : (has("pyproject.toml") || has("setup.py")) && "-e .";
   const installed = ["uv.lock", "poetry.lock"].some(has);
+  const tests = tracked.filter((file) => /(^|\/)(test_[^/]*|[^/]*_test)\.py$/.test(file));
   if (has("uv.lock") && pytest('^name = "pytest"', "uv.lock")) {
     setup.push("uv sync --frozen");
     check.push("uv run pytest -q");
   } else if (has("poetry.lock") && pytest('^name = "pytest"', "poetry.lock")) {
     setup.push("poetry install");
     check.push("poetry run pytest -q");
-  } else if (!installed && source && pytest("pytest|^(async )?def test_", ":(glob)**/test_*.py", ":(glob)**/*_test.py")) {
+  } else if (!installed && source && tests.length && pytest("pytest|^(async )?def test_", "*.py")) {
     setup.push(`python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest ${source}`);
     check.push(".venv/bin/python -m pytest -q");
   }
@@ -178,9 +200,10 @@ export function detect(repo, ref = "HEAD") {
     const name = basename(file);
     return name in covered ? !covered[name] : ["go.mod", "Package.swift"].includes(name) && file !== name;
   });
+  if (tests.length && !python) rest.unshift(tests[0]);
   if (check.length && rest.length)
     hints.push(
-      `The detected check does not cover the projects in ${rest.slice(0, 5).join(", ")}${rest.length > 5 ? " and others" : ""}. If changes can touch them, set a check and a setup that include them.`,
+      `The detected check does not cover ${rest.slice(0, 5).join(", ")}${rest.length > 5 ? " and others" : ""}. If changes can touch them, set a check and a setup that include them.`,
     );
   const local = fs.readdirSync(repo).filter((name) => /^\.env(\.|$)|^\.venv$/.test(name) && !all.has(name));
   if (local.length) {

@@ -46,7 +46,7 @@ export function overview() {
   const mine = open.filter((run) => run.lead === me);
   const shown = mine.length ? mine : open;
   // A draft is shown as the plan itself, because a lead that lost it has to put it before the owner again.
-  const plan = (run) => text.planTable(run, (repo) => settings(repo, run.land));
+  const plan = (run) => text.planTable(run, (repo) => settings(repo, run));
   const lines = shown.map((run) => (run.lead === me && run.phase === "draft" ? plan(run) : summary(run)));
   if (mine.length)
     return [
@@ -97,8 +97,8 @@ export async function plan(input) {
   const started = open && open.phase !== "draft";
   const parsed = parsePlan(input, started ? open : null, root);
   const configs = new Map();
-  const configOf = (repo) =>
-    configs.get(repo) ?? configs.set(repo, settings(repo, parsed.land ?? open?.land)).get(repo);
+  const given = { land: parsed.land ?? open?.land, places: started ? open.places : undefined };
+  const configOf = (repo) => configs.get(repo) ?? configs.set(repo, settings(repo, given)).get(repo);
   for (const change of parsed.changes) {
     if (configOf(change.repo).check === null && !configOf(change.repo).saved.check)
       fail(
@@ -106,9 +106,11 @@ export async function plan(input) {
       );
     assign(change, configOf(change.repo));
   }
+  const places = Object.fromEntries([...configs].map(([repo, { remote, base, land }]) => [repo, { remote, base, land }]));
   let id = open?.id;
   if (open) {
     await update(root, id, (run) => {
+      run.places = { ...(run.phase === "draft" ? {} : run.places), ...places };
       if (parsed.goal) run.goal = parsed.goal;
       if (parsed.land) run.land = parsed.land;
       if (run.phase === "draft") run.changes = parsed.changes;
@@ -138,6 +140,7 @@ export async function plan(input) {
       id,
       goal: parsed.goal,
       land: parsed.land,
+      places,
       lead: me,
       leadDir,
       root,
@@ -149,8 +152,7 @@ export async function plan(input) {
     });
     keepNotesPrivate(root);
   }
-  for (const repo of new Set(parsed.changes.map((change) => change.repo)))
-    checkInBackground(repo, parsed.land ?? open?.land);
+  for (const repo of new Set(parsed.changes.map((change) => change.repo))) checkInBackground(root, id, repo);
   const run = loadRun(root, id);
   const hints = [
     ...new Set([...configs.values()].flatMap((config) => config.hints)),
@@ -179,8 +181,8 @@ function keepNotesPrivate(root) {
 }
 
 /** Finds out while the owner reads the plan whether the base branch itself passes the checks. */
-function checkInBackground(repo, land) {
-  spawn(process.execPath, [fileURLToPath(new URL("tl.mjs", import.meta.url)), "check-base", repo, land ?? ""], {
+function checkInBackground(...place) {
+  spawn(process.execPath, [fileURLToPath(new URL("tl.mjs", import.meta.url)), "check-base", ...place], {
     detached: true,
     stdio: "ignore",
     env: cleanEnv({ TEAMLEAD_WAIT: "1" }),
@@ -222,7 +224,7 @@ export async function go({ anyway } = {}) {
   if (left && run.phase === "stopped")
     fail(`The run is stopped. When the owner wants it to continue: ${text.tl('approve "their words"')}`);
   if (left && run.phase === "draft") {
-    if (settings(root, run.land).approve !== "auto")
+    if (settings(root, run).approve !== "auto")
       fail(`The plan is waiting for the owner's OK. After they give it: ${text.tl('approve "their words"')}`);
     await update(root, id, (fresh) => {
       fresh.phase = "active";
@@ -290,7 +292,7 @@ function say(run, out) {
 /** Starts planned changes whose turn it is, and repeats launches until their worker starts: a restart can lose the call. */
 async function launch(root, id, out, attempt) {
   const run = loadRun(root, id);
-  const room = settings(root, run.land).parallel - run.changes.filter(inProgress).length;
+  const room = settings(root, run).parallel - run.changes.filter(inProgress).length;
   const ready = inOrder(run.changes)
     .filter((change) => change.state === "planned" && !waitingOn(run, change).length)
     .slice(0, Math.max(0, room));
@@ -401,7 +403,7 @@ export async function retry(name, direction, { fresh, agent } = {}) {
     if (replacement) {
       const reviewed = change.reviewers.some((reviewer) => reviewer.head);
       change.build = agent;
-      assign(change, settings(change.repo, next.land));
+      assign(change, settings(change.repo, next));
       if (reviewed) change.head = null; // New reviewers read the whole change.
     }
     if (fresh || replacement || !change.thread) {
@@ -597,7 +599,7 @@ async function finish(root, id, out) {
   });
   const run = loadRun(root, id);
   const behind = repos(run).flatMap((repo) => {
-    const { remote, base } = settings(repo, run.land);
+    const { remote, base } = settings(repo, run);
     if (!remote || tryGit(repo, "branch", "--show-current").out !== base) return [];
     const count = Number(tryGit(repo, "rev-list", "--count", `HEAD..refs/remotes/${remote}/${base}`).out);
     return count

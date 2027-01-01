@@ -78,7 +78,7 @@ export async function start(ref, attempt = 1) {
     change.seenAt = now();
   });
   found = again(found);
-  const config = settings(found.change.repo, found.run.land);
+  const config = settings(found.change.repo, found.run);
   if (!found.change.dir) {
     const place = checkout(found.run, found.change);
     await edit(found, (change) => Object.assign(change, place));
@@ -152,7 +152,7 @@ function reviewBase(change, { remote, base: branch }) {
 async function submit(found) {
   const { run, change } = found;
   const { dir, onto } = change;
-  const config = settings(change.repo, run.land);
+  const config = settings(change.repo, run);
   const edits = dirty(dir);
   if (edits.length) fail(`Commit or remove these files first, then run this again:\n${edits.join("\n")}`);
   if (git(dir, "branch", "--show-current") !== change.branch)
@@ -253,7 +253,7 @@ function next({ run, change }) {
 /** Gives the review or judgment to the next agent on the list, because this one ended without an answer. */
 const replaceReviewer = (found, slot) =>
   edit(found, (change) => {
-    const config = settings(change.repo, found.run.land);
+    const config = settings(change.repo, found.run);
     if (change.state === "judge") {
       const agent = nextAgent(change.judge.agent, config.judge, change.builder);
       change.judge = { agent, tries: change.judge.tries + 1 };
@@ -358,7 +358,7 @@ export async function review(ref, slot) {
     Object.assign(reviewer, { thread: me, startedAt: now(), commit: change.head });
   });
   const { run, change } = again(found);
-  const config = settings(change.repo, run.land);
+  const config = settings(change.repo, run);
   const reviewer = pending(change);
   const dir = await stand(run, change, reviewer, config);
   await edit(found, (fresh) => void (pending(fresh).dir = dir));

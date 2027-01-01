@@ -114,7 +114,7 @@ async function main([...args]) {
     case "run-job":
       return (await import("./jobs.mjs")).runJob(first);
     case "check-base":
-      return (await import("./land.mjs")).checkBase(first, more[0]);
+      return (await import("./land.mjs")).checkBase(first, ...more);
     default:
       throw new Problem(`Unknown command "${command}".\n\n${HELP}`);
   }

@@ -29,7 +29,7 @@ export async function land(root, id, repo, out) {
   const run = loadRun(root, id);
   const passed = run.changes.some((change) => change.repo === repo && change.state === "passed");
   if (!passed && !openLanding(run, repo)) return;
-  await inFolder(repo, () => landAll({ root, id, repo, out, config: settings(repo, run.land) }));
+  await inFolder(repo, () => landAll({ root, id, repo, out, config: settings(repo, run) }));
 }
 
 async function landAll(at) {
@@ -296,7 +296,7 @@ async function baseCheck({ root, id, repo, config }, base) {
 /** The commit new work starts from, or null while the base branch is known to fail its checks. */
 export async function startingPoint(root, id, repo, out) {
   const run = loadRun(root, id);
-  const config = settings(repo, run.land);
+  const config = settings(repo, run);
   const base = fetchBase(repo, config);
   if (!config.check || run.anyway) return base;
   const known = knownCheck(repo, base, config);
@@ -317,8 +317,8 @@ export async function startingPoint(root, id, repo, out) {
  * Checks the base branch in the background, so a broken command or branch shows before anyone builds on it.
  * The lock is free between looks.
  */
-export async function checkBase(repo, land) {
-  const config = settings(repo, land || undefined);
+export async function checkBase(root, id, repo) {
+  const config = settings(repo, loadRun(root, id));
   if (!config.check) return;
   const commit = fetchBase(repo, config);
   const look = () => inFolder(repo, () => check(repo, config, commit));
@@ -329,7 +329,7 @@ export async function checkBase(repo, land) {
 export async function verify(root, id, out) {
   const run = loadRun(root, id);
   for (const { repo, commit } of run.verify ?? []) {
-    const config = settings(repo, run.land);
+    const config = settings(repo, run);
     const result = await inFolder(repo, () => check(repo, config, commit));
     if (result.status === "running")
       return void (out.again = `Checking ${config.base} after the landing, because it also received other changes.`);
