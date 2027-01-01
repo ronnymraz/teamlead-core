@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { tail } from "../teamlead-v2/jobs.mjs";
-import { begin, change, commit, hurried, jobs, pass, until, world } from "./world.mjs";
+import { begin, change, checking, commit, free, HELD, hold, hurried, jobs, pass, until, world } from "./world.mjs";
 
 const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : []);
 const alive = (pid) => {
@@ -269,18 +269,16 @@ describe("checks and setup", { concurrency: 6 }, () => {
   });
 
   test("a check that waits for its turn says so", async (t) => {
-    const w = world(t, {
-      settings: { slots: "1" },
-      files: { "check.sh": "test -e slow.txt && sleep 6; exit 0\n" },
-    });
+    const w = world(t, { settings: { slots: "1" }, files: HELD });
     const { workers } = await begin(w, [change("a"), change("b")]);
-    commit(workers.a, { "slow.txt": "x\n" });
+    await idle(w);
+    commit(workers.a, { "a.txt": "a\n" });
     commit(workers.b, { "b.txt": "b\n" });
+    hold(w);
     const first = workers.a.tl("finish");
-    await until("the slow check runs", () =>
-      jobs(w).some((job) => job.dir === workers.a.dir && job.status === "running" && job.started),
-    );
+    await checking(w, workers.a.dir);
     assert.match(await hurried(workers.b).tl("finish"), /waiting for its turn, because this machine runs 1 at a time/);
+    free(w);
     await first;
     assert.match(await workers.b.tl("finish"), /ready for review/);
   });

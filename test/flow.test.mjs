@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
   approval,
@@ -7,14 +8,19 @@ import {
   block,
   calls,
   change,
+  checking,
   commit,
   finding,
   fixAll,
+  free,
   hand,
+  HELD,
+  hold,
   hurried,
   launchAll,
   pass,
   submit,
+  until,
   world,
 } from "./world.mjs";
 
@@ -349,14 +355,18 @@ describe("the way of one change", { concurrency: 6 }, () => {
   });
 
   test("slow checks keep running between calls and are not started twice", async (t) => {
-    const w = world(t, { files: { "check.sh": 'echo run >> "$TEAMLEAD_MAIN/../runs"; sleep 3\n' } });
+    const check = `echo run >> "$TEAMLEAD_MAIN/../runs"\n${HELD["check.sh"]}`;
+    const w = world(t, { files: { "check.sh": check } });
+    hold(w);
+    const runs = () => (fs.existsSync(`${w.dir}/runs`) ? fs.readFileSync(`${w.dir}/runs`, "utf8").length / 4 : 0);
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
-    for (const call of [1, 2])
-      assert.match(await hurried(worker).tl("finish"), /not done yet: .*running since/, `call ${call}`);
+    assert.match(await hurried(worker).tl("finish"), /not done yet/);
+    await until("the base and the change are checked", () => runs() === 2);
+    assert.match(await hurried(worker).tl("finish"), /not done yet: .*running since/);
+    free(w);
     assert.match(await worker.tl("finish"), /ready for review/);
-    const runs = fs.readFileSync(`${w.dir}/runs`, "utf8").trim().split("\n").length;
-    assert.ok(runs <= 2, `the base and the change were checked once each, not ${runs} times`);
+    assert.equal(runs(), 2);
   });
 
   test("a verdict on an older commit is not counted for the version that replaced it", async (t) => {
@@ -378,12 +388,14 @@ describe("the way of one change", { concurrency: 6 }, () => {
   });
 
   test("a submission that was still checking does not take a change back from its new worker", async (t) => {
-    const w = world(t, { files: { "check.sh": "test ! -e a.txt || sleep 4\n" } });
+    const w = world(t, { files: HELD });
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
+    hold(w);
     const late = worker.try("finish");
-    await new Promise((done) => setTimeout(done, 1500));
+    await checking(w, worker.dir);
     const launched = await w.lead.tl(["retry", "a", "--fresh", "Start with the tests."]);
+    free(w);
     const old = await late;
     assert.equal(w.change("a").state, "launched", `the old worker moved it on and was told:\n${old.out}`);
     const { a: next } = await launchAll(w.lead, launched);
@@ -391,12 +403,14 @@ describe("the way of one change", { concurrency: 6 }, () => {
   });
 
   test("new direction that arrives while the checks run is not skipped", async (t) => {
-    const w = world(t, { files: { "check.sh": "test ! -e a.txt || sleep 4\n" } });
+    const w = world(t, { files: HELD });
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
+    hold(w);
     const late = worker.try("finish");
-    await new Promise((done) => setTimeout(done, 1500));
+    await checking(w, worker.dir);
     const [message] = calls(await w.lead.tl(["retry", "a", "Write b instead."]), "t3_thread_send");
+    free(w);
     const old = await late;
     assert.equal(w.change("a").state, "building", `it was submitted anyway:\n${old.out}`);
     await w.lead.send(message);
@@ -517,6 +531,17 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(await worker.tl("finish"), /is done/);
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(fs.existsSync(folder(risk)), false);
+  });
+
+  test("agents for another repository of the project use the checkouts that T3 made for them", async (t) => {
+    const w = world(t);
+    const site = w.secondRepository("site", { tracked: true });
+    const { workers } = await begin(w, [change("a", { repo: site, risk: "high" }), change("b")]);
+    assert.match(workers.a.brief, new RegExp(`WHERE YOU WORK\n  ${join(workers.a.cwd, "..", "site")}\n`));
+    assert.match(workers.b.brief, new RegExp(`WHERE YOU WORK\n  ${workers.b.cwd}\n`));
+    commit(workers.a, { "a.txt": "a\n" });
+    const [, risk] = await hand(workers.a, ["-C", w.root, "finish", `${w.run().id}/a`]);
+    assert.match(risk.brief, new RegExp(`WHAT TO REVIEW\n  ${join(risk.cwd, "..", "site")} `));
   });
 
   test("a question about a change that landed does not reopen it", async (t) => {

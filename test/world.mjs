@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -21,6 +21,7 @@ export class World {
     this.root = join(this.dir, "app");
     this.home = join(this.dir, "home");
     this.requests = new Map();
+    this.tracked = [];
     fs.mkdirSync(this.root);
     fs.mkdirSync(this.home);
     this.env = {
@@ -73,9 +74,10 @@ export class World {
     for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
       this.gitIn(dir, "config", `teamlead.${name}`, value);
   }
-  /** Another repository beside this one. */
-  secondRepository(name) {
+  /** Another repository beside this one. A tracked one belongs to the T3 project, so T3 gives each child a checkout. */
+  secondRepository(name, { tracked } = {}) {
     const dir = join(this.dir, name);
+    if (tracked) this.tracked.push(dir);
     fs.mkdirSync(dir);
     this.gitIn(dir, "init", "-q", "-b", "main");
     this.write({ "index.txt": "hello\n", "check.sh": "test -e index.txt\n" }, dir);
@@ -205,17 +207,13 @@ export class Agent {
     const thread = `thread:delegated-task:${clientRequestId}`;
     let cwd = this.cwd;
     if (isolation === "worktree") {
-      cwd = join(this.world.dir, "t3", clientRequestId.replaceAll("/", "-"));
-      this.world.gitIn(
-        this.cwd,
-        "worktree",
-        "add",
-        "-q",
-        "-b",
-        `t3/${clientRequestId.replaceAll("/", "-")}`,
-        cwd,
-        "HEAD",
-      );
+      const name = clientRequestId.replaceAll("/", "-");
+      const { tracked } = this.world;
+      const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", `t3/${name}`, dir, "HEAD");
+      // A project with several folders gets a checkout of each, placed like the originals.
+      cwd = join(this.world.dir, "t3", name, tracked.length ? "app" : "");
+      add(this.cwd, cwd);
+      for (const repo of tracked) add(repo, join(cwd, "..", basename(repo)));
     }
     const child = this.world.agent(thread, cwd, PROVIDERS[target.providerInstanceId]);
     child.target = target;
@@ -350,6 +348,16 @@ export function jobs(w) {
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /^[0-9a-f]{32}\.json$/.test(name)) : [];
   return files.map((name) => JSON.parse(fs.readFileSync(join(dir, name), "utf8")));
 }
+
+/** Files for a check that waits while "hold" exists beside the project, so a test decides what happens during it. */
+export const HELD = { "check.sh": 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done\ntest ! -e broken\n' };
+export const hold = (w) => fs.writeFileSync(join(w.dir, "hold"), "");
+export const free = (w) => fs.rmSync(join(w.dir, "hold"), { force: true });
+/** Waits until a check runs, in this checkout if one is named. */
+export const checking = (w, dir) =>
+  until("a check runs", () =>
+    jobs(w).some((job) => job.status === "running" && job.started && (!dir || job.dir === dir)),
+  );
 
 /** Waits for something that happens in the background. */
 export async function until(what, check) {

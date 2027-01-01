@@ -197,7 +197,7 @@ export const waitForJudge = (run, change) =>
 const VERDICT = `{
   "verdict": "approve or block",
   "summary": "one or two sentences",
-  "tried": ["what you ran for a \"done when\" line and what happened, one entry per line", "another path you chose and what happened"],
+  "tried": ["one entry per line of DONE WHEN: what you ran and what happened", "another path you chose and what happened"],
   "findings": [
     {
       "title": "short name of the defect",

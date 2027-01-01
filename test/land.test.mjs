@@ -8,8 +8,12 @@ import {
   begin,
   calls,
   change,
+  checking,
   commit,
+  free,
   hand,
+  HELD,
+  hold,
   hurried,
   jobs,
   launchAll,
@@ -21,11 +25,6 @@ import {
 } from "./world.mjs";
 
 const PR = "https://github.com/acme/app/pull/1";
-// The check waits while the file "hold" exists next to the project, so a test decides what happens during it.
-const HELD = { "check.sh": 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done\ntest ! -e broken\n' };
-const hold = (w) => fs.writeFileSync(join(w.dir, "hold"), "");
-const free = (w) => fs.rmSync(join(w.dir, "hold"), { force: true });
-const checking = (w) => until("a check runs", () => jobs(w).some((job) => job.status === "running"));
 /** Ends a command that hangs, so a loop shows as a failure and not as a test that never ends. */
 const within = (ms, promise, what) =>
   Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(what)), ms).unref())]);

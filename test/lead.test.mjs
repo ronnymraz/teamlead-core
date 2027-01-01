@@ -15,6 +15,7 @@ import {
   launchAll,
   pass,
   submit,
+  TL,
   until,
   world,
 } from "./world.mjs";
@@ -266,6 +267,12 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(w.gitIn(other, "show", "main:b.txt"), "b");
     assert.equal(w.git("status", "--porcelain"), "");
+  });
+
+  test("a command that names its project works from a folder that T3 has removed", (t) => {
+    const w = world(t);
+    const status = `cd "$(mktemp -d)" && rmdir "$PWD" && '${process.execPath}' '${TL}' -C '${w.root}' status`;
+    assert.match(w.lead.exec("sh", ["-c", status]), /No open run/);
   });
 
   test("settings are checked before they are kept", async (t) => {

@@ -7,6 +7,13 @@ import { describe } from "./status.mjs";
 
 export const VERSION = 3;
 export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
+/** Where the agent ran this command. With -C the working folder becomes the project that holds the run. */
+export let startedIn = null;
+try {
+  startedIn = process.cwd();
+} catch {
+  // T3 has removed that folder since.
+}
 
 /** An expected failure. The CLI prints its message without a stack and exits 1. */
 export class Problem extends Error {}

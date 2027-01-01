@@ -1,11 +1,11 @@
 // The steps of one change, run by its worker, its reviewers and its judge. Each command says what comes next.
 import fs from "node:fs";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { family, host, settings } from "./config.mjs";
 import { contains, dirty, git, head, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
 import { addReviewer, nextAgent, riskyPaths } from "./plan.mjs";
-import { CACHE, fail, loadRun, mainCheckout, now, openRuns, quote, thisThread, update } from "./store.mjs";
+import { CACHE, fail, loadRun, mainCheckout, now, openRuns, quote, startedIn, thisThread, update } from "./store.mjs";
 import { flaked, INACTIVE, openFindings, to } from "./status.mjs";
 import * as text from "./text.mjs";
 
@@ -94,15 +94,25 @@ export async function start(ref, attempt = 1) {
   return fresh ? brief : `${brief}\n\nWHERE IT STANDS\n${next(found)}`;
 }
 
-/** Uses the checkout T3 made for this worker, or makes one when the worker sits in someone else's. */
+/**
+ * The checkout of a repository that T3 made for this agent, or null when the agent sits in someone else's.
+ * T3 lays out the repositories of a project like the originals, so the others are found from the one it started in.
+ */
+function given(run, repo) {
+  const taken = [repo, run.leadDir, ...run.changes.map((change) => change.dir)];
+  const here = tryGit(startedIn, "rev-parse", "--show-toplevel").out;
+  const home = here && !taken.includes(here) && mainCheckout(here);
+  const dir = home && resolve(here, relative(home, repo));
+  return dir && !taken.includes(dir) && fs.existsSync(dir) && mainCheckout(dir) === repo ? dir : null;
+}
+
+/** Uses the checkout T3 made for this worker, or makes one. */
 function checkout(run, change) {
   const { repo } = change;
-  const here = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
-  const taken = [repo, run.leadDir, ...run.changes.map((other) => other.dir)];
-  const own = here && !taken.includes(here) && mainCheckout(here) === repo;
+  const own = given(run, repo);
   const name = `${run.id}-${change.id}${change.attempt > 1 ? `-${change.attempt}` : ""}`;
   const branch = `teamlead/${name}`;
-  const dir = own ? here : join(CACHE, "work", name);
+  const dir = own ?? join(CACHE, "work", name);
   const exists = tryGit(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).code === 0;
   const from = change.resume ?? change.base;
   if (!own && !fs.existsSync(dir))
@@ -310,11 +320,9 @@ function restore(
  */
 async function stand(run, change, reviewer, config) {
   if (reviewer.slot !== "risk") return change.dir;
-  const here = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
-  const taken = [change.repo, run.leadDir, ...run.changes.map((other) => other.dir)];
-  const ours = here && !taken.includes(here) && mainCheckout(here) === change.repo;
-  const own = ours && (reviewer.dir === here || !dirty(here).length);
-  const dir = own ? here : join(CACHE, "work", `${run.id}-${change.id}-risk`);
+  const own = given(run, change.repo);
+  const clean = own && (reviewer.dir === own || !dirty(own).length);
+  const dir = clean ? own : join(CACHE, "work", `${run.id}-${change.id}-risk`);
   if (!fs.existsSync(dir)) git(change.repo, "worktree", "add", "--quiet", "--force", "--detach", dir, change.head);
   resetTo(dir, "HEAD");
   git(dir, "checkout", "--quiet", "--detach", change.head);
