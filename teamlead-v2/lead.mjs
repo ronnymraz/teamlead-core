@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentName, parseAgent, savedSettings, SETTINGS, settings } from "./config.mjs";
+import { vacate } from "./folders.mjs";
 import { cleanEnv, contains, exclude, git, MOVE_RUN, tryGit } from "./git.mjs";
 import { landingFolder, stopJobs } from "./jobs.mjs";
 import { combine, land, landingNow, startingPoint, verify } from "./land.mjs";
@@ -39,15 +40,16 @@ import {
   read,
   thisThread,
   update,
+  workingFolder,
 } from "./store.mjs";
 import * as text from "./text.mjs";
-import { ownFolders, thread } from "./worker.mjs";
+import { thread } from "./worker.mjs";
 
 const QUIET = 30 * 60_000; // After this long the lead is told that nothing was heard from a worker.
 const MEMORY_LIMIT = 6144;
 
 const project = () =>
-  mainCheckout(process.cwd()) ??
+  mainCheckout(workingFolder()) ??
   fail("Run this inside a Git repository with a normal checkout. A bare repository is not supported.");
 const get = (run, id) =>
   run.changes.find((change) => change.id === id) ??
@@ -219,7 +221,6 @@ export async function plan(input) {
     const taken = new Set(listRuns(root).map((row) => row.id));
     do id = `${today()}-${slug(parsed.goal)}-${randomBytes(2).toString("hex")}`;
     while (taken.has(id));
-    const leadDir = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
     const run = {
       version: store.VERSION,
       id,
@@ -228,7 +229,7 @@ export async function plan(input) {
       places,
       agreed: {},
       lead: me,
-      leadDir,
+      leadDir: store.startedIn,
       root,
       phase: "draft",
       createdAt: now(),
@@ -343,6 +344,7 @@ const tell = (change, message) => {
 
 export async function go({ anyway } = {}) {
   const root = project();
+  process.chdir(root); // The lead can stand in the checkout of a change that it built, and that is removed here.
   let run = current(root);
   const { id } = run;
   const halted = (now) => now.phase === "stopped" && !finished(now);
@@ -371,6 +373,7 @@ export async function go({ anyway } = {}) {
     const next = repos({ changes: run.changes.filter((change) => change.after.some((id) => landed.includes(id))) });
     queue.push(...next.filter((repo) => !queue.includes(repo)));
   }
+  await attempt(() => tidy(root, id));
   if (!halted(loadRun(root, id))) await attempt(() => verify(root, id, out));
   if (leads(loadRun(root, id))) {
     await attempt(() => launch(root, id, out, attempt));
@@ -433,6 +436,15 @@ function say(run, out) {
     );
   else if (out.decisions.length) parts.push(`When that is settled, run ${text.tl("go")} again.`);
   return parts.join("\n\n");
+}
+
+/** Removes the worktrees of what has landed, once. T3 makes one again when somebody writes to its agent. */
+async function tidy(root, id) {
+  const run = loadRun(root, id);
+  for (const change of run.changes.filter((entry) => entry.state === "landed" && !entry.stays)) {
+    const stays = await vacate(run, change);
+    await update(root, id, (fresh) => void (get(fresh, change.id).stays = stays));
+  }
 }
 
 /** Starts planned changes whose turn it is, and repeats launches until their worker starts: a restart can lose the call. */
@@ -727,7 +739,7 @@ export async function take(id) {
   if (run.phase === "done") fail(`${run.id} is finished.`);
   await update(root, run.id, async (next) => {
     next.lead = me;
-    next.leadDir = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
+    next.leadDir = store.startedIn;
     for (const change of next.changes) {
       if (!inProgress(change) || !(change.thread || change.offeredAt)) {
         change.thread = null; // Should it come back, it goes to a new worker.
@@ -850,6 +862,10 @@ export function report(id) {
       notes((change) => change.replaced ?? []),
     ),
     ...block(
+      "Worktrees that were not removed",
+      notes((change) => change.stays ?? []),
+    ),
+    ...block(
       "Checks that failed once and then passed on the same code",
       (run.flaky ?? []).map((entry) => `- while checking ${entry.change}: ${entry.log}`),
     ),
@@ -872,7 +888,6 @@ async function finish(root, id, out) {
         ]
       : [];
   });
-  for (const change of run.changes) tidy(run, change);
   const size = Buffer.byteLength(read(notesOf(root)) ?? "");
   const shorten = size > MEMORY_LIMIT ? `. It is ${size} bytes, so shorten it below ${MEMORY_LIMIT} first` : "";
   return [
@@ -884,12 +899,4 @@ async function finish(root, id, out) {
     ...behind,
     `If this run taught something the next lead must know, for example which model suits which work here, add it to ${notesOf(root)}${shorten}. Skip anything Git or this report already records.`,
   ].join("\n\n");
-}
-
-/** Removes the checkouts that TeamLead itself made for a change that landed, except one that someone left work in. */
-function tidy(run, change) {
-  if (change.state !== "landed") return;
-  for (const dir of ownFolders(run, change))
-    if (/\.risk\d*$/.test(dir) || !tryGit(dir, "status", "--porcelain").out)
-      tryGit(change.repo, "worktree", "remove", "--force", dir);
 }

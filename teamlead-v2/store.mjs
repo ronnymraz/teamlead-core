@@ -8,13 +8,20 @@ import { describe } from "./status.mjs";
 
 export const VERSION = 3;
 export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
-/** Where the agent ran this command. With -C the working folder becomes the project that holds the run. */
-export let startedIn = null;
-try {
-  startedIn = process.cwd();
-} catch {
-  // T3 has removed that folder since.
+/** Where a folder is moved that is no longer needed. Deleting it takes a while, and nobody has to wait for that. */
+export const aside = (dir) => `${dir}.teamlead-old-${Date.now()}`;
+export const ASIDE = /\.teamlead-old-\d{13}(?=\/|$)/;
+/** The folder that this command works in, or null when it was removed since. */
+export function workingFolder() {
+  try {
+    const here = process.cwd();
+    return ASIDE.test(here) ? null : here;
+  } catch {
+    return null;
+  }
 }
+/** Where the agent ran this command. With -C the working folder becomes the project that holds the run. */
+export const startedIn = workingFolder();
 
 /** An expected failure. The CLI prints its message without a stack and exits 1. */
 export class Problem extends Error {}
@@ -24,6 +31,8 @@ export function fail(message) {
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export const now = () => new Date().toISOString();
+/** Whether a path is this folder or lies in it. */
+export const within = (folder, path) => `${path}/`.startsWith(`${folder}/`);
 /** Text as one word for a shell. */
 export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 
@@ -113,21 +122,23 @@ function take(pending, lock) {
   }
 }
 
-/** The names in a folder, or none when it does not exist. */
-export function entries(dir) {
+/** What is in a folder, or nothing when it does not exist. */
+export function entries(dir, options) {
   try {
-    return fs.readdirSync(dir);
+    return fs.readdirSync(dir, options);
   } catch (error) {
-    if (error.code === "ENOENT") return [];
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return [];
     throw error;
   }
 }
 
 /**
- * The main checkout of the repository that contains cwd, or null outside one and for a bare repository.
+ * The main checkout of the repository that contains cwd, or null outside one, for a bare repository and for a folder
+ * that was removed.
  * Reads Git's own pointer files, so hooks never run Git in an unknown folder.
  */
 export function mainCheckout(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) return null;
   for (let dir = fs.realpathSync(cwd); ; dir = dirname(dir)) {
     const pointer = join(dir, ".git");
     const stat = fs.statSync(pointer, { throwIfNoEntry: false });

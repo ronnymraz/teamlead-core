@@ -1,9 +1,10 @@
 // A throwaway project with real Git repositories, real TeamLead commands and stand-ins for T3 and GitHub.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -22,6 +23,7 @@ export class World {
     this.home = join(this.dir, "home");
     this.requests = new Map();
     this.tracked = [];
+    this.prefix = "t3"; // People can set another one for the branches that T3 makes.
     fs.mkdirSync(this.root);
     fs.mkdirSync(this.home);
     this.env = {
@@ -74,7 +76,10 @@ export class World {
     for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
       this.gitIn(dir, "config", `teamlead.${name}`, value);
   }
-  /** Another repository beside this one. A tracked one belongs to the T3 project, so T3 gives each child a checkout. */
+  /**
+   * Another repository, beside this one or at a path in it. A tracked one belongs to the T3 project, so T3 gives each
+   * child a checkout.
+   */
   secondRepository(name, { tracked } = {}) {
     const dir = join(this.dir, name);
     if (tracked) this.tracked.push(dir);
@@ -121,7 +126,8 @@ export class World {
     const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { pulls: [] };
     if (edit) {
       edit(state);
-      fs.writeFileSync(file, JSON.stringify(state));
+      fs.writeFileSync(`${file}.test`, JSON.stringify(state));
+      fs.renameSync(`${file}.test`, file); // In one step, because the stand-in can read it at any moment.
     }
     return state;
   }
@@ -137,7 +143,8 @@ export class World {
     return this.git("show", `${branch}:${file}`);
   }
   close() {
-    spawnSync("find", [this.dir, "-type", "d", "!", "-perm", "-u+w", "-exec", "chmod", "u+w", "{}", "+"]);
+    // One by one, because find can only go into an unreadable folder once it was changed.
+    spawnSync("find", [this.dir, "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", ";"]);
     // Checks in the background can still write here for a moment.
     fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 20 });
   }
@@ -215,23 +222,38 @@ export class Agent {
     this.once(call);
     const { task, isolation, clientRequestId, target } = call.input;
     const thread = `thread:delegated-task:${clientRequestId}`;
+    const id = createHash("sha256").update(clientRequestId).digest("hex");
     let cwd = this.cwd;
+    let branch;
     if (isolation === "worktree") {
-      const name = clientRequestId.replaceAll("/", "-");
-      const { tracked } = this.world;
-      const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", `t3/${name}`, dir, "HEAD");
+      const { tracked, root } = this.world;
+      branch = `${this.world.prefix}/${id.slice(0, 8)}`;
+      const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", branch, dir, "HEAD");
       // A project with several folders gets a checkout of each, placed like the originals.
-      cwd = join(this.world.dir, "t3", name, tracked.length ? "app" : "");
+      const places = tracked.map((repo) => relative(root, repo));
+      const folder = `${branch.replaceAll("/", "-").slice(0, 23)}-${id.slice(-16)}`;
+      cwd = join(this.world.dir, "t3", folder, places.some((place) => place.startsWith("..")) ? "app" : "");
       add(this.cwd, cwd);
-      for (const repo of tracked) add(repo, join(cwd, "..", basename(repo)));
+      for (const place of places) add(join(root, place), join(cwd, place));
     }
-    const child = this.world.agent(thread, cwd, PROVIDERS[target.providerInstanceId]);
-    child.target = target;
-    child.parent = this;
+    const shell = PROVIDERS[target.providerInstanceId];
+    // Cursor does not tell its agents their thread, only its own name for the conversation.
+    const child = shell.CURSOR_AGENT
+      ? this.world.agent(null, cwd, { ...shell, CURSOR_CONVERSATION_ID: id })
+      : this.world.agent(thread, cwd, shell);
+    Object.assign(child, { target, branch, parent: this });
     child.first = command(task);
     this.children[thread] = child;
     child.brief = await child.tl(child.first);
     return child;
+  }
+  /** Before a turn begins, T3 makes the checkouts again that were removed, here on the branch that it made for them. */
+  wake() {
+    const { root, tracked } = this.world;
+    for (const place of ["", ...tracked.map((repo) => relative(root, repo))]) {
+      const dir = join(this.cwd, place);
+      if (!fs.existsSync(dir)) this.world.gitIn(join(root, place), "worktree", "add", "-q", dir, this.branch);
+    }
   }
   /** Delivers a t3_thread_send call and returns the child after it ran the command in the message. */
   async send(call, family = this) {

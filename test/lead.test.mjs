@@ -128,7 +128,13 @@ describe("leading a run", { concurrency: 6 }, () => {
       .catch(async () =>
         assert.match(await workers.a.tl(["finish", w.run().id + "/a"]), /The lead has a now \(not needed\)/),
       );
-    assert.deepEqual(ids(await w.lead.tl("go")), ["b.build.1"]);
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    await pass(b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.deepEqual(
+      [workers.a, b].map(({ cwd }) => fs.existsSync(cwd)),
+      [true, false],
+    );
   });
 
   test("a dropped change can be planned again and starts from nothing", async (t) => {
@@ -476,15 +482,36 @@ describe("leading a run", { concurrency: 6 }, () => {
     });
 
   test("stop also ends what runs in the checkout of a second reviewer", async (t) => {
-    const w = world(t, { settings: { setup: 'case "$PWD" in *risk*) sleep 60 ;; esac' } });
+    const w = world(t, { settings: { setup: HELD["check.sh"].split("\n")[0] } });
     const { a } = (await begin(w, [change("a", { risk: "high" })])).workers;
     commit(a, { "a.txt": "a\n" });
     const [, call] = calls(await a.tl("finish"), "delegate_task");
     w.env.TEAMLEAD_WAIT = "1";
+    hold(w);
     await assert.rejects(a.launch(call), /still being prepared/);
     const job = jobs(w).find(({ status }) => status === "running");
     await w.lead.tl(["stop", "enough"]);
     await ends(job);
+  });
+
+  test("what still runs in the folder of a second reviewer ends when the change lands", async (t) => {
+    const w = world(t, { settings: { setup: 'test ! -e "$TEAMLEAD_MAIN/../hold" || sleep 600' } });
+    const { a } = (await begin(w, [change("a", { risk: "high" })])).workers;
+    commit(a, { "a.txt": "a\n" });
+    const [general, risk] = calls(await a.tl("finish"), "delegate_task");
+    await submit(await a.launch(general), approval());
+    w.env.TEAMLEAD_WAIT = "1";
+    hold(w);
+    await assert.rejects(a.launch(risk), /still being prepared/); // It never answers.
+    const job = jobs(w).find(({ status }) => status === "running");
+    free(w);
+    w.env.TEAMLEAD_WAIT = "120";
+    const [next] = await hand(a, "finish --new-reviewer");
+    await submit(next, approval());
+    await a.tl("finish");
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    await ends(job);
+    assert.equal(fs.existsSync(job.dir), false);
   });
 
   for (const how of ["retry a --fresh", "take"])

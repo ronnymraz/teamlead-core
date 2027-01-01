@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The TeamLead command line. Every command prints what to do next.
-import { Problem, read, thisThread } from "./store.mjs";
+import { Problem, read, thisThread, workingFolder } from "./store.mjs";
 
 const HELP = `Lead
   tl                          where the run stands, or how this project is set up
@@ -64,6 +64,10 @@ async function main([...args]) {
   if (["help", "--help", "-h"].includes(command)) return HELP;
   const { flags, rest } = parse(others);
   const [first, ...more] = rest;
+  // Internal, started in the background by other commands, whose folder can be gone by now.
+  if (command === "run-job") return (await import("./jobs.mjs")).runJob(first);
+  if (command === "check-base") return (await import("./land.mjs")).checkBase(first, ...more);
+  if (!workingFolder()) throw new Problem((await import("./text.mjs")).REMOVED);
   const words = more.join(" ");
   const lead = () => import("./lead.mjs");
   const worker = () => import("./worker.mjs");
@@ -111,14 +115,9 @@ async function main([...args]) {
       return (await worker()).ruling(first, await input());
     case "recover":
       return (
-        (await import("./recover.mjs")).recover(process.cwd(), thisThread()) ||
+        (await import("./recover.mjs")).recover(workingFolder(), thisThread()) ||
         "No TeamLead role in this thread. Continue normally."
       );
-    // Internal, started in the background by other commands.
-    case "run-job":
-      return (await import("./jobs.mjs")).runJob(first);
-    case "check-base":
-      return (await import("./land.mjs")).checkBase(first, ...more);
     default:
       throw new Problem(`Unknown command "${command}".\n\n${HELP}`);
   }

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { describe, test } from "node:test";
 import { locked } from "../teamlead-v2/store.mjs";
 import {
@@ -23,6 +25,7 @@ import {
   launchAll,
   pass,
   submit,
+  TL,
   until,
   world,
 } from "./world.mjs";
@@ -687,6 +690,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await pass(worker, { "a.txt": "a\n" });
     await w.lead.tl("go");
     assert.equal(w.change("a").state, "landed");
+    worker.wake();
     await worker.try(["ask", worker.first[1], "Should c.txt exist as well?"]);
     assert.equal(w.change("a").state, "landed");
     await pass(b, { "b.txt": "b\n" });
@@ -931,8 +935,308 @@ describe("the way of one change", { concurrency: 6 }, () => {
       assert.equal(fs.readFileSync(join(dir, "probe.txt"), "utf8"), "still testing\n", "nobody disturbs who was there");
     for (const reviewer of [general, risk]) await submit(reviewer, approval());
     await next.tl(finish);
+    const work = join(w.env.TEAMLEAD_CACHE, "work");
+    w.gitIn(repo, "worktree", "add", "-q", join(work, "0101-another-run_a"));
     assert.match(await w.lead.tl("go"), /FINISHED/);
-    assert.deepEqual(fs.readdirSync(join(w.env.TEAMLEAD_CACHE, "work")), []);
+    await until("the folders of its agents are deleted", () => !fs.readdirSync(join(w.dir, "t3")).length);
+    await until("and only those", () => fs.readdirSync(work).join() === "0101-another-run_a");
+  });
+
+  test("the worktrees of a change are removed when it lands, and the others go on", async (t) => {
+    const readOnly = "mkdir -p modules && touch modules/x && chmod 500 modules"; // Go leaves its modules like this.
+    const w = world(t, { files: { ".gitignore": "modules/\n" }, settings: { setup: readOnly } });
+    const site = w.secondRepository("site", { tracked: true });
+    w.prefix = "our-company/agents";
+    const grok = "cursor grok-4.7 high";
+    const plan = [change("a", { risk: "high" }), change("b", { repo: site, build: grok }), change("c")];
+    const { a, b, c } = (await begin(w, plan)).workers;
+    commit(a, { "a.txt": "a\n" });
+    const [general, risk] = await hand(a);
+    w.write({ "probe.txt": "a probe of the reviewer\n" }, risk.cwd);
+    for (const reviewer of [general, risk]) await submit(reviewer, approval());
+    await a.tl("finish");
+    await pass(b, { "b.txt": "b\n" });
+    await w.lead.tl("go");
+    const folders = (agent) => [agent.cwd, join(agent.cwd, "../site")];
+    for (const dir of [...folders(c), w.root, site]) assert.ok(fs.existsSync(dir), `${dir} is gone`);
+    for (const repo of [w.root, site]) {
+      const known = w.gitIn(repo, "worktree", "list").split("\n");
+      assert.equal(known.length, 3, "the owner's, the one of c and the one for landing");
+    }
+    const leftovers = () => fs.readdirSync(join(w.dir, "t3")).filter((name) => name.includes(".teamlead-old-"));
+    await until("their files are deleted", () => !leftovers().length);
+
+    // Somebody writes to the workers again.
+    for (const worker of [a, b]) worker.wake();
+    assert.equal(fs.readFileSync(join(a.cwd, "a.txt"), "utf8"), "a\n");
+    assert.equal(fs.readFileSync(join(b.cwd, "../site/b.txt"), "utf8"), "b\n");
+    assert.match(await a.tl(["finish", a.first[1]]), /a is done/);
+    await w.lead.tl("go");
+    assert.ok(fs.existsSync(a.cwd), "nobody removes the folder in which an agent works again");
+    await pass(c, { "c.txt": "c\n" });
+    const end = await w.lead.tl("go");
+    assert.match(end, /FINISHED/);
+    assert.doesNotMatch(end, /not removed/);
+  });
+
+  test("a worktree with work that is nowhere else stays when its change lands, and the report says so", async (t) => {
+    const w = world(t);
+    const names = ["a", "b", "c", "d", "e", "f"];
+    const { workers } = await begin(
+      w,
+      names.map((name) => change(name)),
+    );
+    const { a, b, c, d, e, f } = workers;
+    for (const name of names.slice(1)) await pass(workers[name], { [`${name}.txt`]: "x\n" });
+    w.git("config", "status.showUntrackedFiles", "no");
+    w.write({ "notes.txt": "not committed\n" }, b.cwd);
+    w.gitIn(c.cwd, "checkout", "-q", "--detach");
+    w.gitIn(c.cwd, "commit", "-q", "--allow-empty", "-m", "On no branch");
+    const closed = { d: join(d.cwd, "private"), e: join(e.cwd, "node_modules") };
+    for (const dir of Object.values(closed)) {
+      w.write({ "notes.txt": "not committed\n" }, dir);
+      fs.chmodSync(dir, 0);
+    }
+    w.gitIn(f.cwd, "switch", "-q", f.branch);
+    w.gitIn(f.cwd, "commit", "-q", "--allow-empty", "-m", "On the branch of T3");
+    await w.lead.tl("go");
+    w.git("worktree", "lock", a.cwd);
+    await pass(a, { "a.txt": "x\n" });
+    const out = await w.lead.tl("go");
+    assert.match(out, /FINISHED[^]*Worktrees that were not removed/);
+    for (const [name, why] of Object.entries({
+      a: "it is locked\n",
+      b: "it has files that were not committed\n",
+      c: "it has commits that are on no branch\n",
+      d: `it cannot be read completely (EACCES: permission denied, scandir '${closed.d}')\n`,
+      e: "it cannot be read completely (warning: could not open directory 'node_modules/'",
+    }))
+      assert.ok(out.includes(`\n- ${name}: ${workers[name].cwd}, because ${why}`), out);
+    assert.equal(out.split(", because it ").length, 6, "each of them is named once");
+    for (const name of names) assert.equal(fs.existsSync(workers[name].cwd), name !== "f", name);
+    assert.equal(fs.readFileSync(join(b.cwd, "notes.txt"), "utf8"), "not committed\n");
+    assert.equal(w.git("log", "-1", "--format=%s", f.branch), "On the branch of T3");
+  });
+
+  test("a worktree stays when another one in it has work that is nowhere else", async (t) => {
+    const w = world(t, { files: { ".gitignore": "inner/\ndata/\n" } });
+    const inner = w.secondRepository("app/inner", { tracked: true });
+    const bare = join(w.dir, "bare.git");
+    w.gitIn(w.dir, "clone", "-q", "--bare", inner, bare);
+    const names = ["a", "b", "c", "d", "e"];
+    const { workers } = await begin(
+      w,
+      names.map((name) => change(name)),
+    );
+    const { a, b, c, d, e } = workers;
+    w.gitIn(bare, "worktree", "add", "-qb", "d", join(d.cwd, "data/other"));
+    w.write({ "notes.txt": "not committed\n" }, join(d.cwd, "data/other"));
+    w.gitIn(e.cwd, "clone", "-q", "--separate-git-dir", join(w.dir, "separate"), inner, "data/clone");
+    w.write({ "notes.txt": "not committed\n" }, join(e.cwd, "data/clone"));
+    w.write({ "notes.txt": "not committed\n" }, join(a.cwd, "inner"));
+    for (const [name, { cwd }] of Object.entries({ b, c }))
+      w.gitIn(cwd, "worktree", "add", "-qb", name, "data/compare");
+    w.write({ "notes.txt": "not committed\n" }, join(b.cwd, "data/compare"));
+    w.gitIn(c.cwd, "init", "-q", "data/repository"); // Test data, for example.
+    w.gitIn(join(c.cwd, "data/repository"), "commit", "-q", "--allow-empty", "-m", "Data");
+    w.write({ "notes.txt": "not committed\n" }, join(c.cwd, "data/repository"));
+    w.gitIn(join(c.cwd, "data/repository"), "worktree", "add", "-qb", "test", "../test");
+    for (const name of names) await pass(workers[name], { [`${name}.txt`]: "x\n" });
+    const out = await w.lead.tl("go");
+    assert.match(out, /FINISHED/);
+    for (const [name, { cwd }, place] of [
+      ["a", a, "inner"],
+      ["b", b, "data/compare"],
+      ["d", d, "data/other"],
+      ["e", e, "data/clone"],
+    ]) {
+      assert.ok(out.includes(`\n- ${name}: ${cwd}, because ${place} has files that were not committed\n`), out);
+      assert.equal(fs.readFileSync(join(cwd, place, "notes.txt"), "utf8"), "not committed\n");
+      assert.ok(fs.existsSync(join(cwd, `${name}.txt`)), "a folder stays as a whole");
+    }
+    assert.equal(fs.existsSync(c.cwd), false);
+    assert.equal(w.gitIn(inner, "worktree", "list").split("\n").length, 5, "the owner's and the four that stay");
+    w.git("switch", "-q", "c"); // Git does not take the branch for one that is still in use.
+  });
+
+  test("a worktree with another repository in it stays", async (t) => {
+    const w = world(t);
+    w.gitIn(w.home, "config", "--global", "protocol.file.allow", "always");
+    w.git("submodule", "--quiet", "add", w.secondRepository("library"), "lib");
+    w.git("commit", "-qm", "Use the library");
+    const names = ["a", "b", "c", "d", "e"];
+    const { workers } = await begin(
+      w,
+      names.map((name) => change(name)),
+    );
+    const { a, b, c, d, e } = workers;
+    for (const { cwd } of [a, b]) w.gitIn(cwd, "submodule", "--quiet", "update", "--init");
+    w.gitIn(b.cwd, "submodule", "--quiet", "deinit", "lib"); // Git still has its branches then.
+    w.write({ "notes.txt": "not committed\n" }, join(c.cwd, "lib")); // Git does not show this.
+    w.gitIn(d.cwd, "init", "-q", "web"); // Git adds only its commit to the change.
+    w.gitIn(join(d.cwd, "web"), "commit", "-q", "--allow-empty", "-m", "Start");
+    for (const name of names) await pass(workers[name], { [`${name}.txt`]: "x\n" });
+    const out = await w.lead.tl("go");
+    assert.match(out, /FINISHED/);
+    for (const [name, { cwd }] of Object.entries({ a, b, c, d })) {
+      assert.ok(out.includes(`\n- ${name}: ${cwd}, because it has another repository in it, such as a submodule`), out);
+      assert.ok(fs.existsSync(join(cwd, `${name}.txt`)));
+    }
+    assert.equal(fs.existsSync(e.cwd), false, "nobody set the submodule up there");
+  });
+
+  test("a chat that was not started for a change keeps its folder", async (t) => {
+    const w = world(t, { files: { ".gitignore": ".env\n" } });
+    const chat = (number) => {
+      const dir = join(w.dir, "t3", `t3-0000000${number}-0123456789abcdef`);
+      w.git("worktree", "add", "-q", "-b", `t3/0000000${number}`, dir);
+      return dir;
+    };
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead", risk: "high" })] });
+    // The lead moves to a folder of its own after the plan, and builds a change there.
+    w.lead = w.agent("lead-thread", chat(1));
+    w.write({ ".env": "KEY=1\n" }, w.lead.cwd);
+    await w.lead.tl(["approve", "yes, go"]);
+    const start = `start ${w.run().id}/a 1`;
+    w.lead.brief = await w.lead.tl(start);
+    const stranger = w.agent("stranger", chat(2));
+    await stranger.refuses(start, /Another worker has a/);
+    commit(w.lead, { "a.txt": "a\n" });
+    const [first, second] = calls(await w.lead.tl(`finish ${w.run().id}/a`), "delegate_task");
+    // The owner asks another chat for the second review.
+    const other = w.agent("other-chat", chat(3), { ANTIGRAVITY_AGENT: "1" });
+    other.first = ["review", `${w.run().id}/a`, "risk"];
+    assert.match(second.input.task, /review '?\S+\/a'? risk/);
+    await other.tl(other.first);
+    for (const reviewer of [await w.lead.launch(first), other]) await submit(reviewer, approval());
+    await w.lead.tl(`finish ${w.run().id}/a`);
+    const work = join(w.env.TEAMLEAD_CACHE, "work");
+    assert.deepEqual(fs.readdirSync(work).sort(), [`${w.run().id}_a`, `${w.run().id}_a.risk`]);
+    const out = await w.agent("lead-thread", w.change("a").dir).tl("go"); // From the folder that it removes.
+    assert.match(out, /FINISHED/);
+    assert.doesNotMatch(out, /not removed/);
+    await until("the checkouts of TeamLead are deleted", () => !fs.readdirSync(work).length);
+    for (const { cwd } of [w.lead, stranger, other]) assert.equal(w.gitIn(cwd, "status", "--porcelain"), "", cwd);
+    assert.ok(fs.existsSync(join(w.lead.cwd, ".env")));
+  });
+
+  test("the folder of a worker that was replaced stays when a chat in it leads a run now", async (t) => {
+    const w = world(t);
+    const { a: first, b: second } = (await begin(w, [change("a"), change("b")])).workers;
+    commit(first, { "a.txt": "a\n" });
+    const [reviewer] = await hand(first); // It works in the folder of the worker.
+    for (const id of ["a", "b"]) await w.lead.tl(`retry ${id} --fresh`);
+    const { id } = w.run();
+    await w.agent(second.thread, w.root).tl("plan", { goal: "Something else", changes: [change("x")] });
+    const { a, b } = await launchAll(reviewer, await reviewer.tl(["-C", w.root, "take", id]));
+    for (const [name, worker] of Object.entries({ a, b })) await pass(worker, { [`${name}.txt`]: "x\n" });
+    const out = await reviewer.tl("go");
+    assert.match(out, /FINISHED/);
+    for (const [name, { cwd }] of Object.entries({ a: first, b: second }))
+      assert.ok(out.includes(`\n- ${name}: ${cwd}, because a chat in it leads a run\n`), out);
+    for (const { cwd } of [a, b]) assert.equal(fs.existsSync(cwd), false);
+  });
+
+  test("the agents of a landed change find what has landed when somebody writes to them again", async (t) => {
+    const w = world(t);
+    const site = w.secondRepository("site", { tracked: true });
+    w.gitIn(site, "config", "teamlead.base", "main");
+    w.gitIn(site, "switch", "-qc", "topic"); // T3 starts its branches from what is checked out.
+    w.gitIn(site, "commit", "-q", "--allow-empty", "-m", "Not for main");
+    const { a: first } = (await begin(w, [change("a", { repo: site, risk: "high" })])).workers;
+    const { a: next } = await launchAll(w.lead, await w.lead.tl("retry a --fresh"));
+    commit(next, { "a.txt": "a\n" });
+    const reviewers = await hand(next);
+    for (const reviewer of reviewers) await submit(reviewer, approval());
+    await next.tl("finish");
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    for (const agent of [first, next, reviewers[1]]) {
+      assert.equal(fs.existsSync(agent.cwd), false);
+      agent.wake();
+      assert.equal(fs.readFileSync(join(agent.cwd, "../site/a.txt"), "utf8"), "a\n");
+    }
+    assert.equal(w.gitIn(site, "log", "-1", "--format=%s", "topic"), "Not for main");
+  });
+
+  test("a worker leaves the worktrees and branches of others alone, wherever it was put", async (t) => {
+    const w = world(t);
+    const site = w.secondRepository("site");
+    // T3 made the first for the worker and the last for the lead. The owner made the other one.
+    const names = ["t3/t3-00000001-0123456789abcdef", "hotfix", "t3/t3-00000002-0123456789abcdef"];
+    const trees = names.map((name) => join(w.dir, name));
+    for (const tree of trees) w.git("worktree", "add", "-q", tree); // On a branch of the same name.
+    const [own, ...others] = trees;
+    w.lead = w.agent("lead-thread", others[1]);
+    const start = w.git("rev-parse", "HEAD");
+    const plan = [change("a", { repo: site }), change("b"), change("c")];
+    await w.lead.tl(["-C", w.root, "plan"], { goal: "Improve the site", changes: plan });
+    const launches = calls(await w.lead.tl(["approve", "yes, go"]), "delegate_task");
+    for (const [index, { tool, input }] of launches.entries()) {
+      const there = w.agent("lead-thread", trees[index]);
+      const worker = await there.launch({ tool, input: { ...input, isolation: undefined } });
+      await pass(worker, { [`${index}.txt`]: "x\n" });
+    }
+    for (const { id } of plan)
+      assert.equal(w.change(id).dir, join(w.env.TEAMLEAD_CACHE, "work", `${w.run().id}_${id}`));
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(fs.existsSync(own), false);
+    for (const tree of others) {
+      assert.equal(w.gitIn(tree, "branch", "--show-current"), basename(tree));
+      assert.equal(w.git("rev-parse", basename(tree)), start);
+    }
+    assert.equal(w.gitIn(site, "branch", "--show-current"), "main");
+  });
+
+  test("a dropped change keeps its worktrees, also when its id is used again", async (t) => {
+    const w = world(t);
+    const site = w.secondRepository("site");
+    const plan = [change("a", { repo: site }), change("b"), change("c")];
+    const { a: first, b, c } = (await begin(w, plan)).workers;
+    const { dir } = w.change("a");
+    await w.lead.tl(["drop", "a", "not there"]);
+    await w.lead.tl(["drop", "c", "not at all"]);
+    const out = await w.lead.tl("plan", { changes: [change("a")] });
+    assert.match(out, /approve/);
+    const { a } = await launchAll(w.lead, await w.lead.tl(["approve", "yes"]));
+    for (const [name, worker] of Object.entries({ a, b })) await pass(worker, { [`${name}.txt`]: "x\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    for (const path of [dir, first.cwd, c.cwd]) assert.ok(fs.existsSync(join(path, ".git")), path);
+    for (const { cwd } of [a, b]) assert.equal(fs.existsSync(cwd), false);
+  });
+
+  test("a go that was cut off after the landing leaves the worktree to the next one", async (t) => {
+    const w = world(t);
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    a.wake();
+    const run = w.run();
+    delete run.changes[0].stays;
+    fs.writeFileSync(join(w.root, ".teamlead/runs", `${run.id}.json`), JSON.stringify(run));
+    await w.lead.tl("go");
+    assert.equal(fs.existsSync(a.cwd), false);
+    await pass(b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a command in a worktree that was removed says so", async (t) => {
+    const w = world(t);
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    // A shell that is in the folder before and after the landing.
+    const script = 'read go; "$0" "$1" finish "$2"; "$0" "$1" recover; "$0" "$1" -C "$3" status';
+    const words = [process.execPath, TL, `${w.run().id}/a`, w.root];
+    const shell = spawn("sh", ["-c", script, ...words], { cwd: a.cwd, env: a.shell });
+    let said = "";
+    for (const stream of [shell.stdout, shell.stderr]) stream.on("data", (part) => (said += part));
+    await w.lead.tl("go");
+    shell.stdin.end("go\n");
+    await once(shell, "close");
+    assert.match(said, /^(This folder was removed, .* end your turn\.\n){2}Improve the app /);
+    assert.doesNotMatch(said, /at .*\.mjs/);
+    // A worker that reads a log of TeamLead is in no folder that was removed.
+    fs.mkdirSync(join(w.env.TEAMLEAD_CACHE, "jobs"), { recursive: true });
+    await w.agent(b.thread, join(w.env.TEAMLEAD_CACHE, "jobs")).refuses("finish", /^This is not a Git repository/);
   });
 
   test("risky files count in every version, unless the plan named them and called them harmless", async (t) => {

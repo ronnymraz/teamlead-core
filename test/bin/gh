@@ -17,7 +17,11 @@ const [area, action] = args;
 const during = load().during?.[`${area} ${action}`];
 if (during) execFileSync("sh", ["-c", during]);
 const state = load();
-const save = () => fs.writeFileSync(file, JSON.stringify(state));
+// In one step, because a test can read it at any moment.
+const save = () => {
+  fs.writeFileSync(`${file}.${process.pid}`, JSON.stringify(state));
+  fs.renameSync(`${file}.${process.pid}`, file);
+};
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const git = (...rest) => execFileSync("git", rest, { cwd: join(home, "acme/app.git"), encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "GitHub", GIT_AUTHOR_EMAIL: "gh@example.com", GIT_COMMITTER_NAME: "GitHub", GIT_COMMITTER_EMAIL: "gh@example.com" } }).trim();
 const ref = (name) => {
