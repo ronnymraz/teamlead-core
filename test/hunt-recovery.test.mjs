@@ -105,3 +105,11 @@ test("one unreadable or deleted run does not block the other runs of a project",
   assert.match((await ask(w, "lead-thread")).role, /No TeamLead role/);
   await w.lead.tl("plan", { goal: "Start over", changes: [change("c")] });
 });
+
+test("a lead that lost its plan in a restart can show it again", async (t) => {
+  const w = world(t);
+  const proposal = await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+  const table = proposal.slice(0, proposal.indexOf("\n\nShow the owner"));
+  assert.match((await ask(w, "lead-thread")).role, /Show the plan again .* status/);
+  assert.ok((await w.lead.tl("status")).includes(table), "status shows what the owner has to approve");
+});

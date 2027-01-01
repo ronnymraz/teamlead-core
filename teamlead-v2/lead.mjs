@@ -45,7 +45,9 @@ export function overview() {
   const me = process.env.T3CODE_THREAD_ID;
   const mine = open.filter((run) => run.lead === me);
   const shown = mine.length ? mine : open;
-  const lines = shown.map(summary);
+  // A draft is shown as the plan itself, because a lead that lost it has to put it before the owner again.
+  const plan = (run) => text.planTable(run, (repo) => settings(repo, run.land));
+  const lines = shown.map((run) => (run.lead === me && run.phase === "draft" ? plan(run) : summary(run)));
   if (mine.length)
     return [
       ...lines,
