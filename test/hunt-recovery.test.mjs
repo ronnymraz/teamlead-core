@@ -79,3 +79,13 @@ test("a lock left by a killed go is cleared after the Mac got another network na
   await w.lead.tl(["stop", "end the test"]); // Ends the check that sleeps.
   assert.doesNotMatch(out, /Another landing is running/);
 });
+
+test("the tool tells a role to the thread's main agent and not to its subagents", async (t) => {
+  // A provider's own subagent shares the thread's environment and MCP server, and nothing in the call tells them apart.
+  const w = world(t);
+  await begin(w, [change("a")]);
+  const { instructions, role } = await ask(w, "lead-thread");
+  assert.match(role, /You lead/);
+  assert.match(role, /subagent/, "a helper that asks is told to run go");
+  assert.match(instructions, /subagent/, "helpers are told to ask");
+});

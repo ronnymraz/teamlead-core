@@ -6,9 +6,13 @@ import { listRuns, loadRun, mainCheckout } from "./store.mjs";
 import { inProgress } from "./status.mjs";
 import { skill, tl, tlFor } from "./text.mjs";
 
+// A provider's own subagent shares its thread's environment and tools, so only the text can tell them apart.
+const MAIN_ONLY =
+  "This is only for the thread's main agent. If another agent in this session started you as a subagent, skip it and do only the task you were given.";
+
 /** What an agent is told when its own thread cannot be seen from a hook or a rule file. */
 export const guard = (dir = dirname(fileURLToPath(import.meta.url))) =>
-  `TeamLead check, only if .teamlead/runs/active exists at this Git root or you were launched by a TeamLead run: before answering a new message, and after a restart or compaction, call the teamlead_recover tool once, or run node '${join(dir, "tl.mjs")}' recover. If it gives this thread a role, follow it. Otherwise continue normally without mentioning the check. Never start a run because of it.`;
+  `TeamLead check, only if .teamlead/runs/active exists at this Git root or you were launched by a TeamLead run: before answering a new message, and after a restart or compaction, call the teamlead_recover tool once, or run node '${join(dir, "tl.mjs")}' recover. ${MAIN_ONLY} If it gives this thread a role, follow it. Otherwise continue normally without mentioning the check. Never start a run because of it.`;
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const open = (root) => listRuns(root).filter((row) => row.phase !== "done" && NAME.test(row.id));
@@ -29,17 +33,17 @@ export function recover(cwd, thread) {
         active: `Run ${tl("go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory.`,
         stopped: "The owner stopped it. Start and land nothing until they say to continue.",
       }[run.phase];
-      return `You lead the TeamLead run ${row.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context.`;
+      return `You lead the TeamLead run ${row.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context. ${MAIN_ONLY}`;
     }
     for (const change of run.changes.filter((entry) => inProgress(entry) && NAME.test(entry.id))) {
       const name = `${row.id}/${change.id}`;
       if (change.thread === thread)
-        return `You are the worker of ${name} in a TeamLead run. Run ${tlFor(run, change, "start")} to see your brief and the next step.`;
+        return `You are the worker of ${name} in a TeamLead run. Run ${tlFor(run, change, "start")} to see your brief and the next step. ${MAIN_ONLY}`;
       const reviewer = change.reviewers.find((entry) => entry.thread === thread && entry.pending);
       if (reviewer)
-        return `You review ${name} in a TeamLead run. Run ${tlFor(run, change, "review", reviewer.slot === "risk" ? " risk" : "")} to see what to check.`;
+        return `You review ${name} in a TeamLead run. Run ${tlFor(run, change, "review", reviewer.slot === "risk" ? " risk" : "")} to see what to check. ${MAIN_ONLY}`;
       if (change.judge?.thread === thread)
-        return `You judge the findings on ${name} in a TeamLead run. Run ${tlFor(run, change, "judge")} to see them.`;
+        return `You judge the findings on ${name} in a TeamLead run. Run ${tlFor(run, change, "judge")} to see them. ${MAIN_ONLY}`;
     }
   }
   return "";
