@@ -576,14 +576,27 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.gitIn(bare(w), "merge-base", "--is-ancestor", before, published(w, 1)); // Fails when history was rewritten.
   });
 
-  /** A run with two changes whose go, as start runs it, is in the middle of publishing the first one. */
-  async function sending(t, start = (w) => w.lead.tl("go"), land = "push") {
-    const w = world(t, { github: true, settings: { land: land === "merge" ? "pr" : land } });
+  /** Runs a shell script before Git's side on GitHub answers. It finds the command of that side in $*. */
+  function whenConnecting(w, script) {
+    const ssh = `#!/bin/sh\n${script}\nexec '${w.env.GIT_SSH_COMMAND}' "$@"\n`;
+    w.env.GIT_SSH_COMMAND = join(w.dir, "ssh");
+    fs.writeFileSync(w.env.GIT_SSH_COMMAND, ssh, { mode: 0o755 });
+  }
+
+  /**
+   * A run with two changes whose go, as start runs it, waits at one point of publishing the first one: in the hook of a
+   * push ("push", or "pr" for the branch of a pull request), in a call of gh, or in the next fetch "after" such a call.
+   */
+  async function sending(t, start = (w) => w.lead.tl("go"), at = "push") {
+    const w = world(t, { github: true, settings: { land: at === "push" ? at : "pr" } });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
     const held = `echo x >> '${w.dir}/sending'\nwhile test -e '${w.dir}/hold'; do sleep 0.1; done\n`;
-    if (land === "merge") w.github((state) => (state.duringMerge = held));
-    else w.beforePush(held);
+    const called = at.replace("after ", "");
+    if (at === "push" || at === "pr") w.beforePush(held);
+    else w.github((state) => (state.during = { [called]: at === called ? held : `touch '${w.dir}/called'` }));
+    if (at !== called)
+      whenConnecting(w, `case "$*" in *upload-pack*) test ! -e '${w.dir}/called' || { ${held}} ;; esac`);
     hold(w);
     const going = start(w);
     await until("it is on its way", () => fs.existsSync(join(w.dir, "sending")));
@@ -615,36 +628,57 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.throws(() => w.landed("temp.txt", "origin/main"), "the owner had taken it back");
   });
 
-  test("what the owner takes off the base branch while a push connects does not return with it", async (t) => {
-    const w = world(t, { github: true, settings: { land: "push" } });
-    const { a } = (await begin(w, [change("a")])).workers;
-    await pass(a, { "a.txt": "a\n" });
-    const before = w.gitIn(bare(w), "rev-parse", "main");
-    w.pushAsSomeoneElse({ "temp.txt": "x\n" });
-    const back = `git -C '${bare(w)}' update-ref refs/heads/main ${before}`;
-    const ssh = `#!/bin/sh\ncase "$*" in *receive-pack*) ${back} ;; esac\nexec '${w.env.GIT_SSH_COMMAND}' "$@"\n`;
-    w.env.GIT_SSH_COMMAND = join(w.dir, "ssh");
-    fs.writeFileSync(w.env.GIT_SSH_COMMAND, ssh, { mode: 0o755 });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
-    w.git("fetch", "-q");
-    assert.equal(w.landed("a.txt", "origin/main"), "a");
-    assert.throws(() => w.landed("temp.txt", "origin/main"), "the owner had taken it back");
-  });
+  for (const hook of ["no hook", "a hook", "a hook that forbids force pushes"])
+    test(`what the owner takes off the base branch while a push connects does not return with it (${hook})`, async (t) => {
+      const w = world(t, { github: true, settings: { land: "push" } });
+      const { a } = (await begin(w, [change("a")])).workers;
+      await pass(a, { "a.txt": "a\n" });
+      const before = w.gitIn(bare(w), "rev-parse", "main");
+      w.pushAsSomeoneElse({ "temp.txt": "x\n" });
+      whenConnecting(
+        w,
+        `case "$*" in *receive-pack*) git -C '${bare(w)}' update-ref refs/heads/main ${before} ;; esac`,
+      );
+      const forbids = "case \"$(ps -o command= -p $PPID)\" in *force*) echo 'no force pushes'; exit 1 ;; esac\n";
+      const ran = `echo ran >> '${w.dir}/hooks'\n`;
+      if (hook !== "no hook") w.beforePush(ran + (hook === "a hook" ? "" : forbids));
+      assert.match(await w.lead.tl("go"), /FINISHED/);
+      w.git("fetch", "-q");
+      assert.equal(w.landed("a.txt", "origin/main"), "a");
+      assert.throws(() => w.landed("temp.txt", "origin/main"), "the owner had taken it back");
+      // Once for what the owner had changed meanwhile, and once for what landed.
+      if (hook !== "no hook") assert.equal(fs.readFileSync(join(w.dir, "hooks"), "utf8"), "ran\nran\n");
+    });
 
   for (const end of [
     ["stop", "wait"],
     ["drop", "a", "the owner does not want it"],
   ])
-    test(`nothing else is tried for a merge that GitHub refuses after ${end[0]}`, async (t) => {
-      const { w, going } = await sending(t, undefined, "merge");
-      w.github((state) => (state.linear = true)); // Another way of merging would work.
-      await w.lead.tl(end);
-      free(w);
-      assert.doesNotMatch(await going, /LANDED/);
-      const { log, pulls } = w.github();
-      assert.equal(log.filter((entry) => entry === "pr merge").length, 1);
-      assert.equal(pulls[0].state, end[0] === "stop" ? "OPEN" : "CLOSED");
-    });
+    for (const [at, merges] of [
+      ["pr list", 0],
+      ["repo view", 0],
+      ["after repo view", 0],
+      ["pr merge", 1],
+      ["after pr merge", 1],
+    ])
+      test(`nothing more is sent when ${end[0]} comes while go waits for GitHub (${at})`, async (t) => {
+        const start = (w) => {
+          w.github((state) => (state.linear = true)); // The first way to merge is refused, and another one would work.
+          return w.lead.tl("go");
+        };
+        const { w, going } = await sending(t, start, at);
+        const said = await w.lead.tl(end);
+        free(w);
+        assert.doesNotMatch(await going, /LANDED/);
+        const { log, pulls } = w.github();
+        assert.equal(log.filter((entry) => entry === "pr merge").length, merges);
+        const left = end[0] === "stop" ? "OPEN" : "CLOSED";
+        assert.deepEqual(
+          pulls.map((pull) => pull.state),
+          at === "pr list" ? [] : [left],
+        );
+        assert.equal(/already under way/.test(said), merges > 0, said);
+      });
 
   test("stop names a pull request that a merge queue still has, and continue tells that it landed", async (t) => {
     const w = world(t, { github: true });
@@ -692,8 +726,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     ["push", true],
     ["push", false],
     ["pr", false],
-    ["merge", true],
-    ["merge", false],
+    ["pr merge", true],
+    ["pr merge", false],
   ])
     test(`what outlives its go is waited for and not sent again (${land}${dropped ? ", dropped" : ""})`, async (t) => {
       const w = await cutOff(t, land);

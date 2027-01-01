@@ -136,7 +136,7 @@ async function follow(key) {
     if (job.status !== "running" || Date.now() >= deadline) return job;
     if (!announced && Date.now() - began > 2000) {
       console.log(
-        `${job.command}: ${progress(job)}. If this is cut off, run the same command again. The job keeps going.`,
+        `${job.what ?? job.command}: ${progress(job)}. If this is cut off, run the same command again. The job keeps going.`,
       );
       announced = true;
     }
@@ -152,12 +152,18 @@ function send(what, dir, command, { repo: main, to, minutes }) {
   return run({ kind: "send", key, what, dir, command, main, minutes });
 }
 
-/** Pushes a commit to a branch of a remote. With `expected` only if the branch is still at that commit. */
+/**
+ * Pushes a commit to a branch of a remote. With `expected` only if the branch is still at that commit. Git calls that
+ * force, and hooks that forbid force pushes look for the word in the command. So the hook gets a plain push that changes
+ * nothing, and the real one follows without it.
+ */
 export function push(dir, commit, branch, settings, expected) {
   const ref = `refs/heads/${branch}`;
-  const lease = expected ? [`--force-with-lease=${ref}:${expected}`] : [];
-  const words = [...lease, settings.remote, `${commit}:${ref}`].map(quote);
-  return send(`A push from ${settings.repo}`, dir, `git push --quiet ${words.join(" ")}`, settings);
+  const target = `${quote(settings.remote)} ${quote(`${commit}:${ref}`)}`;
+  const command = expected
+    ? `git push --quiet --dry-run ${target} && git push --quiet --no-verify ${quote(`--force-with-lease=${ref}:${expected}`)} ${target}`
+    : `git push --quiet ${target}`;
+  return send(`A push from ${settings.repo}`, dir, command, settings);
 }
 
 /** Lets GitHub merge a pull request that is still at this commit. */

@@ -45,11 +45,11 @@ const inFolder = (repo, fn, wait = 15_000) =>
     busy: `Another landing is running in ${repo}. Run this again in a minute.`,
   });
 
-/** Whether something may still land, after giving a go a moment to notice that it should end. A push can outlive it. */
-export const landingNow = (root, id, repo) =>
-  inFolder(repo, () => openLanding(loadRun(root, id), repo)?.status === "sent", 5000).catch((error) =>
-    error instanceof Problem ? true : Promise.reject(error),
-  );
+/** Whether something is on its way, after giving a go a moment to tell how it ended. A push can outlive its go. */
+export async function landingNow(root, id, repo) {
+  const sent = () => openLanding(loadRun(root, id), repo)?.status === "sent";
+  return inFolder(repo, sent, 5000).catch((error) => (error instanceof Problem ? sent() : Promise.reject(error)));
+}
 
 const get = (run, id) => run.changes.find((change) => change.id === id);
 const names = (members) => members.map((member) => member.id).join(", ");
@@ -57,6 +57,12 @@ const openLanding = (run, repo) => run.landings.find((landing) => landing.repo =
 
 /** Whether things may land in a repository now. */
 const mayLand = (run, repo) => run.phase === "active" && agreed(run, repo);
+
+/** Whether a batch is still what this pass found: nobody stopped or moved the run, or dropped or changed a member. */
+const stands = (run, { repo, place }, { members }) =>
+  mayLand(run, repo) &&
+  isDeepStrictEqual(run.places[repo], place) &&
+  members.every(({ id, head }) => get(run, id).state === "passed" && get(run, id).head === head);
 
 /** A commit of the base branch, or of changes that are combined on it, together with one more change. */
 export const combine = (run, onto, change) => {
@@ -139,8 +145,7 @@ async function landAll(given) {
     if (config.land === "local" || config.land === "push") {
       const from = config.land === "push" && (await pushFrom(at, batch.final));
       if (from === null && out.again) return;
-      if (from === null || !wanted(at, batch)) continue;
-      await note(at, { status: "sent" });
+      if (from === null || !(await note(at, { status: "sent" }, batch))) continue;
       const problem = from ? await pushBase(at, batch.final, from) : moveLocal(at, batch.final);
       if (problem === "running") continue;
       if (problem) {
@@ -161,13 +166,12 @@ async function landAll(given) {
   );
 }
 
-/** Whether a batch may still land where this pass would put it, without bringing back what the owner took off there. */
-function wanted({ root, id, repo, place, config, base }, { members }) {
-  const run = loadRun(root, id);
-  const unchanged = ({ id, head }) => get(run, id).state === "passed" && get(run, id).head === head;
-  const same = mayLand(run, repo) && isDeepStrictEqual(run.places[repo], place) && members.every(unchanged);
-  return same && contains(repo, fetchBase(repo, config), base);
-}
+/**
+ * Whether a batch may still land where this pass would put it, without bringing back what the owner took off there. The
+ * run is read last, because a lot can happen to it during a fetch.
+ */
+const wanted = (at, batch) =>
+  contains(at.repo, fetchBase(at.repo, at.config), at.base) && stands(loadRun(at.root, at.id), at, batch);
 
 /** Whether the base branch has what a landing was made for. After a merge GitHub can need a moment to show it. */
 async function arrived({ repo, config, base }, landing, pull) {
@@ -400,10 +404,14 @@ function sendBack({ root, id, repo, base }, run, { id: name, head }, earlier, on
 
 /**
  * Creates or updates the landing record before anything leaves this machine. `commit` is what was put together, and
- * `onto` the newest commit of the base branch in it.
+ * `onto` the newest commit of the base branch in it. What sends a batch passes it as `sent`, and gets null when that may
+ * not land any more. Stop and drop change the run under the same lock, so they are noticed here or see it on its way.
  */
-const note = ({ root, id, repo, config: { remote, base, to } }, news) =>
-  update(root, id, (run) => {
+function note(at, news, sent) {
+  const { root, id, repo, config } = at;
+  const { remote, base, to } = config;
+  return update(root, id, (run) => {
+    if (sent && !stands(run, at, sent)) return null;
     let landing = openLanding(run, repo);
     if (!landing) {
       const number = run.landings.length + 1;
@@ -415,6 +423,7 @@ const note = ({ root, id, repo, config: { remote, base, to } }, news) =>
       if (news[key]) landing[key] = news[key];
     return structuredClone(landing);
   });
+}
 
 // Checks
 
@@ -557,9 +566,7 @@ function refused(what, job, repo, from) {
  */
 async function pushBase({ repo, config, base: before }, commit, from) {
   const { remote, base } = config;
-  // The owner can take commits off the branch while Git connects. Hooks that forbid force pushes look for that word in
-  // the command, so with a hook the push is a plain one.
-  const job = await push(from, commit, base, config, from === repo ? before : null);
+  const job = await push(from, commit, base, config, before);
   if (job.status === "running") return "running";
   if (job.status === "failed") {
     const other = /^ ! \[.*\((stale info|non-fast-forward|fetch first|cannot lock ref|failed to update ref)/m;
@@ -602,7 +609,10 @@ const FIELDS = "state,baseRefName,headRefOid,mergeStateStatus,mergeCommit,status
 // A pull request is named by its address, because a run can land somewhere else than when it was opened.
 const view = (landing) => ghJson(["pr", "view", landing.pr, "--json", FIELDS]);
 
-/** Brings a commit to the landing branch, unless someone else put commits there. Returns false when it takes longer. */
+/**
+ * Brings a commit to the landing branch, unless someone else put commits there. Returns false when it takes longer, or
+ * when it may not land any more.
+ */
 async function pushLanding(at, landing, batch, commit, words) {
   const { repo, config, base } = at;
   const ref = `refs/heads/${landing.branch}`;
@@ -615,17 +625,21 @@ async function pushLanding(at, landing, batch, commit, words) {
   const from = await pushFrom(at, commit);
   if (!from) return false;
   const onto = commit === batch.final ? base : batch.onto;
-  await note(at, { published: { commit, members: batch.members, onto } }); // First, because the reply can be lost.
+  // First, because the reply can be lost.
+  if (!(await note(at, { published: { commit, members: batch.members, onto } }, batch))) return false;
   if (landing.pr) gh(["pr", "edit", landing.pr, "--title", words.title, "--body-file", "-"], words.body);
   const job = await push(from, commit, landing.branch, config);
   if (job.status === "failed") fail(refused(`${landing.branch} to ${config.remote}`, job, repo, from));
   return job.status === "passed";
 }
 
-function openPullRequest({ config }, { branch }, words) {
+/** Returns the address of the pull request for a landing branch, or null when its batch may not land any more. */
+function openPullRequest(at, { branch }, batch, words) {
+  const { config } = at;
   const place = ["--repo", config.github, "--head", branch];
   const existing = ghJson(["pr", "list", ...place, "--state", "open", "--json", "url"])[0]?.url;
   if (existing) return existing;
+  if (!wanted(at, batch)) return null; // A hook can have kept the push for long.
   const made = gh(
     ["pr", "create", ...place, "--base", config.base, "--title", words.title, "--body-file", "-"],
     words.body,
@@ -668,8 +682,9 @@ async function publish(at, landing, batch) {
   let { commit } = landing;
   if (!(await pushLanding(at, landing, batch, commit, words))) return !out.again;
   if (!landing.pr) {
-    if (!wanted(at, batch)) return true; // A hook can have kept the push for long.
-    landing = await note(at, { pr: openPullRequest(at, landing, words) });
+    const pr = openPullRequest(at, landing, batch, words);
+    if (!pr) return true;
+    landing = await note(at, { pr });
     out.calls.push(text.call("link_pull_request", { url: landing.pr }));
   }
   /** Leaves the pull request with a reason. T3 wakes the lead when something happens on it, if the lead watches it. */
@@ -738,14 +753,12 @@ async function publish(at, landing, batch) {
         "blocked",
         `GitHub does not allow merging ${landing.pr} yet, usually because it requires an approving review.`,
       );
-    // Merge only onto the base that was checked. If it moved in the last seconds, look again first.
-    if (fetchBase(repo, config) !== base) return true;
     let merged;
     const methods = mergeMethods(config);
-    await note(at, { status: "sent" });
     // A rule on the branch can forbid a method that the repository allows. Then the next one is tried.
     for (const method of methods) {
-      if (merged && !wanted(at, batch)) return true;
+      // Merge only onto the base that was checked. If it moved in the last seconds, look again first.
+      if (fetchBase(repo, config) !== base || !(await note(at, { status: "sent" }, batch))) return true;
       merged = await mergePull(landing.pr, commit, method, config);
       if (merged.status !== "failed" || !/not allowed|merge commits|linear/i.test(said(merged))) break;
     }

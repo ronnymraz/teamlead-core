@@ -13,8 +13,8 @@ const home = process.env.FAKE_GITHUB;
 const file = join(home, "state.json");
 const load = () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { pulls: [] });
 const [area, action] = args;
-// What a test lets happen while GitHub merges, before anything else is known here.
-const during = area === "pr" && action === "merge" && load().duringMerge;
+// What a test lets happen during this call, before anything else is known here.
+const during = load().during?.[`${area} ${action}`];
 if (during) execFileSync("sh", ["-c", during]);
 const state = load();
 const save = () => fs.writeFileSync(file, JSON.stringify(state));

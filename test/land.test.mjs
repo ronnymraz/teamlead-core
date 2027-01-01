@@ -177,7 +177,8 @@ describe("landing", { concurrency: 6 }, () => {
     hold(w);
     const going = w.lead.try("go");
     await checking(w);
-    assert.match(await w.lead.tl(["drop", "a", "the owner does not want it"]), /Dropped a/);
+    const dropped = await w.lead.tl(["drop", "a", "the owner does not want it"]);
+    assert.match(dropped, /^Dropped a\.\nThen:/, "nothing is on its way yet");
     free(w);
     await going;
     assert.throws(() => w.landed("a.txt"), "a was dropped before it landed");
