@@ -127,7 +127,10 @@ export async function finish(ref, slot, { newReviewer } = {}) {
   found = again(found);
   const { change } = found;
   const moved = change.dir && head(change.dir) !== change.head;
-  const untouched = change.state === "passed" || (change.state === "review" && !change.reviewers.some(text.reviewing));
+  const untouched =
+    change.state === "passed" ||
+    (change.state === "review" && !change.reviewers.some(text.reviewing)) ||
+    (change.state === "judge" && !change.judge.startedAt);
   return ["building", "fix"].includes(change.state) || (moved && untouched) ? submit(found) : next(found);
 }
 
@@ -175,6 +178,7 @@ async function submit(found) {
     const size = text.diffSize(dir, base, commit);
     Object.assign(fresh, { head: commit, reviewBase: base, checkLog: checked.log ?? null, size, onto: null });
     fresh.submitted += 1;
+    if (fresh.judge) fresh.judge = { agent: fresh.judge.agent, tries: 1 };
     const reporters = new Set(openFindings(fresh).map((finding) => finding.by));
     for (const [index, reviewer] of fresh.reviewers.entries()) {
       // A reviewer that has not answered yet still has to. After that only those with open findings look again.

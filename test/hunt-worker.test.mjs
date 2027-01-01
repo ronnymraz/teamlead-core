@@ -57,4 +57,35 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     await w.lead.send(message);
     await pass(worker, { "a.txt": "b\n" });
   });
+
+  test("a commit made while the findings wait for a judge does not lead to endless judges", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    await submit((await hand(worker))[0], block());
+    const [judge] = await hand(worker);
+    commit(worker, { "a.txt": "good\n" }, "Late");
+    await judge.refuses(["ruling", judge.first[1]], /branch moved/, fixAll("F1"));
+    const next = calls(await worker.tl("finish --new-reviewer"));
+    assert.equal(next.length, 1);
+    const agent = next[0].tool === "delegate_task" ? await worker.launch(next[0]) : await worker.send(next[0]);
+    await submit(agent, approval());
+    assert.match(await worker.tl("finish"), /is done/);
+  });
+
+  test("new direction while a judge works does not leave the next judgment with the old judge", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const [reviewer] = await hand(worker);
+    await submit(reviewer, block());
+    const [judge] = await hand(worker);
+    await w.lead.send(calls(await w.lead.tl(["retry", "a", "Use capitals."]), "t3_thread_send")[0]);
+    await judge.refuses(["ruling", judge.first[1]], /not yours/, fixAll("F1")); // It ends here.
+    commit(worker, { "a.txt": "A\n" });
+    await hand(worker);
+    await submit(reviewer, block({ id: "F1", observed: "still bad" }));
+    const out = await worker.tl("finish");
+    assert.equal(calls(out, "delegate_task").length, 1, `nobody is launched:\n${out}`);
+  });
 });
