@@ -32,6 +32,9 @@ const within = (ms, promise, what) =>
 const bare = (w) => join(w.env.FAKE_GITHUB, "acme/app.git");
 /** What GitHub has on the branch of a pull request. */
 const published = (w, number) => w.gitIn(bare(w), "rev-parse", w.github().pulls[number - 1].head);
+/** What GitHub says about the checks of every pull request from now on. */
+const failing = (w) => w.github((state) => (state.checks = [{ name: "e2e", conclusion: "FAILURE" }]));
+const passing = (w) => w.github((state) => (state.checks = []));
 
 describe("landing through GitHub", { concurrency: 6 }, () => {
   test("passed changes land together through one pull request", async (t) => {
@@ -77,6 +80,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const [pull] = w.github().pulls;
     assert.equal(merge.input.expectedHeadSha, w.gitIn(`${w.env.FAKE_GITHUB}/acme/app.git`, "rev-parse", pull.head));
     assert.equal(pull.state, "OPEN");
+    assert.match(out, /Send what a review finds to the change's worker: node .* retry ID "what it found"/);
     const again = await w.lead.tl("go");
     assert.deepEqual(calls(again), [], "linking and watching happen once");
     assert.match(again, /Then end your turn\. T3 wakes you/);
@@ -182,10 +186,11 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
   });
 
   test("a change that was still being checked is not recorded as landed when the owner merges the older pull request", async (t) => {
-    const w = world(t, { github: true, files: HELD, settings: { land: "ask" } });
+    const w = world(t, { github: true, files: HELD });
+    failing(w);
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e/);
     const { commit: head } = w.run().landings[0];
     await pass(workers.b, { "b.txt": "b\n" });
     hold(w);
@@ -198,7 +203,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
     assert.equal(w.change("a").state, "landed");
     assert.equal(w.change("b").state, "passed", out);
-    assert.match(out, /Ready for the owner: .*pull\/2/);
+    assert.match(out, /Checks failed on .*pull\/2: e2e/);
   });
 
   test("a base branch that moves during the check does not make go loop forever", async (t) => {
@@ -505,12 +510,12 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    w.github((state) => (state.checks = [{ name: "e2e", conclusion: "FAILURE" }]));
+    failing(w);
     assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e/);
     await w.lead.tl("plan", { changes: [change("repair")] });
     const { repair } = await launchAll(w.lead, await w.lead.tl("go"));
     await pass(repair, { "repair.txt": "ok\n" });
-    w.github((state) => (state.checks = []));
+    passing(w);
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(w.github().pulls.length, 1);
     w.git("fetch", "-q");
@@ -563,18 +568,129 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
   });
 
   test("a change that joins a waiting pull request is added to what is published", async (t) => {
-    const w = world(t, { github: true, settings: { land: "ask" } });
+    const w = world(t, { github: true });
     const { workers } = await begin(w, [change("a"), change("b")]);
     w.pushAsSomeoneElse({ "one.txt": "1\n" }); // So that a merge is published, and not just the branch of a.
     w.github((state) => (state.strict = true));
+    failing(w);
     await pass(workers.a, { "a.txt": "a\n" });
     await w.lead.tl("go");
     const before = published(w, 1);
     w.pushAsSomeoneElse({ "two.txt": "2\n" });
     await pass(workers.b, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
+    assert.equal(w.change("b").next, "Lands next");
+    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e\. .* If one of a, b caused it/);
     assert.equal(w.github().pulls.length, 1);
     w.gitIn(bare(w), "merge-base", "--is-ancestor", before, published(w, 1)); // Fails when history was rewritten.
+  });
+
+  test("a finished change says which change it waits for", async (t) => {
+    const w = world(t, { github: true });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    await direct(w, "a", "The review found a typo.");
+    await pass(b, { "b.txt": "b\n" });
+    assert.equal(w.change("b").next, "Lands after a");
+  });
+
+  test("with ask, a pull request keeps its changes and gets their fixes, and a later change goes into the next one", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { a, b, c } = (await begin(w, [change("a"), change("b"), change("c")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await pass(b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
+    const before = published(w, 1);
+    await pass(c, { "c.txt": "c\n" });
+    await w.lead.tl("go");
+    assert.equal(w.change("c").next, `Lands after ${PR}`);
+    failing(w);
+    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e\. .* no other change joins this pull request/);
+    await direct(w, "a", "The test e2e needs another text.");
+    assert.equal(w.change("b").next, "Its pull request waits for a new version of another change in it");
+    assert.deepEqual([published(w, 1), w.github().pulls.map((pull) => pull.state)], [before, ["OPEN"]]);
+    passing(w);
+    await pass(a, { "a.txt": "better\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
+    w.gitIn(bare(w), "merge-base", "--is-ancestor", before, published(w, 1)); // Fails when history was rewritten.
+    assert.equal(w.gitIn(bare(w), "show", `${published(w, 1)}:a.txt`), "better");
+    w.mergePull(1);
+    assert.match(await w.lead.tl("go"), /LANDED {2}a, b [\s\S]*Ready for the owner: .*pull\/2 \(Change c\)/);
+  });
+
+  /** A run whose change a has an open pull request when somebody breaks the base branch. Returns what repairs that. */
+  async function broken(t, land) {
+    const w = world(t, { github: true, settings: { land } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    await w.lead.tl("go");
+    passing(w);
+    w.pushAsSomeoneElse({ broken: "x\n" });
+    assert.match(await w.lead.tl("go"), /The checks fail on main itself, so nothing can land/);
+    const repair = async () => {
+      await w.lead.tl("plan", { changes: [change("repair")] });
+      const { repair } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
+      w.gitIn(repair.cwd, "rm", "-q", "broken");
+      w.gitIn(repair.cwd, "commit", "-qm", "Repair");
+      await pass(repair);
+    };
+    return { w, a, repair };
+  }
+  const titles = (w) => w.github().pulls.map(({ title, state }) => `${title}: ${state}`);
+
+  test("a repair of the base branch joins a pull request that cannot merge without it", async (t) => {
+    const { w, repair } = await broken(t, "pr");
+    await repair();
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.deepEqual(titles(w), ["Improve the app: MERGED"]);
+  });
+
+  test("a pull request stays open when the repair that should land before it is dropped", async (t) => {
+    const w = world(t, { github: true, files: HELD });
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "base.txt": "a\n" });
+    w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+    await w.lead.tl("go");
+    await pass(b, { "b.txt": "b\n" });
+    w.pushAsSomeoneElse({ broken: "x\n" });
+    await w.lead.tl("plan", { changes: [change("fix", { after: ["b"] })] });
+    const { fix } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
+    w.gitIn(fix.cwd, "rm", "-q", "broken");
+    await pass(fix, { "base.txt": "fix\n" });
+    hold(w);
+    const going = w.lead.tl("go");
+    await checking(w);
+    const dropping = w.lead.tl(["drop", "fix", "not now"]);
+    await until("fix is dropped", () => w.change("fix").state === "dropped");
+    free(w);
+    await Promise.all([going, dropping]);
+    assert.deepEqual(titles(w), ["Change a: OPEN"]);
+  });
+
+  test("with ask, a new pull request with the repair takes the place of one that cannot merge without it", async (t) => {
+    const { w, repair } = await broken(t, "ask");
+    await repair();
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2 \(Change a; Change repair\)/);
+    assert.deepEqual(titles(w), ["Change a: CLOSED", "Improve the app: OPEN"]);
+    w.mergePull(2);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("with ask, a repair of the base branch does not wait for a change that needs it to pass its checks", async (t) => {
+    const { w, a, repair } = await broken(t, "ask");
+    await direct(w, "a", "Use what is new on main.");
+    w.gitIn(a.cwd, "merge", "-q", "origin/main");
+    assert.match((await a.try("finish")).out, /The checks failed/);
+    await repair();
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2 \(Change repair\)/);
+    w.mergePull(2);
+    assert.match(await w.lead.tl("go"), /LANDED {2}repair/);
+    w.gitIn(a.cwd, "fetch", "-q");
+    w.gitIn(a.cwd, "merge", "-q", "origin/main");
+    await pass(a);
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/3 \(Change a\)/);
   });
 
   /** Runs a shell script before Git's side on GitHub answers. It finds the command of that side in $*. */
@@ -725,7 +841,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
 
   for (const end of ["stop", "drop"])
     test(`a change does not join an open pull request when ${end} comes while the hook looks at it`, async (t) => {
-      const w = world(t, { github: true, settings: { land: "ask" } });
+      const w = world(t, { github: true });
+      failing(w);
       const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
       await pass(a, { "a.txt": "a\n" });
       await w.lead.tl("go");
@@ -743,13 +860,14 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     });
 
   test("what was added to a pull request is named in it, also when GitHub did not take that at first", async (t) => {
-    const w = world(t, { github: true, settings: { land: "ask" } });
+    const w = world(t, { github: true });
+    failing(w);
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
     await w.lead.tl("go");
     await pass(b, { "b.txt": "b\n" });
     w.github((state) => (state.failOnce = { "pr edit": "HTTP 502: Bad Gateway" }));
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
+    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e\. .* If one of a, b caused it/);
     assert.equal(w.github().pulls[0].title, "Change a");
     await w.lead.tl("go");
     const [pull] = w.github().pulls;

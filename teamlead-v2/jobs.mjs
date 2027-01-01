@@ -269,6 +269,9 @@ export async function runJob(key) {
   const setup = job.kind === "setup" && marker(job.dir, "setup");
   for (const note of [state, setup]) if (note) fs.rmSync(note, { force: true });
   if (state && !setup) resetTo(job.dir, "HEAD"); // Of what setup or a check changed, only ignored files stay.
+  // An install would go through a link to the packages of the main checkout and can delete them there.
+  const packages = join(job.dir, "node_modules");
+  if (setup && fs.lstatSync(packages, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(packages);
   const started = Date.now();
   save({ ...job, started: now() });
   const log = fs.openSync(job.log, "a");

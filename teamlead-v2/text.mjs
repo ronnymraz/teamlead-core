@@ -170,7 +170,7 @@ export function fixBrief(run, change, findings) {
           `REPORTED, NOT DECIDED\nDo not work on these. If they still apply to what you submit, a judge decides whether they are worth fixing.\n\n${details(undecided)}`,
         ]
       : []),
-    `Commit, then run\n  ${tlFor(run, change, "finish")}`,
+    `Add this as new commits, then run\n  ${tlFor(run, change, "finish")}`,
   ].join("\n\n");
 }
 
@@ -378,6 +378,10 @@ ${end}
 
 Full log: ${log}
 Correct the command (${tlConfig(repo, 'check "..."')}) or the preparation (${tlConfig(repo, 'setup "..."')}), repair this machine, or plan a change that repairs the branch. Then run ${tl("go")} to check again.`;
+
+/** What is the lead's to do on a pull request that TeamLead does not merge, and what is not. */
+export const pullRules = ({ base }) =>
+  `What the project's rules ask for on a pull request, such as another review or a label, is yours to do. Its commits are not. Send what a review finds to the change's worker: ${tl('retry ID "what it found"')}. When that is done, go adds the fix to this pull request. It also merges ${base} into it when GitHub requires that.`;
 
 export const PLAN_FORM = `{
   "goal": "one sentence the owner will recognize",

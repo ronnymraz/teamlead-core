@@ -487,6 +487,27 @@ test ! -e a.txt || test ! -e b.txt\n`;
     assert.deepEqual(busy(w), [], "it started again");
   });
 
+  test("setup does not install through a link to the packages of the main checkout", async (t) => {
+    const w = world(t, {
+      files: {
+        ".gitignore": "node_modules\n",
+        "package.json": '{"name":"app","version":"1.0.0"}\n',
+        "package-lock.json": '{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{}}\n',
+      },
+      settings: { setup: 'npm ci && { test -e node_modules || ln -s "$TEAMLEAD_MAIN/node_modules" .; }' },
+    });
+    Object.assign(w.env, { npm_config_offline: "true", npm_config_audit: "false" });
+    w.write({ "node_modules/tool/index.js": "\n" });
+    // T3 or a hook of the project can have linked them before.
+    const hook = `#!/bin/sh\ntest -e node_modules || ln -s '${w.root}/node_modules' .\n`;
+    w.write({ "post-checkout": hook }, join(w.root, ".git/hooks"));
+    fs.chmodSync(join(w.root, ".git/hooks/post-checkout"), 0o755);
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n", "package.json": '{"name":"app","version":"1.0.1"}\n' });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.ok(fs.existsSync(join(w.root, "node_modules/tool/index.js")), "the owner's packages are gone");
+  });
+
   test("a change that brings the first package of a project lands", async (t) => {
     const w = world(t, {
       files: {

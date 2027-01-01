@@ -65,6 +65,8 @@ TeamLead works out how to install and check a project, where changes land and wh
 
 The default for `land` is `pr` on GitHub, `ask` when merging looks like it deploys, and `local` without a GitHub remote.
 
+With `ask`, a pull request keeps the changes that it was opened with. Fixes for what a review of it finds are added to it. Changes that finish later go into the next one.
+
 A run lands where and how its plan said when you approved it. If `land`, `base`, `remote` or the address of that remote change later, the open run follows only after the lead shows you a new plan for it and you agree.
 
 Changes are combined and checked in a separate checkout. Each of these checks gets a new one, in which `setup` runs first. A pre-push hook of the project runs there as well, before anything is pushed. To keep a build cache from one check to the next, put it outside the checkout, for example with `CARGO_TARGET_DIR`.
