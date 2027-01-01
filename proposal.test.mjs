@@ -368,3 +368,74 @@ test("atomic delivery membership is approved, immutable after start and acyclic"
     [first, { ...task, id: "mid", deps: ["build"] }, { ...second, deps: ["mid"] }],
   ]) assert.throws(() => approved(tasks), /deliveryGroup/);
 });
+
+const boundary = { purpose: "Export rows", acceptance: "two rows export", tests: ["src/app.test.js"] };
+const design = { ...review, id: "design", title: "Inspect the row format", deps: [] };
+const coupled = { ...task, deps: ["design"],
+  boundary: { ...boundary, coupling: { reason: "shared row format", inspection: "design" } } };
+
+test("proposals without a boundary keep the digests approved before boundaries existed", () => {
+  // Recorded with the proposal code at 53001b55.
+  for (const [tasks, digest] of [
+    [[task], "d45b13be62e080d33d866e429618bf7121982676f0ee4850e3ef55d3bd8e3e38"],
+    [[task, review], "8691af9dc4215ff3f8d6935996c831d5921ca309d527fde2f54fb094b7eb8bb2"],
+    [[{ ...task, writePaths: ["src"], reviewWorkflow: "project", deliveryGroup: "api" }],
+      "de856010bf46c33895dadd897292692393149ac5ea935f79a9955957d040f7f4"],
+  ]) {
+    const s = board();
+    propose(s, { key: "p1", tasks });
+    assert.equal(s.proposal.digest, digest);
+    decideProposal(s, { ...decision, proposalDigest: digest });
+    assert.equal(Object.hasOwn(s.tasks[0].assignment, "boundary"), false);
+  }
+});
+
+test("a boundary is part of the approval and cannot change in a decision or reservation", () => {
+  const s = board();
+  const input = structuredClone({ ...task, boundary });
+  propose(s, { key: "p1", tasks: [input] });
+  input.boundary.tests.push("src/late.test.js");
+  assert.deepEqual(s.proposal.tasks[0].boundary, boundary);
+  const { digest } = s.proposal;
+  const changed = structuredClone(s);
+  changed.proposal.tasks[0].boundary.acceptance = "one row exports";
+  assert.throws(() => decideProposal(changed, { ...decision, proposalDigest: digest }), /contents changed/);
+  decideProposal(s, { ...decision, proposalDigest: digest });
+  authorizeReservation(s, { ...reserve, boundary });
+  assert.throws(() => authorizeReservation(s, { ...reserve, boundary: { ...boundary, purpose: "Other" } }), /differs/);
+  assert.throws(() => authorizeReservation(approved(), { ...reserve, boundary }), /differs/);
+  assert.throws(() => approved([task, { ...review, boundary }]), /Only implementations/);
+});
+
+test("amendments preserve a started boundary and accept a retained design inspection", () => {
+  const s = approved([design, coupled]);
+  assert.throws(() => propose(s, { key: "p2", tasks: [coupled] }), /dependencies in order/);
+  Object.assign(s.tasks[0], { state: "accepted", commit: base, attempts: [{ key: "d1", state: "completed" }] });
+  propose(s, { key: "p2", tasks: [coupled] });
+  decideProposal(s, { ...decision, key: "yes2", proposal: "p2" });
+  assert.deepEqual(s.tasks.map((t) => t.id), ["design", "build"]);
+  assert.throws(() => propose(s, { key: "moved", tasks: [{ ...coupled, base: "b".repeat(40) }] }), /starting commit/);
+  Object.assign(s.tasks[1], { state: "running", attempts: [{ key: "w1", state: "running" }] });
+  const { boundary: _, ...older } = coupled;
+  propose(s, { key: "p3", tasks: [older] });
+  assert.deepEqual(s.proposal.tasks[0].boundary, coupled.boundary);
+  assert.throws(() => propose(s, { key: "p4", tasks: [{ ...coupled, boundary }] }), /replace started/);
+});
+
+test("a design inspection adds no review or evaluation role to the implementation", () => {
+  const s = { ...board(), evaluationPolicy: 1 };
+  const route = (id) => ({ driverKind: id, target: { ...target, providerInstanceId: id } });
+  const inspect = { ...design, ...route("reviewer") };
+  const build = { ...coupled, ...route("author") };
+  propose(s, { key: "p1", tasks: [inspect, build] });
+  assert.equal(s.proposal.tasks[1].reviewWorkflow, "project");
+  const legacy = board();
+  propose(legacy, { key: "p1", tasks: [design, coupled] });
+  assert.equal(legacy.proposal.tasks[1].reviewWorkflow, "project");
+  const evaluation = { ...inspect, ...route("judge"), id: "evaluate", role: "evaluation", deps: ["design"] };
+  assert.throws(() => propose(s, { key: "p2", tasks: [inspect, build, evaluation] }), /exactly one approved review/);
+  const formal = { ...build, reviewWorkflow: "teamlead" };
+  assert.throws(() => propose(s, { key: "p2", tasks: [inspect, formal] }), /independent review task/);
+  propose(s, { key: "p2", tasks: [inspect, formal, { ...inspect, id: "review", deps: ["build"] },
+    { ...evaluation, deps: ["review"] }] });
+});
