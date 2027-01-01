@@ -181,7 +181,10 @@ async function blame(at, base, batch) {
   for (const [index, member] of batch.members.entries()) {
     const last = index === batch.members.length - 1;
     const commit = last ? batch.final : (merge(repo, base, member.commit, "TeamLead check").commit ?? member.commit);
-    const result = await check(repo, config, commit);
+    // A failure from before the base branch was checked can have had another cause, which is repaired by now.
+    const known = knownCheck(repo, commit, config);
+    const again = known?.status === "failed" && known.at < own.at;
+    const result = await check(repo, config, commit, { again });
     if (result.status === "running") return void (out.again = searching);
     if (result.status === "failed") {
       const earlier = batch.members.slice(0, index);

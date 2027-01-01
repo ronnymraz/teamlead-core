@@ -71,16 +71,16 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
       await pass(worker, {  [`${name}.txt`]: "y\n" });
     }
     await idle(w);
-    const landed = [];
+    const finished = [];
     const loop = async (lead) => {
       for (const end = Date.now() + 40_000; Date.now() < end; ) {
         const { out } = await hurried(w, lead).try("go");
-        if (/FINISHED/.test(out)) return landed.push(lead.thread);
+        if (/FINISHED/.test(out)) return finished.push(lead.thread);
         await wait(300);
       }
     };
     await Promise.all([loop(mine), loop(other)]);
-    assert.equal(landed.length, 2, `after 40 s of a 4 s check only these finished: ${landed}`);
+    assert.equal(finished.length, 2, `after 40 s of two 4 s checks only these finished: ${finished}`);
   });
 
   test("checking a landed base does not stop the next landing's check, and the other way round", async (t) => {
@@ -101,5 +101,19 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
       if (/Ready for the owner/.test(out)) return;
     }
     assert.fail(`after 40 s of two 4 s checks:\n${out}`);
+  });
+
+  test("a failure from before the machine was repaired is not blamed on a change", async (t) => {
+    const w = world(t, { files: { "check.sh": 'test ! -e "$TEAMLEAD_MAIN/../database-down"\n' } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.write({ "owner.txt": "x\n" });
+    w.git("add", "owner.txt");
+    w.git("commit", "-qm", "Owner's own commit");
+    fs.writeFileSync(join(w.dir, "database-down"), "");
+    assert.match(await w.lead.tl("go"), /The checks fail on main itself[\s\S]*repair this machine/);
+    fs.rmSync(join(w.dir, "database-down"));
+    const out = await w.lead.tl("go");
+    assert.match(out, /1 of 1 changes landed/);
   });
 });
