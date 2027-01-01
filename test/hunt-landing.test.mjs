@@ -37,4 +37,24 @@ describe("hunt landing", { concurrency: 4 }, () => {
     assert.equal(w.change("b").state, "passed", out);
     assert.match(out, /Ready for the owner: .*pull\/2/);
   });
+
+  test("a commit made on an unattended local base branch during the check is not overwritten", async (t) => {
+    const w = world(t, { files: HELD });
+    w.git("switch", "-q", "-c", "mine");
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await pass(workers.b, { "b.txt": "b\n" });
+    hold(w);
+    const going = w.lead.tl("go");
+    await checking(w);
+    w.git("switch", "-q", "main");
+    w.write({ "owner.txt": "mine\n" });
+    w.git("add", "-A");
+    w.git("commit", "-qm", "Owner");
+    w.git("switch", "-q", "mine");
+    free(w);
+    await going;
+    assert.equal(w.landed("owner.txt"), "mine");
+    assert.equal(w.landed("a.txt"), "a");
+  });
 });

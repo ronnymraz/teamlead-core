@@ -67,7 +67,7 @@ async function landAll(at) {
     if (contains(repo, base, batch.final)) continue; // Someone already merged it.
     if (config.land === "local" || config.land === "push") {
       const problem =
-        config.land === "push" ? pushBase(repo, config, batch.final) : moveLocal(repo, config.base, batch.final);
+        config.land === "push" ? pushBase(repo, config, batch.final) : moveLocal(repo, config.base, base, batch.final);
       if (problem === "moved") continue;
       if (problem) {
         await note(at, { status: "blocked" });
@@ -327,15 +327,13 @@ function pushBase(repo, { remote, base }, commit) {
 }
 
 /** Advances a local branch. Git itself refuses when that would overwrite someone's uncommitted edits. */
-function moveLocal(repo, base, commit) {
+function moveLocal(repo, base, from, commit) {
   const ref = `refs/heads/${base}`;
   const holder = git(repo, "worktree", "list", "--porcelain")
     .split("\n\n")
     .find((entry) => entry.split("\n").includes(`branch ${ref}`));
-  if (!holder) {
-    git(repo, "update-ref", ref, commit, git(repo, "rev-parse", ref));
-    return null;
-  }
+  // Only from the commit that was checked, so commits made in the meantime stay.
+  if (!holder) return tryGit(repo, "update-ref", ref, commit, from).code ? "moved" : null;
   const dir = holder.split("\n")[0].slice("worktree ".length);
   const result = tryGit(dir, "merge", "--ff-only", "--quiet", commit);
   if (!result.code) return null;
