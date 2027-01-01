@@ -434,8 +434,9 @@ async function publish(at, landing, batch) {
       (automated && !pull.statusCheckRollup?.length && waited < 20_000);
     if (settling && !running.length && waited < 45_000) continue;
     if (running.length || settling) return leave("ci", `The checks are running on ${landing.pr}.`);
-    if (pull.mergeStateStatus === "DIRTY") return true;
-    if (pull.mergeStateStatus === "BEHIND") {
+    if (["BEHIND", "DIRTY"].includes(pull.mergeStateStatus)) {
+      // The checked merge contains the base branch. If it is there already, the base moved again.
+      if (commit === batch.final) return true;
       commit = batch.final;
       await pushLanding(at, landing, commit, words);
       await note(at, { commit });

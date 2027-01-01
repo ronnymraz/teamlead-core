@@ -38,6 +38,25 @@ describe("hunt landing", { concurrency: 4 }, () => {
     assert.match(out, /Ready for the owner: .*pull\/2/);
   });
 
+  test("a base branch that moves during the check does not make go loop forever", async (t) => {
+    const w = world(t, { github: true, files: HELD });
+    w.github((state) => (state.strict = true));
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    w.pushAsSomeoneElse({ "first.txt": "1\n" });
+    hold(w);
+    const going = w.lead.try("go");
+    await checking(w);
+    w.pushAsSomeoneElse({ "second.txt": "2\n" });
+    free(w);
+    try {
+      assert.match((await within(40_000, going, "go never ends")).out, /FINISHED/);
+    } finally {
+      w.github((state) => (state.pulls[0].state = "CLOSED")); // Ends the loop.
+      await going;
+    }
+  });
+
   test("a commit made on an unattended local base branch during the check is not overwritten", async (t) => {
     const w = world(t, { files: HELD });
     w.git("switch", "-q", "-c", "mine");
@@ -56,5 +75,17 @@ describe("hunt landing", { concurrency: 4 }, () => {
     await going;
     assert.equal(w.landed("owner.txt"), "mine");
     assert.equal(w.landed("a.txt"), "a");
+  });
+
+  test("a conflict that only GitHub sees is solved by the merge that was already checked", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" }, files: { ".gitattributes": "NOTES.md merge=union\n", "NOTES.md": "# Notes\n" } });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "NOTES.md": "# Notes\n- a\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    w.pushAsSomeoneElse({ "NOTES.md": "# Notes\n- other\n" });
+    w.github((state) => (state.plainMerge = true));
+    const out = await w.lead.tl("go");
+    assert.doesNotMatch(out, /keeps moving/);
+    assert.match(out, /Ready for the owner/);
   });
 });

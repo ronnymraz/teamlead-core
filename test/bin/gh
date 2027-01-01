@@ -39,7 +39,9 @@ function view(entry) {
   let status = state.status ?? "CLEAN";
   if (entry.state === "OPEN") {
     try {
-      git("merge-tree", "--write-tree", base, head);
+      // GitHub does not use the merge drivers that .gitattributes names.
+      if (state.plainMerge) git("-c", "core.attributesFile=/dev/null", "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904", "merge-tree", "--write-tree", base, head);
+      else git("merge-tree", "--write-tree", base, head);
     } catch {
       mergeable = "CONFLICTING";
       status = "DIRTY";
