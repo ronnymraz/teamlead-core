@@ -2,9 +2,9 @@
 // is waiting, never the job, and running the same command again picks the job up where it is.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanEnv, git, treeOf } from "./git.mjs";
+import { cleanEnv, exclude, git, treeOf } from "./git.mjs";
 import { alive, atomic, CACHE, entries, fail, hash, locked, now, read, sleep } from "./store.mjs";
 
 const jobs = join(CACHE, "jobs");
@@ -46,8 +46,23 @@ export async function prepare(dir, settings, main) {
   const marker = join(git(dir, "rev-parse", "--absolute-git-dir"), "teamlead-setup");
   if (read(marker) === key) return null;
   const job = await run({ key, dir, command: settings.setup, main, minutes: settings.minutes, always: true });
-  if (job.status === "passed") atomic(marker, key);
+  if (job.status === "passed") {
+    ignoreLinks(dir, main);
+    atomic(marker, key);
+  }
   return job;
+}
+
+/**
+ * Setup often links installed packages from the main checkout. A rule like "node_modules/" does not cover a link,
+ * so Git would commit it, and landing that commit would replace the owner's own folder with the link.
+ */
+function ignoreLinks(dir, main) {
+  for (const name of git(dir, "ls-files", "-z", "--others", "--exclude-standard").split("\0").filter(Boolean)) {
+    const path = join(dir, name);
+    if (!fs.lstatSync(path).isSymbolicLink()) continue;
+    if (resolve(dirname(path), fs.readlinkSync(path)).startsWith(main + "/")) exclude(dir, `/${name}`);
+  }
 }
 const MANIFEST =
   /^(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements.*\.txt|pyproject\.toml|uv\.lock|poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock)$/;

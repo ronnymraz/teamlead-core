@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentName, parseAgent, SETTINGS, settings } from "./config.mjs";
-import { cleanEnv, git, merge, tryGit } from "./git.mjs";
+import { cleanEnv, exclude, git, merge, tryGit } from "./git.mjs";
 import { stopJobs } from "./jobs.mjs";
 import { land, landingFolder, startingPoint, verify } from "./land.mjs";
 import { assign, inOrder, overlaps, parsePlan } from "./plan.mjs";
@@ -175,9 +175,7 @@ export async function plan(input) {
 function keepNotesPrivate(root) {
   const path = ".teamlead/memory";
   if (tryGit(root, "ls-files", "--", path).out || !tryGit(root, "check-ignore", "-q", `${path}/MEMORY.md`).code) return;
-  const exclude = join(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info/exclude");
-  fs.mkdirSync(join(exclude, ".."), { recursive: true });
-  fs.appendFileSync(exclude, `\n/${path}/\n`);
+  exclude(root, `/${path}/`);
 }
 
 /** Finds out while the owner reads the plan whether the base branch itself passes the checks. */

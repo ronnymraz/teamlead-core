@@ -1,5 +1,7 @@
 // Git and GitHub commands. Merges are computed without a checkout, so nobody's working folder is involved.
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { dirname, join } from "node:path";
 import { fail } from "./store.mjs";
 
 /** The caller's environment without variables that would point Git at another repository. */
@@ -43,6 +45,13 @@ export const short = (sha) => sha?.slice(0, 8);
 /** Uncommitted files, including untracked ones that are not ignored. */
 export const dirty = (dir) =>
   tryGit(dir, "status", "--porcelain", "--untracked-files=all").out.split("\n").filter(Boolean);
+
+/** Makes Git ignore a path in every checkout of this repository, without touching a tracked file. */
+export function exclude(repo, pattern) {
+  const file = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info/exclude");
+  fs.mkdirSync(dirname(file), { recursive: true });
+  fs.appendFileSync(file, `\n${pattern}\n`);
+}
 
 /** Puts a checkout back to exactly one commit. Ignored files such as installed packages stay. */
 export function resetTo(dir, commit) {
