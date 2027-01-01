@@ -168,4 +168,25 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     worker.env = { ...worker.env, TEAMLEAD_WAIT: "20" };
     assert.match(await worker.tl("finish"), /ready for review/);
   });
+
+  test("two reviewers of a change in another repository do not share a folder", async (t) => {
+    const w = world(t);
+    const other = `${w.dir}/other`;
+    w.git("clone", "-q", w.root, other);
+    w.gitIn(other, "remote", "remove", "origin");
+    for (const name of ["check", "builder", "reviewer", "judge"])
+      w.gitIn(other, "config", `teamlead.${name}`, w.git("config", `teamlead.${name}`));
+    const { a: worker } = (await begin(w, [change("a", { risk: "high", repo: other })])).workers;
+    commit(worker, { "a.txt": "good\n" });
+    const [general, risk] = await hand(worker);
+    const folder = (agent) => agent.brief.match(/WHAT TO REVIEW\n {2}(.*?) {3}commit/)[1];
+    w.write({ "a.txt": "broken on purpose\n" }, folder(general));
+    assert.equal(fs.readFileSync(`${folder(risk)}/a.txt`, "utf8"), "good\n", "one sees what the other breaks");
+    w.write({ "probe.txt": "x\n" }, folder(risk));
+    await submit(general, approval());
+    await submit(risk, approval());
+    assert.match(await worker.tl("finish"), /is done/);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(fs.existsSync(folder(risk)), false);
+  });
 });

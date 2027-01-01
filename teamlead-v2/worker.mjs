@@ -279,10 +279,9 @@ function atReviewedCommit(change, advice) {
 }
 
 /** Lets a reviewer or judge begin. One before it may have died halfway and left its probes in the checkout. */
-function begin(change, { thread: known }) {
+function begin(change, { slot, thread: known }) {
   const moved = 'The worker has newer commits. End your turn and reply "branch moved".';
-  const shared = change.reviewers.some((entry) => text.reviewing(entry) && entry.dir === change.dir);
-  if (known || (change.state === "review" && shared)) atReviewedCommit(change, moved);
+  if (known || slot === "risk") atReviewedCommit(change, moved);
   else restore(change, moved);
 }
 
@@ -297,14 +296,17 @@ function restore(
 }
 
 /**
- * Where a reviewer works: normally in the worker's checkout. The second reviewer works at the same time, so T3 made
- * one for it. Only that one is ever reset, and only after it was seen to be clean and nobody else's.
+ * Where a reviewer works: normally in the worker's checkout. The second reviewer works at the same time, in the one
+ * that T3 made for it, if that was seen to be clean and nobody else's. Otherwise TeamLead makes one.
  */
 async function stand(run, change, reviewer, config) {
-  const dir = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
+  if (reviewer.slot !== "risk") return change.dir;
+  const here = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
   const taken = [change.repo, run.leadDir, ...run.changes.map((other) => other.dir)];
-  const own = reviewer.slot === "risk" && dir && !taken.includes(dir) && mainCheckout(dir) === change.repo;
-  if (!own || (reviewer.dir !== dir && dirty(dir).length)) return change.dir;
+  const ours = here && !taken.includes(here) && mainCheckout(here) === change.repo;
+  const own = ours && (reviewer.dir === here || !dirty(here).length);
+  const dir = own ? here : join(CACHE, "work", `${run.id}-${change.id}-risk`);
+  if (!fs.existsSync(dir)) git(change.repo, "worktree", "add", "--quiet", "--force", "--detach", dir, change.head);
   resetTo(dir, "HEAD");
   git(dir, "checkout", "--quiet", "--detach", change.head);
   const job = await prepare(dir, config, change.repo);
@@ -406,8 +408,7 @@ export async function verdict(ref, slot, input) {
     const open = openFindings(change).filter((finding) => finding.by === slot);
     const problems = verdictProblems(answer, findings, open);
     if (problems.length) fail(problems.join("\n"));
-    const shared = (entry) => entry.pending && entry !== reviewer && entry.dir === change.dir;
-    if (reviewer.dir === change.dir && !change.reviewers.some(shared)) restore(change);
+    if (slot !== "risk") restore(change);
     for (const finding of open) {
       const still = findings.find((entry) => entry.id === finding.id);
       if (still) finding.still = still.observed;

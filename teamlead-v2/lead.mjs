@@ -597,6 +597,9 @@ async function finish(root, id, out) {
 
 /** Removes a checkout that TeamLead itself made, once its work is on the base branch and nothing is left in it. */
 function tidy(change) {
-  if (change.state !== "landed" || !change.dir?.startsWith(join(CACHE, "work"))) return;
-  if (!tryGit(change.dir, "status", "--porcelain").out) tryGit(change.repo, "worktree", "remove", change.dir);
+  if (change.state !== "landed") return;
+  const ours = (dir) => dir?.startsWith(join(CACHE, "work"));
+  for (const { slot, dir } of change.reviewers)
+    if (slot === "risk" && ours(dir)) tryGit(change.repo, "worktree", "remove", "--force", dir);
+  if (ours(change.dir) && !tryGit(change.dir, "status", "--porcelain").out) tryGit(change.repo, "worktree", "remove", change.dir);
 }
