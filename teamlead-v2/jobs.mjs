@@ -1,9 +1,11 @@
 // Runs setup, checks, hooks, pushes and merges in a detached process. An agent's tool timeout can end the command that is
 // waiting, never the job, and running the same command again picks the job up where it is.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cleanup, move } from "./cleanup.mjs";
+import { invocation } from "./shell.mjs";
 import { setupFor } from "./config.mjs";
 import { cleanEnv, detach, dirty, exclude, git, head, resetTo, treeOf, tryGit } from "./git.mjs";
 import { alive, aside, ASIDE, atomic, CACHE, entries, fail, hash, locked, now, quote, read, sleep } from "./store.mjs";
@@ -80,33 +82,43 @@ export function landingState(settings, commit) {
 /** Makes the landing checkout of a repository anew. */
 export function renew(repo, commit) {
   const dir = landingFolder(repo);
-  if (fs.existsSync(dir)) fs.renameSync(dir, aside(dir));
+  if (fs.existsSync(dir)) {
+    try {
+      move(dir, aside(dir));
+    } catch (error) {
+      fail(`Cannot move the landing checkout ${dir}. Close any program using it and run this again. ${error.message}`);
+    }
+  }
   detach(repo, dir, commit);
   atomic(marker(dir, "state"), "new");
 }
 
-/**
- * Deletes folders. Some commands make theirs read-only, as Go does with the modules that it downloads. Files stay as
- * they are, because package managers share them between checkouts.
- */
-const DELETE = 'for path; do rm -rf "$path" || { find "$path" -type d -exec chmod u+rwx {} +; rm -rf "$path"; }; done';
 /** What was moved aside in a folder. */
 const leftovers = (place) => entries(place).flatMap((name) => (ASIDE.test(name) ? [join(place, name)] : []));
 
 /** Removes a worktree of a repository. Its files are only moved to a place where sweep deletes them. */
 export function discard(repo, dir, place) {
-  try {
-    fs.renameSync(dir, place);
-  } catch {
-    // Then Git deletes them below, which takes longer.
-  }
+  move(dir, place);
   tryGit(repo, "worktree", "remove", "--force", dir);
 }
 
 /** Deletes in the background what was moved aside in these places. A large worktree takes a minute. */
 export function sweep(places) {
   const paths = [...new Set(places)].flatMap(leftovers);
-  if (paths.length) spawn("sh", ["-c", DELETE, "sh", ...paths], { detached: true, stdio: "ignore" }).unref();
+  if (!paths.length) return;
+  const script = fileURLToPath(new URL("cleanup.mjs", import.meta.url));
+  try {
+    spawn(process.execPath, [script, ...paths], {
+      detached: true,
+      stdio: "ignore",
+      cwd: dirname(script),
+      windowsHide: true,
+    })
+      .on("error", () => {})
+      .unref();
+  } catch {
+    // Best effort. A later sweep can try again.
+  }
 }
 
 /** Installs what a checkout needs, and again only when that changes. Returns null when nothing is needed. */
@@ -121,10 +133,20 @@ export async function prepare(dir, settings) {
  * so Git would commit it, and landing that commit would replace the owner's own folder with the link.
  */
 function ignoreLinks(dir, main) {
+  const links = new Set();
   for (const name of git(dir, "ls-files", "-z", "--others", "--exclude-standard").split("\0").filter(Boolean)) {
-    const path = join(dir, name);
-    if (!fs.lstatSync(path).isSymbolicLink()) continue;
-    if (resolve(dirname(path), fs.readlinkSync(path)).startsWith(main + "/")) exclude(dir, `/${name}`);
+    // Git can list the files below a Windows junction instead of listing the link itself.
+    let part = "";
+    for (const component of name.split("/")) {
+      part = part ? `${part}/${component}` : component;
+      if (links.has(part)) break;
+      const path = join(dir, part);
+      if (!fs.lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+      links.add(part);
+      const target = relative(main, resolve(dirname(path), fs.readlinkSync(path)));
+      if (!isAbsolute(target) && target !== ".." && !target.startsWith(".." + sep)) exclude(dir, `/${part}`);
+      break;
+    }
   }
 }
 const MANIFEST =
@@ -136,15 +158,23 @@ const MANIFEST =
  * was reported. What came of a hook counts for one push, and what publishes something always begins anew.
  */
 async function run(job, { retry, again } = {}) {
-  await locked(join(jobs, ".lock"), async () => {
-    const seen = load(job.key);
-    const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
-    if (running(seen)) return;
-    if (seen?.status === "passed" && (job.kind === "check" ? !again : job.kind === "hook" && !seen.reported)) return;
-    if (seen?.status === "failed" && job.kind !== "send" && !repeat) return;
-    if (job.kind !== "send") await stopJobs(job.dir); // That was asked for files or settings that are outdated now.
-    start(job, seen);
-  });
+  // Do not hold the lock while waiting for another runner. It needs the same lock to start and to finish.
+  for (;;) {
+    const outdated = await locked(join(jobs, ".lock"), async () => {
+      const seen = load(job.key);
+      const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
+      if (running(seen)) return;
+      if (seen?.status === "passed" && (job.kind === "check" ? !again : job.kind === "hook" && !seen.reported)) return;
+      if (seen?.status === "failed" && job.kind !== "send" && !repeat) return;
+      if (job.kind !== "send") {
+        const old = cancellable(job.dir);
+        if (old) return old;
+      }
+      await start(job, seen);
+    });
+    if (!outdated) break;
+    await cancel(outdated);
+  }
   const last = await follow(job.key);
   if (last.status === "running" || last.reported) return last;
   await locked(join(jobs, ".lock"), () => {
@@ -253,7 +283,7 @@ function stopped(key) {
   return job;
 }
 
-function start(job, seen) {
+async function start(job, seen) {
   const number = (seen?.number ?? 0) + 1;
   const log = join(jobs, `${job.key}.${number}.log`);
   const usual = JSON.parse(read(join(jobs, "durations.json")) ?? "{}")[hash(named(job)).slice(0, 16)];
@@ -269,16 +299,24 @@ function start(job, seen) {
   };
   atomic(log, `$ ${job.command}\n`);
   const output = fs.openSync(log, "a");
-  const child = spawn(process.execPath, [fileURLToPath(new URL("tl.mjs", import.meta.url)), "run-job", job.key], {
-    detached: true,
-    stdio: ["ignore", output, output],
-    cwd: job.dir,
-    // Only checks run as on a server. Where CI is set, many projects do not install their Git hooks, and hooks do less.
-    env: cleanEnv({ ...(job.kind === "check" ? { CI: process.env.CI ?? "1" } : {}), TEAMLEAD_MAIN: job.main }),
-  });
-  fs.closeSync(output);
-  child.unref();
-  save({ ...next, pid: child.pid });
+  try {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("tl.mjs", import.meta.url)), "run-job", job.key], {
+      detached: true,
+      stdio: ["ignore", output, output],
+      cwd: jobs,
+      windowsHide: true,
+      // Only checks run as on a server. Where CI is set, many projects do not install their Git hooks, and hooks do less.
+      env: cleanEnv({ ...(job.kind === "check" ? { CI: process.env.CI ?? "1" } : {}), TEAMLEAD_MAIN: job.main }),
+    });
+    await new Promise((done, reject) => child.once("spawn", done).once("error", reject));
+    child.unref();
+    save({ ...next, pid: child.pid });
+  } catch (error) {
+    fs.appendFileSync(log, `TeamLead cannot start the job runner. ${error.message}\n`);
+    save({ ...next, status: "failed", exit: 127, failures: next.failures + 1 });
+  } finally {
+    fs.closeSync(output);
+  }
 }
 
 /** The detached process itself. */
@@ -286,53 +324,49 @@ export async function runJob(key) {
   // The parent records this process before it releases the lock.
   const job = await locked(join(jobs, ".lock"), () => load(key));
   if (job?.pid !== process.pid) fail("This is an internal command.");
-  const release = job.kind === "check" ? await slot(job.slots) : () => {};
-  // What passes in a checkout is noted there. Until then, and after it failed or was cut off, nobody can tell what is
-  // in it.
-  const state = job.dir === landingFolder(job.main) && marker(job.dir, "state");
-  const setup = job.kind === "setup" && marker(job.dir, "setup");
-  for (const note of [state, setup]) if (note) fs.rmSync(note, { force: true });
-  if (state && !setup) resetTo(job.dir, "HEAD"); // Of what setup or a check changed, only ignored files stay.
-  // An install would go through a link to the packages of the main checkout and can delete them there.
-  const packages = join(job.dir, "node_modules");
-  if (setup && fs.lstatSync(packages, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(packages);
-  const started = Date.now();
-  save({ ...job, started: now() });
-  const log = fs.openSync(job.log, "a");
-  const env = { ...process.env };
-  for (const name of ["T3CODE_THREAD_ID", "CURSOR_CONVERSATION_ID"]) delete env[name]; // Tests must not act as this agent.
-  const child = spawn("sh", ["-c", job.command], { cwd: job.dir, env, detached: true, stdio: ["ignore", log, log] });
-  const stop = () => {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      // It already ended.
+  let release,
+    started,
+    left,
+    late = false,
+    exit = null;
+  try {
+    if (job.kind === "check") release = await slot(job);
+    if (!cancelled(job)) {
+      // What passes in a checkout is noted there. Until then, and after it failed or was cut off, nobody can tell what is
+      // in it.
+      const state = job.dir === landingFolder(job.main) && marker(job.dir, "state");
+      const setup = job.kind === "setup" && marker(job.dir, "setup");
+      for (const note of [state, setup]) if (note) fs.rmSync(note, { force: true });
+      if (state && !setup) resetTo(job.dir, "HEAD"); // Of what setup or a check changed, only ignored files stay.
+      // An install would go through a link to the packages of the main checkout and can delete them there.
+      const packages = join(job.dir, "node_modules");
+      if (setup && fs.lstatSync(packages, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(packages);
+      started = Date.now();
+      save({ ...job, started: now() });
+      ({ exit, late } = await execute(job));
+      if (late) fs.appendFileSync(job.log, `\nTeamLead: stopped after ${job.minutes} minutes.\n`);
+      left = job.kind === "check" && dirty(job.dir).map((line) => line.slice(3));
+      if (exit === 0 && !late && !cancelled(job)) {
+        if (setup) {
+          ignoreLinks(job.dir, job.main);
+          atomic(setup, job.key);
+        }
+        if (state) atomic(state, job.kind);
+      }
     }
-  };
-  process.on("SIGTERM", () => {
-    stop();
-    process.exit(143);
-  });
-  let late = false;
-  const timer = setTimeout(() => ((late = true), stop()), job.minutes * 60_000);
-  const exit = await new Promise((done) => {
-    child.on("error", () => done(127));
-    child.on("exit", (code, signal) => done(code ?? signal));
-  });
-  clearTimeout(timer);
-  if (job.kind !== "send") stop(); // Servers and watchers the command left behind.
-  release();
-  if (late) fs.appendFileSync(job.log, `\nTeamLead: stopped after ${job.minutes} minutes.\n`);
-  const seconds = Math.round((Date.now() - started) / 1000);
-  const passed = exit === 0;
-  const left = job.kind === "check" && dirty(job.dir).map((line) => line.slice(3)); // It began in a clean checkout.
-  // This process notes what passed, because nobody may be waiting for it.
-  if (passed && setup) {
-    ignoreLinks(job.dir, job.main);
-    atomic(setup, job.key);
+  } catch (error) {
+    fs.appendFileSync(job.log, `\nTeamLead: ${error.message}\n`);
+    exit = 127;
+  } finally {
+    release?.();
   }
-  if (passed && state) atomic(state, job.kind);
+  const seconds = started && Math.round((Date.now() - started) / 1000);
   await locked(join(jobs, ".lock"), () => {
+    if (cancelled(job)) {
+      exit = null;
+      fs.appendFileSync(job.log, "\nTeamLead: this process was stopped before it finished.\n");
+    }
+    const passed = exit === 0 && !late;
     save({
       ...job,
       status: passed ? "passed" : "failed",
@@ -340,9 +374,9 @@ export async function runJob(key) {
       late,
       left,
       seconds,
-      failures: job.failures + (passed ? 0 : 1),
+      failures: exit === null ? 0 : job.failures + (passed ? 0 : 1),
       flaky: passed && job.failures > 0,
-      reported: false,
+      reported: exit === null,
     });
     if (!passed || job.kind === "send") return;
     const durations = join(jobs, "durations.json");
@@ -351,7 +385,59 @@ export async function runJob(key) {
       JSON.stringify({ ...JSON.parse(read(durations) ?? "{}"), [hash(named(job)).slice(0, 16)]: seconds }),
     );
   });
-  prune();
+  await prune();
+}
+
+async function execute(job) {
+  const env = { ...process.env };
+  for (const name of ["T3CODE_THREAD_ID", "CURSOR_CONVERSATION_ID"]) delete env[name]; // Tests must not act as this agent.
+  const [program, args] = invocation(job.command, env);
+  if (cancelled(job)) return { exit: null, late: false };
+  const windows = process.platform === "win32";
+  const child = spawn(program, args, {
+    cwd: job.dir,
+    env,
+    detached: !windows,
+    windowsHide: true,
+    stdio: ["ignore", 1, 2],
+  });
+  const stop = () => {
+    if (!child.pid) return;
+    try {
+      if (windows) child.kill("SIGKILL");
+      else process.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      if (error.code !== "ESRCH") console.error(error.message);
+    }
+  };
+  const terminate = () => {
+    stop();
+    process.exit(143);
+  };
+  process.once("SIGTERM", terminate);
+  let late = false;
+  const timer = setTimeout(() => ((late = true), stop()), job.minutes * 60_000);
+  const poll =
+    job.kind === "send"
+      ? undefined
+      : setInterval(() => {
+          if (cancelled(job)) stop();
+        }, 100);
+  try {
+    const exit = await new Promise((done) => {
+      child.on("error", (error) => {
+        console.error(`TeamLead cannot start ${program}. Check the installation and PATH. ${error.message}`);
+        done(127);
+      });
+      child.on("exit", (code, signal) => done(code ?? signal));
+    });
+    return { exit, late };
+  } finally {
+    clearTimeout(timer);
+    clearInterval(poll);
+    process.off("SIGTERM", terminate);
+    if (!windows && job.kind !== "send") stop(); // End watchers even when their parent already exited.
+  }
 }
 
 /** The job that runs now and fits, if any. */
@@ -362,21 +448,29 @@ const find = (fits) =>
     .find((job) => job && fits(job) && running(job));
 export const jobIn = (dir) => find((job) => job.dir === dir);
 
+const cancellable = (dir) => find((job) => job.dir === dir && job.kind !== "send");
+// Only the runner has a handle to its own command. A PID in an old job file can belong to somebody else by now.
+const request = (job) => join(jobs, `${job.key}.${job.number}.${job.pid}.stop`);
+const cancelled = (job) => job.kind !== "send" && fs.existsSync(request(job));
+
+async function cancel(job) {
+  atomic(request(job), "");
+  for (let end = Date.now() + 10000; running(job); await sleep(50)) {
+    const latest = load(job.key);
+    if (latest?.number !== job.number || latest.status !== "running") break;
+    if (Date.now() >= end) fail(`Still waiting for the job in ${job.dir} to stop. Run this again. Log: ${job.log}`);
+  }
+  fs.rmSync(request(job), { force: true });
+}
+
 /** Ends what runs in a folder, except what publishes: nobody could tell whether it arrived when it is cut off. */
 export async function stopJobs(dir) {
-  const next = () => find((job) => job.dir === dir && job.kind !== "send");
-  for (let job = next(); job; job = next()) {
-    try {
-      process.kill(job.pid, "SIGTERM");
-    } catch {
-      // It has just ended.
-    }
-    for (let tries = 0; running(job) && tries < 100; tries++) await sleep(50);
-  }
+  const job = cancellable(dir);
+  if (job) await cancel(job);
 }
 
 /** Waits for a place in the machine-wide queue, first come first served. */
-async function slot(slots) {
+async function slot(job) {
   // Tickets are written one at a time and each is later than all before it, so nobody can slip in ahead of a check
   // that runs already.
   const ticket = await locked(join(queue, ".lock"), () => {
@@ -390,23 +484,45 @@ async function slot(slots) {
       const [since, pid] = name.split("-").map(Number);
       if (!pid || name.includes(".")) return false;
       if (alive(pid, since)) return name < ticket;
-      fs.rmSync(join(queue, name), { force: true });
+      retire(name);
       return false;
     });
-    if (ahead.length < slots) return () => fs.rmSync(join(queue, ticket), { force: true });
+    if (cancelled(job) || ahead.length < job.slots) return () => retire(ticket);
     await sleep(300);
   }
 }
 
+/** A ticket that Windows still holds open counts for nothing once its process has ended. */
+function retire(name) {
+  try {
+    fs.rmSync(join(queue, name), { force: true });
+  } catch (error) {
+    if (!["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error;
+  }
+}
+
 /** Removes what nobody needs any more, here where nobody waits for it. */
-function prune() {
+async function prune() {
   const files = (folder, fits) =>
     entries(folder)
       .filter((name) => fits.test(name))
       .map((name) => join(folder, name));
-  const unused = (path) => Date.now() - (fs.statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > FORTNIGHT;
-  const old = [...files(jobs, /^[^.]/), ...files(landings, /^[0-9a-f]+$/)].filter(unused);
-  for (const path of [...old, ...leftovers(landings)]) spawnSync("sh", ["-c", DELETE, "sh", path], { stdio: "ignore" });
+  const unused = (path) =>
+    Date.now() - (fs.lstatSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > FORTNIGHT;
+  for (const path of files(landings, /^[0-9a-f]{16}$/).filter(unused)) {
+    try {
+      await locked(
+        path + ".lock",
+        () => {
+          if (unused(path) && !jobIn(path)) move(path, aside(path));
+        },
+        { wait: 0 },
+      );
+    } catch {
+      // Still in use. The next job looks again.
+    }
+  }
+  await cleanup([...files(jobs, /^[^.]/).filter(unused), ...leftovers(landings)]);
 }
 const FORTNIGHT = 14 * 86_400_000;
 
