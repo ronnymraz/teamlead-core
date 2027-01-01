@@ -169,3 +169,18 @@ test("waking up while a pull request waits for the owner does not take 20 second
   assert.match(await w.lead.tl("go"), /Ready for the owner/);
   assert.ok(Date.now() - started < 12_000, `took ${Date.now() - started} ms`);
 });
+
+test("a check that failed once is reported once", async (t) => {
+  const w = world(t, {
+    github: true,
+    settings: { land: "ask", check: 'test ! -e a.txt || test -e "$TEAMLEAD_MAIN/../ran" || { touch "$TEAMLEAD_MAIN/../ran"; exit 1; }' },
+  });
+  const { workers } = await begin(w, [change("a")]);
+  commit(workers.a, { "a.txt": "a\n" });
+  await workers.a.refuses("finish", /The checks failed/);
+  const [call] = calls(await workers.a.tl("finish"), "delegate_task");
+  await submit(await workers.a.launch(call), approval());
+  for (let wake = 0; wake < 3; wake++) await w.lead.tl("go");
+  const report = await w.lead.tl("report");
+  assert.equal(report.match(/while checking a/g)?.length, 1, report);
+});

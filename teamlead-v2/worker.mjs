@@ -6,7 +6,7 @@ import { contains, dirty, git, head, merge, resetTo, short, tryGit } from "./git
 import { checkTree, duration, knownCheck, prepare, tail } from "./jobs.mjs";
 import { addReviewer, nextAgent, riskyPaths } from "./plan.mjs";
 import { CACHE, fail, loadRun, mainCheckout, now, openRuns, update } from "./store.mjs";
-import { INACTIVE, openFindings, to } from "./status.mjs";
+import { flaked, INACTIVE, openFindings, to } from "./status.mjs";
 import * as text from "./text.mjs";
 
 const MAX_ROUNDS = 2; // Then the lead looks at the approach. `retry` continues the change.
@@ -177,7 +177,7 @@ async function submit(found) {
     mine(fresh);
     if (fresh.directions.length !== change.directions.length)
       fail(`The lead has new direction for you. Run ${text.tlFor(run, change, "start")} and continue from there.`);
-    if (checked.flaky) (whole.flaky ??= []).push({ change: change.id, log: checked.flaky });
+    if (checked.flaky) flaked(whole, change.id, checked.flaky);
     if (!fresh.head && fresh.risk === null && fresh.reviewers.length) {
       fresh.risk = riskyPaths(files).length ? "high" : "normal";
       if (fresh.risk === "high") addReviewer(fresh, config, "risk");

@@ -6,7 +6,7 @@ import { settings } from "./config.mjs";
 import { contains, fetchBase, git, head, merge, resetTo, short, tryGit, tryRun } from "./git.mjs";
 import { checkTree, duration, jobIn, knownCheck, prepare, setupFails, tail } from "./jobs.mjs";
 import { inOrder } from "./plan.mjs";
-import { to } from "./status.mjs";
+import { flaked, to } from "./status.mjs";
 import { CACHE, fail, hash, loadRun, locked, now, sleep, update } from "./store.mjs";
 import * as text from "./text.mjs";
 
@@ -61,7 +61,7 @@ async function landAll(at) {
       await update(
         root,
         id,
-        (fresh) => void (fresh.flaky ??= []).push({ change: names(batch.members), log: result.failedLog }),
+        (fresh) => flaked(fresh, names(batch.members), result.failedLog),
       );
 
     if (!wanted(at, batch)) continue;

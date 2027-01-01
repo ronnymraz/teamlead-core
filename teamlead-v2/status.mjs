@@ -72,6 +72,11 @@ export const age = (at) => {
 /** When a change first reached an event. */
 export const reached = (change, event) => change.log.find(([, name]) => name === event)?.[0];
 
+/** Remembers a check that failed and then passed on the same code. Everyone who uses its result reports it. */
+export const flaked = (run, change, log) => {
+  if (!run.flaky?.some((entry) => entry.log === log)) (run.flaky ??= []).push({ change, log });
+};
+
 /** The last time anyone working on a change ran a command. */
 export const lastSign = (change) =>
   [change.seenAt, change.judge?.startedAt, ...change.reviewers.map((entry) => entry.startedAt), change.log.at(-1)[0]]
