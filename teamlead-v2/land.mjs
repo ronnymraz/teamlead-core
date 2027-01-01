@@ -139,12 +139,13 @@ async function choose(at, run, base, landing) {
     const needed = change.after.map((other) => get(run, other));
     const gone = needed.find((other) => {
       const version = change.built?.[other.id];
-      return version && (other.state === "dropped" || !other.head || !contains(repo, other.head, version));
+      if (!version || !contains(repo, change.head, version)) return false;
+      return other.state === "dropped" || (other.head && !contains(repo, other.head, version));
     });
     if (gone) {
       await update(root, id, (fresh) => {
         const stuck = get(fresh, change.id);
-        stuck.why = `It was built on a version of ${gone.id} that will not land.`;
+        stuck.why = `It was built on a version of ${gone.id} that will not land. To keep it, tell its worker to take that version out: git rebase --onto ${base} ${change.built[gone.id]}`;
         to(stuck, "stuck");
       });
       return null;

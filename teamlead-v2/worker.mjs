@@ -136,6 +136,8 @@ function reviewBase(change, { remote, base: branch }) {
   const { dir, base } = change;
   const ref = remote ? `refs/remotes/${remote}/${branch}` : `refs/heads/${branch}`;
   const upstream = tryGit(dir, "merge-base", "HEAD", ref).out;
+  // After a rebase onto the base branch, the start is no longer part of the work.
+  if (upstream && !contains(dir, "HEAD", base)) return upstream;
   return upstream ? (merge(dir, base, upstream, "TeamLead review base").commit ?? base) : base;
 }
 

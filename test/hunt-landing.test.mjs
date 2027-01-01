@@ -77,6 +77,25 @@ describe("hunt landing", { concurrency: 4 }, () => {
     assert.equal(w.landed("a.txt"), "a");
   });
 
+  test("a change built on a dropped one can land after it was moved off that change", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    await w.lead.tl(["drop", "a", "the owner does not want it"]);
+    await pass(b, { "b.txt": "b\n" });
+    const out = await w.lead.tl("go");
+    assert.match(out, /b: It was built on a version of a that will not land/);
+    const version = w.change("b").built.a;
+    await w.lead.send(calls(await w.lead.tl(["retry", "b", "Take out what a added."]), "t3_thread_send")[0]);
+    w.gitIn(b.dir, "rebase", "-q", "--onto", "origin/main", version);
+    const [recheck] = calls(await b.tl("finish"), "t3_thread_send");
+    await submit(await b.send(recheck), approval());
+    await b.tl("finish");
+    const after = await w.lead.tl("go");
+    assert.match(after, /Ready for the owner/);
+  });
+
   test("a change that is dropped while go checks it does not land", async (t) => {
     const w = world(t, { files: HELD });
     const { workers } = await begin(w, [change("a"), change("b")]);
