@@ -1,12 +1,12 @@
-// Runs setup and check commands in a detached process. An agent's tool timeout can end the command that
-// is waiting, never the job, and running the same command again picks the job up where it is.
+// Runs setup, checks and pushes in a detached process. An agent's tool timeout can end the command that is waiting,
+// never the job, and running the same command again picks the job up where it is.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setupFor } from "./config.mjs";
-import { cleanEnv, dirty, exclude, git, head, treeOf } from "./git.mjs";
-import { alive, atomic, CACHE, entries, fail, hash, locked, now, read, sleep } from "./store.mjs";
+import { cleanEnv, dirty, exclude, git, head, resetTo, treeOf, tryGit } from "./git.mjs";
+import { alive, atomic, CACHE, entries, fail, hash, locked, now, quote, read, sleep } from "./store.mjs";
 
 const jobs = join(CACHE, "jobs");
 const queue = join(CACHE, "queue");
@@ -30,7 +30,7 @@ const checkKey = (dir, { repo, saved, check }, commit) =>
  */
 export function checkTree(dir, commit, settings, options) {
   const { repo: main, check: command, slots, minutes } = settings;
-  return run({ key: checkKey(dir, settings, commit), dir, command, main, queued: true, slots, minutes }, options);
+  return run({ kind: "check", key: checkKey(dir, settings, commit), dir, command, main, slots, minutes }, options);
 }
 
 /** What is already known about a tree in the landing checkout: passed, failed, running or null. */
@@ -39,15 +39,17 @@ export function knownCheck(commit, settings) {
   return job?.status === "running" && !running(job) ? null : job;
 }
 
-/** How a checkout of a commit is prepared, or null. Every version of what it installs needs its own run. */
+/** How a checkout of a commit is prepared, or null. Every version of the files that decide it needs its own run. */
 function preparation(dir, settings, commit) {
   const command = setupFor(settings, commit);
   if (!command) return null;
   const SUBMODULE = /^160000 /;
-  const installed = git(settings.repo, "ls-tree", "-r", "-z", commit)
-    .split("\0")
-    .filter((line) => SUBMODULE.test(line) || MANIFEST.test(basename(line.slice(line.indexOf("\t") + 1))));
-  return { command, key: hash(["setup", dir, command, ...installed].join("\0")).slice(0, 32) };
+  const decides = (line) => {
+    const path = line.slice(line.indexOf("\t") + 1);
+    return SUBMODULE.test(line) || MANIFEST.test(basename(path)) || command.includes(path); // It can be a script.
+  };
+  const files = git(settings.repo, "ls-tree", "-r", "-z", commit).split("\0").filter(Boolean).filter(decides);
+  return { command, key: hash(["setup", dir, command, ...files].join("\0")).slice(0, 32) };
 }
 
 /** Whether preparing a checkout of this commit is known to fail. The checkout itself may not exist yet. */
@@ -58,21 +60,68 @@ export function setupFails(dir, settings, commit) {
 
 /** A note in the worktree's own Git folder, so it disappears with the worktree. */
 const marker = (dir, name) => join(git(dir, "rev-parse", "--absolute-git-dir"), `teamlead-${name}`);
-/** Whether a job failed or was cut off in a checkout. It can have left anything there, also where Git does not look. */
-export const unfinished = (dir) => fs.existsSync(marker(dir, "unfinished"));
+
+/**
+ * Puts another commit in a checkout that has nothing in it but what its setup installed. Returns false when only a new
+ * checkout has that: there is none yet, this one belongs to an earlier clone of the project or to other packages, or
+ * something failed, was cut off or changed what was installed. A job that fails can leave anything, also where nobody
+ * looks.
+ */
+export function reuse(dir, settings, commit) {
+  const lock = tryGit(dir, "rev-parse", "--path-format=absolute", "--git-path", "index.lock");
+  // Without this file Git would take a repository further up for the checkout.
+  if (!fs.existsSync(join(dir, ".git")) || lock.code || fs.existsSync(marker(dir, "unfinished"))) return false;
+  if (read(marker(dir, "setup")) !== (preparation(dir, settings, commit)?.key ?? null)) return false;
+  fs.rmSync(lock.out, { force: true }); // Git was killed here. Only one command at a time uses this folder.
+  for (const part of parts(dir)) resetTo(part, "HEAD");
+  if (dirty(dir).length) return false; // Such as a submodule that is at another commit now.
+  const installed = new Map(JSON.parse(read(marker(dir, "installed")) ?? "[]"));
+  for (const [path, state] of ignored(dir)) {
+    if (!installed.has(path)) fs.rmSync(join(dir, path), { recursive: true, force: true });
+    else if (installed.get(path) !== state) return false;
+    installed.delete(path);
+  }
+  return !installed.size && tryGit(dir, "checkout", "--quiet", "--detach", commit).code === 0;
+}
+
+/** A checkout and the submodules in it. */
+function parts(dir) {
+  if (!fs.existsSync(join(dir, ".gitmodules"))) return [dir];
+  const modules = git(dir, "submodule", "--quiet", "foreach", "--recursive", 'echo "$toplevel/$sm_path"');
+  return [dir, ...modules.split("\n").filter(Boolean)];
+}
+
+/** Everything in a checkout that Git ignores, with what shows that a file was changed. */
+function ignored(dir) {
+  const found = [];
+  const add = (path) => {
+    const stat = fs.lstatSync(join(dir, path));
+    const folder = stat.isDirectory();
+    found.push([path, folder ? "folder" : `${stat.size} ${stat.mtimeMs}`]);
+    if (folder && !PACKAGES.test(basename(path)))
+      for (const name of fs.readdirSync(join(dir, path))) add(join(path, name));
+  };
+  for (const part of parts(dir)) {
+    const listed = git(part, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory");
+    for (const path of listed.split("\0").filter(Boolean)) add(relative(dir, join(part, path)));
+  }
+  return found;
+}
+/** Folders that package managers fill. They can hold hundreds of thousands of files, so each counts as one thing. */
+const PACKAGES = /^(node_modules|\.?venv|\.tox|\.nox)$/;
 
 /** Installs what a checkout needs, and again only when that changes. Returns null when nothing is needed. */
 export async function prepare(dir, settings) {
-  const { repo: main, minutes } = settings;
   const needed = preparation(dir, settings, head(dir));
-  const done = marker(dir, "setup");
-  if (!needed || read(done) === needed.key) return null;
-  const job = await run({ ...needed, dir, main, minutes, always: true });
-  if (job.status === "passed") {
-    ignoreLinks(dir, main);
-    atomic(done, needed.key);
-  }
-  return job;
+  if (!needed || read(marker(dir, "setup")) === needed.key) return null;
+  return run({ kind: "setup", ...needed, dir, main: settings.repo, minutes: settings.minutes });
+}
+
+/** Notes that setup has passed in a checkout. Its own process does that, because nobody may be waiting for it. */
+function prepared({ dir, main, key }) {
+  ignoreLinks(dir, main);
+  if (dir === landingFolder(main)) atomic(marker(dir, "installed"), JSON.stringify(ignored(dir)));
+  atomic(marker(dir, "setup"), key);
 }
 
 /**
@@ -87,11 +136,11 @@ function ignoreLinks(dir, main) {
   }
 }
 const MANIFEST =
-  /^(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements.*\.txt|pyproject\.toml|uv\.lock|poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock)$/;
+  /^(\.gitignore|package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements.*\.txt|pyproject\.toml|uv\.lock|poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock)$/;
 
 /**
  * Starts or joins a job and waits for a while. The returned status is passed, failed or running.
- * A known result is used again unless `again` is set. A failure also runs again up to `retry` times, or else once it
+ * That a check passed is used again unless `again` is set. Any failure runs again up to `retry` times, or else once it
  * was reported.
  */
 async function run(job, { retry, again } = {}) {
@@ -99,33 +148,58 @@ async function run(job, { retry, again } = {}) {
     const seen = load(job.key);
     const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
     if (running(seen)) return;
-    if (seen?.status === "passed" && !again && !(job.always && seen.reported)) return;
+    if (seen?.status === "passed" && job.kind === "check" && !again) return;
     if (seen?.status === "failed" && !repeat) return;
     await stopJobs(job.dir); // What runs there was asked for files or settings that are outdated now.
     start(job, seen);
   });
+  const last = await follow(job.key);
+  if (last.status === "running" || last.reported) return last;
+  await locked(join(jobs, ".lock"), () => {
+    const latest = load(job.key);
+    if (latest.number === last.number) save({ ...latest, reported: true }); // Another command can have begun it again.
+  });
+  return last;
+}
+
+/** Waits for a job as long as this command may take, and returns what is known of it then. */
+async function follow(key) {
   const began = Date.now();
   for (let announced = false; ; await sleep(200)) {
-    let current = load(job.key);
-    if (current.status === "running" && !running(current))
-      current = await locked(join(jobs, ".lock"), () => stopped(job.key));
-    if (current.status !== "running") {
-      if (!current.reported) save({ ...current, reported: true });
-      return current;
-    }
-    if (Date.now() >= deadline) return current;
-    if (!announced && (current.started || Date.now() - began > 2000)) {
+    let job = load(key);
+    if (job.status === "running" && !running(job)) job = await locked(join(jobs, ".lock"), () => stopped(key));
+    if (job.status !== "running" || Date.now() >= deadline) return job;
+    if (!announced && (job.started || Date.now() - began > 2000)) {
       console.log(
-        `${current.command}: ${progress(current)}. If this is cut off, run the same command again. The job keeps going.`,
+        `${job.command}: ${progress(job)}. If this is cut off, run the same command again. The job keeps going.`,
       );
       announced = true;
     }
   }
 }
 
+/**
+ * Pushes a commit to a branch of a remote. Without a job nobody could tell what became of it after this command was cut
+ * off, and a hook can run a whole test suite. `expected` is the commit that the branch must still be at.
+ */
+export function push(dir, commit, branch, { repo: main, remote, to, minutes }, expected) {
+  const ref = `refs/heads/${branch}`;
+  const lease = expected ? [`--force-with-lease=${ref}:${expected}`] : [];
+  const command = ["git push --quiet", ...[...lease, remote, `${commit}:${ref}`].map(quote)].join(" ");
+  const key = hash(["push", main, to, branch, commit].join("\0")).slice(0, 32);
+  return run({ kind: "push", key, dir, command, main, minutes });
+}
+
+/** The push from a repository that still runs after this command has waited for it, or null. */
+export async function pushing(repo) {
+  const job = find((entry) => entry.kind === "push" && entry.main === repo);
+  const last = job && (await follow(job.key));
+  return last?.status === "running" ? last : null;
+}
+
 /** What a job that has not ended is doing. */
 export function progress({ started, slots, usual }) {
-  if (!started) return `waiting for its turn, because this machine runs ${slots} at a time`;
+  if (!started) return slots ? `waiting for its turn, because this machine runs ${slots} at a time` : "starting";
   return `running since ${duration(Math.round((Date.now() - Date.parse(started)) / 1000))}${usual ? `, usually about ${duration(usual)}` : ""}`;
 }
 
@@ -159,7 +233,8 @@ function start(job, seen) {
     detached: true,
     stdio: ["ignore", output, output],
     cwd: job.dir,
-    env: cleanEnv({ CI: process.env.CI ?? "1", TEAMLEAD_MAIN: job.main }),
+    // Hooks that run with a push do what they do for the owner. Many do less where CI is set.
+    env: cleanEnv({ ...(job.kind === "push" ? {} : { CI: process.env.CI ?? "1" }), TEAMLEAD_MAIN: job.main }),
   });
   fs.closeSync(output);
   child.unref();
@@ -171,9 +246,9 @@ export async function runJob(key) {
   // The parent records this process before it releases the lock.
   const job = await locked(join(jobs, ".lock"), () => load(key));
   if (job?.pid !== process.pid) fail("This is an internal command.");
-  const release = job.queued ? await slot(job.slots) : () => {};
-  const note = marker(job.dir, "unfinished");
-  atomic(note, "");
+  const release = job.kind === "check" ? await slot(job.slots) : () => {};
+  const note = job.dir !== job.main && marker(job.dir, "unfinished"); // Nothing is noted in the owner's own checkout.
+  if (note) atomic(note, "");
   const started = Date.now();
   save({ ...job, started: now() });
   const log = fs.openSync(job.log, "a");
@@ -198,13 +273,14 @@ export async function runJob(key) {
     child.on("exit", (code, signal) => done(code ?? signal));
   });
   clearTimeout(timer);
-  stop(); // Servers and watchers the command left behind.
+  if (job.kind !== "push") stop(); // Servers and watchers the command left behind.
   release();
   if (late) fs.appendFileSync(job.log, `\nTeamLead: stopped after ${job.minutes} minutes.\n`);
   const seconds = Math.round((Date.now() - started) / 1000);
   const passed = exit === 0;
-  const left = dirty(job.dir).map((line) => line.slice(3)); // A check starts in a clean checkout, so it changed these.
-  if (passed) fs.rmSync(note, { force: true });
+  const left = job.kind === "check" && dirty(job.dir).map((line) => line.slice(3)); // It began in a clean checkout.
+  if (passed && job.kind === "setup") prepared(job);
+  if (passed && note) fs.rmSync(note, { force: true });
   await locked(join(jobs, ".lock"), () => {
     save({
       ...job,
@@ -217,7 +293,7 @@ export async function runJob(key) {
       flaky: passed && job.failures > 0,
       reported: false,
     });
-    if (!passed) return;
+    if (!passed || job.kind === "push") return;
     const durations = join(jobs, "durations.json");
     atomic(
       durations,
@@ -227,17 +303,22 @@ export async function runJob(key) {
   prune();
 }
 
-/** The job that runs in a folder now, if any. */
-export const jobIn = (dir) =>
+/** The job that runs now and fits, if any. */
+const find = (fits) =>
   entries(jobs)
     .filter((name) => /^[0-9a-f]{32}\.json$/.test(name))
     .map((name) => JSON.parse(read(join(jobs, name)) ?? "null"))
-    .find((job) => job?.dir === dir && running(job));
+    .find((job) => job && fits(job) && running(job));
+export const jobIn = (dir) => find((job) => job.dir === dir);
 
-/** Ends the jobs that run in a folder. */
+/** Ends what runs in a folder, except for a push: nobody could tell whether one that is cut off has arrived. */
 export async function stopJobs(dir) {
-  for (let job = jobIn(dir); job; job = jobIn(dir)) {
-    process.kill(job.pid, "SIGTERM");
+  for (let job = jobIn(dir); job && job.kind !== "push"; job = jobIn(dir)) {
+    try {
+      process.kill(job.pid, "SIGTERM");
+    } catch {
+      // It has just ended.
+    }
     for (let tries = 0; running(job) && tries < 100; tries++) await sleep(50);
   }
 }

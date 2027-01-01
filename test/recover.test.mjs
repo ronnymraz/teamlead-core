@@ -61,7 +61,7 @@ describe("finding a role again", { concurrency: 6 }, () => {
     assert.match(await role(w, judge.thread, judge.cwd), /You judge the findings on \S+\/a/);
     assert.match(await role(w, "someone-else"), /No TeamLead role in this thread/);
     await w.lead.tl(["stop", "lunch"]);
-    assert.match(await role(w, "lead-thread"), /The owner stopped it/);
+    assert.match(await role(w, "lead-thread"), /The owner stopped it.* continue "their words"/);
   });
 
   test("Claude's hook gives the role, Codex's hook asks the agent to check, and quiet projects hear nothing", async (t) => {

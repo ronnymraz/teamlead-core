@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { agentName, family, host, settings } from "./config.mjs";
 import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
-import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
+import { checkTree, knownCheck, prepare, progress, stopJobs, tail } from "./jobs.mjs";
 import { addReviewer, assign, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
 import {
   CACHE,
@@ -306,8 +306,11 @@ function next({ run, change }) {
 const replaceReviewer = (found, slot) =>
   edit(found, (change) => {
     const config = settings(change.repo, found.run);
-    // This version will change anyway, so nobody has to look at it in the place of the one that ended.
-    if (["review", "judge"].includes(change.state) && wanted(change)) return settle(change, config);
+    if (["review", "judge"].includes(change.state) && wanted(change)) {
+      // This version will change anyway, so nobody has to look at it in the place of the one that ended.
+      if (!ahead(change)) restore(change);
+      return settle(change, config);
+    }
     const replaced = (before, after, did) =>
       (change.replaced ??= []).push(`${agentName(before)} gave no answer. ${agentName(after)} ${did} instead.`);
     if (change.state === "judge") {
@@ -370,20 +373,19 @@ function restore(
 
 /**
  * Where a reviewer works: normally in the worker's checkout. The second reviewer works at the same time, in the one
- * that T3 made for it, if that was seen to be clean and nobody else's. Otherwise TeamLead makes one.
+ * that T3 made for it, if that is clean and nobody else's. Otherwise TeamLead makes one.
  */
-async function stand(run, change, reviewer, config) {
+async function stand(run, change, reviewer) {
   if (reviewer.slot !== "risk") return change.dir;
+  const known = fs.existsSync(reviewer.dir ?? "") && reviewer.dir;
+  if (known && head(known) === change.head) return known; // What it has begun there stays, and so does a setup.
   const own = given(run, change.repo);
-  const clean = own && (reviewer.dir === own || !dirty(own).length);
   const name = `${nameOf(run, change)}.risk${reviewer.tries > 1 ? reviewer.tries : ""}`; // One may still be running.
-  const dir = clean ? own : join(WORK, name);
+  const dir = known || (own && !dirty(own).length ? own : join(WORK, name));
   if (!fs.existsSync(dir)) git(change.repo, "worktree", "add", "--quiet", "--force", "--detach", dir, change.head);
+  await stopJobs(dir);
   resetTo(dir, "HEAD");
   git(dir, "checkout", "--quiet", "--detach", change.head);
-  const job = await prepare(dir, config);
-  if (job?.status === "running") fail("Your checkout is still being prepared. Run the same command again.");
-  if (job?.status === "failed") fail(`Preparing your checkout failed (${job.command}):\n${tail(job.log)}`);
   return dir;
 }
 
@@ -416,13 +418,16 @@ export async function review(ref, slot) {
     if (reviewer.thread && reviewer.thread !== me)
       fail('Another reviewer has this review. End your turn and reply "duplicate".');
     begin(change, reviewer);
+    if (!reviewer.thread) reviewer.dir = null; // It belonged to one that ended.
     Object.assign(reviewer, { thread: me, startedAt: now(), commit: change.head });
   });
   const { run, change } = again(found);
-  const config = settings(change.repo, run);
   const reviewer = pending(change);
-  const dir = await stand(run, change, reviewer, config);
-  await edit(found, (fresh) => void (pending(fresh).dir = dir));
+  const dir = await stand(run, change, reviewer);
+  await edit(found, (fresh) => void (pending(fresh).dir = dir)); // Before setup, so that asking again finds it there.
+  const job = slot === "risk" ? await prepare(dir, settings(change.repo, run)) : null;
+  if (job?.status === "running") fail("Your checkout is still being prepared. Run the same command again.");
+  if (job?.status === "failed") fail(`Preparing your checkout failed (${job.command}):\n${tail(job.log)}`);
   // After a restart the history can differ from what was reviewed, and then the whole change is read again.
   const from = reviewer.head && contains(change.dir, change.head, reviewer.head) ? reviewer.head : null;
   const open = openFindings(change).filter((finding) => finding.by === slot);

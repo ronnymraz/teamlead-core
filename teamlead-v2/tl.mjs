@@ -5,13 +5,14 @@ import { Problem, read, thisThread } from "./store.mjs";
 const HELP = `Lead
   tl                          where the run stands, or how this project is set up
   tl plan <<'JSON'            propose changes, or add some to a run in progress
-  tl approve "their words"    the owner's OK to a plan, or to continue a stopped run
+  tl approve "their words"    the owner's OK to a plan
   tl go                       run on every wake: lands what passed, launches what is next
   tl retry ID "direction"     new direction for a change, or without text wake its worker
                               [--fresh] another worker   [--with "provider model effort"] another model
   tl drop ID "why"            give a change up
   tl waive ID "their words"   the owner accepts its open findings
-  tl stop "why"               stop everything until the owner continues it
+  tl stop "why"               stop everything
+  tl continue "their words"   the owner wants a stopped run to go on
   tl take RUN                 lead a run from this thread, when the owner moved here
   tl report [RUN]             what landed, what is left, how long it took
   tl config [NAME VALUE]      settings of this project   [--global]
@@ -75,7 +76,8 @@ async function main([...args]) {
     case "approve":
       return (await lead()).approve(rest.join(" "));
     case "go":
-      if (rest.length) throw new Problem("go takes no text. To record what the owner said, use approve.");
+      if (rest.length)
+        throw new Problem("go takes no text. To record what the owner said, use approve, or continue after a stop.");
       return (await lead()).go(flags);
     case "retry":
       return (await lead()).retry(first, words, flags);
@@ -85,6 +87,8 @@ async function main([...args]) {
       return (await lead()).waive(first, words);
     case "stop":
       return (await lead()).stop(rest.join(" "));
+    case "continue":
+      return (await lead()).resume(rest.join(" "));
     case "take":
       return (await lead()).take(first);
     case "report":

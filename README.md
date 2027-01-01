@@ -66,6 +66,8 @@ The default for `land` is `pr` on GitHub, `ask` when merging looks like it deplo
 
 A run lands where and how its plan said when you approved it. If `land`, `base`, `remote` or the address of that remote change later, the open run follows only after the lead shows you a new plan for it and you agree.
 
+Changes are combined and checked in a separate checkout. Before each check there, TeamLead removes all files that Git ignores and `setup` did not create. To keep a build cache from one check to the next, put it outside the checkout, for example with `CARGO_TARGET_DIR`.
+
 A project can add rules for every worker in `.teamlead/rules.md`.
 
 ## Where things are kept

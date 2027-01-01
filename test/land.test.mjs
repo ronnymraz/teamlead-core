@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -339,6 +339,47 @@ describe("landing", { concurrency: 6 }, () => {
     return { w, workers };
   }
 
+  test("a change that needs what earlier checks built does not land", async (t) => {
+    const check = "if test -e src.txt; then cp src.txt built.txt; fi\ntest -e built.txt\n";
+    const w = world(t, { files: { ".gitignore": "built.txt\n", "src.txt": "x\n", "check.sh": check } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    await a.tl("finish");
+    w.gitIn(a.dir, "rm", "-q", "src.txt");
+    w.gitIn(a.dir, "commit", "-qm", "Remove the source");
+    await pass(a); // With the file that its first check built.
+    await w.lead.tl("go");
+    assert.match(w.change("a").next, /checks pass in your checkout but fail in a fresh one/);
+  });
+
+  for (const [what, leaves, needs] of [
+    ["adds to what setup made", "echo x > tools/more", "test -e tools/more"],
+    ["changes what setup made", "echo two > tools/data", "grep -q two tools/data"],
+    ["leaves in a submodule", "echo x > lib/built.txt", "test -e lib/built.txt"],
+  ])
+    test(`what a check ${what} is gone before the next one`, async (t) => {
+      const check = `if test -e b.txt; then ${needs} || exit 1; fi\nif test -e a.txt; then ${leaves}; fi\n`;
+      const w = world(t, {
+        files: { ".gitignore": "tools/\n", "check.sh": check },
+        settings: { setup: "git submodule update --init; mkdir -p tools; echo one > tools/data" },
+      });
+      w.git("config", "--global", "protocol.file.allow", "always");
+      const library = w.secondRepository("library");
+      w.write({ ".gitignore": "built.txt\n" }, library);
+      w.gitIn(library, "add", "-A");
+      w.gitIn(library, "commit", "-qm", "Ignore what is built");
+      w.git("submodule", "add", "-q", library, "lib");
+      w.git("commit", "-qm", "Add the library");
+      const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+      await pass(a, { "a.txt": "a\n" });
+      assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+      w.gitIn(b.cwd, "submodule", "-q", "update", "--init");
+      execFileSync("sh", ["-c", leaves], { cwd: b.cwd });
+      await pass(b, { "b.txt": "b\n" });
+      await w.lead.tl("go");
+      assert.match(w.change("b").next, /checks pass on your branch but fail together with the current main/);
+    });
+
   test("a change that only passes in its own checkout is told apart from those that it was combined with", async (t) => {
     const { w, workers } = await lacking(t);
     await pass(workers.b, { "b.txt": "b\n" });
@@ -465,6 +506,32 @@ describe("landing", { concurrency: 6 }, () => {
     assert.equal(w.git("log", "--oneline", "--full-history", "main", "--", ".env"), "", "also not in its history");
     assert.equal(w.landed("a.txt"), "a");
   });
+
+  for (const [land, early] of [
+    ["local", true],
+    ["push", true],
+    ["push", false],
+  ])
+    test(`commits that the owner takes back during a check do not return with it (${land}${early ? ", after go has answered" : ""})`, async (t) => {
+      const w = world(t, { github: land === "push", files: HELD, settings: { land } });
+      const { a } = (await begin(w, [change("a")])).workers;
+      await pass(a, { "a.txt": "a\n" });
+      const before = w.git("rev-parse", "main");
+      if (land === "push") w.pushAsSomeoneElse({ "temp.txt": "x\n" });
+      else w.commitAsOwner({ "temp.txt": "x\n" });
+      hold(w);
+      const going = (early ? hurried(w.lead) : w.lead).tl("go");
+      if (early) assert.match(await going, /Checking a together/);
+      else await checking(w);
+      if (land === "push") w.gitIn(join(w.env.FAKE_GITHUB, "acme/app.git"), "update-ref", "refs/heads/main", before);
+      else w.git("reset", "-q", "--hard", before);
+      free(w);
+      assert.match(early ? await w.lead.tl("go") : await going, /FINISHED/);
+      if (land === "push") w.git("fetch", "-q");
+      const main = land === "push" ? "origin/main" : "main";
+      assert.equal(w.landed("a.txt", main), "a");
+      assert.throws(() => w.landed("temp.txt", main), "the owner had taken it back");
+    });
 
   test("checks use the version of a submodule that a change brings, and other changes are not sent back for it", async (t) => {
     const w = world(t, {

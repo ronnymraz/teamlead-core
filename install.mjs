@@ -74,9 +74,17 @@ function settingsFile(path) {
     : fail(`${path} is a link that leads nowhere. Repair or remove it first.`);
 }
 
+function parse(path, text) {
+  try {
+    return JSON.parse(text || "{}");
+  } catch (error) {
+    return fail(`${path} is not valid JSON. Correct it first. ${error.message}`);
+  }
+}
+
 /** TeamLead's hook commands as they are in a provider's settings, by event. */
 function hooksIn(path) {
-  const { hooks } = JSON.parse(read(settingsFile(path)) ?? "{}");
+  const { hooks } = parse(path, read(settingsFile(path)));
   const found = (event) => [hooks?.[event] ?? []].flat().flatMap((item) => item?.hooks ?? []);
   return Object.fromEntries(EVENTS.map((event) => [event, found(event).find(own)?.command]));
 }
@@ -88,7 +96,7 @@ function hooksIn(path) {
 function hooks(path, commands) {
   const file = settingsFile(path);
   const before = read(file);
-  const settings = JSON.parse(before ?? "{}");
+  const settings = parse(path, before);
   settings.hooks ??= {};
   for (const event of EVENTS) {
     const entries = settings.hooks[event] ?? [];
@@ -109,7 +117,7 @@ function hooks(path, commands) {
     else delete settings.hooks[event];
   }
   if (!Object.keys(settings.hooks).length) delete settings.hooks;
-  if (JSON.stringify(settings) === JSON.stringify(JSON.parse(before ?? "{}"))) return () => {};
+  if (JSON.stringify(settings) === JSON.stringify(parse(path, before))) return () => {};
   const mode = before === null ? 0o600 : fs.statSync(file).mode & 0o777;
   return () => {
     atomic(file, JSON.stringify(settings, null, 2) + "\n");

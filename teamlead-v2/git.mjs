@@ -56,7 +56,7 @@ export function exclude(repo, pattern) {
 /** Puts a checkout back to exactly one commit. Ignored files such as installed packages stay. */
 export function resetTo(dir, commit) {
   git(dir, "reset", "--hard", "--quiet", commit);
-  git(dir, "clean", "-fdq");
+  git(dir, "clean", "-ffdq"); // Twice, for a folder that is a repository of its own.
 }
 
 /**

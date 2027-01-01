@@ -488,7 +488,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     };
     const pause = async () => {
       await w.lead.tl(["stop", "lunch"]);
-      await w.lead.send(calls(await w.lead.tl(["approve", "go on"]), "t3_thread_send")[0]);
+      await w.lead.send(calls(await w.lead.tl(["continue", "go on"]), "t3_thread_send")[0]);
     };
     commit(worker, { "a.txt": "a\n" });
     await submit(await fresh("finish"), block());
@@ -542,6 +542,32 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(fs.existsSync(folder(risk)), false);
   });
+
+  for (const maker of ["T3", "TeamLead"])
+    test(`a second reviewer that asks again gets the checkout that is being prepared for it (made by ${maker})`, async (t) => {
+      const setup = "mkdir building && touch building/part && sleep 3 && mv building tool";
+      const w = world(t);
+      const repo = maker === "T3" ? w.root : w.secondRepository("site");
+      w.gitIn(repo, "config", "teamlead.setup", setup);
+      w.write({ ".git/info/exclude": "tool\n" }, repo);
+      const { a: worker } = (await begin(w, [change("a", { risk: "high", repo })])).workers;
+      commit(worker, { "a.txt": "a\n" });
+      const call = calls(await worker.tl("finish"), "delegate_task")[1];
+      w.env.TEAMLEAD_WAIT = "1";
+      await assert.rejects(worker.launch(call), /still being prepared/);
+      const reviewer = worker.children[`thread:delegated-task:${call.input.clientRequestId}`];
+      await reviewer.refuses(reviewer.first, /still being prepared/);
+      delete w.env.TEAMLEAD_WAIT;
+      const brief = await reviewer.tl(reviewer.first);
+      const dir = brief.match(/WHAT TO REVIEW\n {2}(.*?) {3}commit/)[1];
+      assert.equal(dir.startsWith(reviewer.cwd), maker === "T3");
+      assert.ok(fs.existsSync(join(dir, "tool/part")), "setup lost what it had begun");
+      const preparing = jobs(w).filter((job) => job.kind === "setup" && ![worker.dir, repo].includes(job.dir));
+      assert.deepEqual(
+        preparing.filter((job) => !job.dir.includes("/landing/")).map((job) => [job.dir, job.number]),
+        [[dir, 1]],
+      );
+    });
 
   test("agents for another repository of the project use the checkouts that T3 made for them", async (t) => {
     const w = world(t);
@@ -866,6 +892,18 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await pass(worker, { "b.txt": "b\n" });
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(w.landed("b.txt"), "b");
+  });
+
+  test("what a reviewer set back before it ended is there again when new direction comes", async (t) => {
+    const w = world(t);
+    const { a } = (await begin(w, [change("a")])).workers;
+    const before = w.gitIn(a.cwd, "rev-parse", "HEAD");
+    const submitted = commit(a, { "a.txt": "a\n" });
+    await hand(a);
+    w.gitIn(a.dir, "reset", "-q", "--hard", before); // To see how it was. Then the reviewer ends.
+    await w.lead.tl(["retry", "a", "Add a second line."]);
+    assert.match(await a.tl("finish --new-reviewer"), /Add a second line\./);
+    assert.equal(w.gitIn(a.dir, "rev-parse", "HEAD"), submitted);
   });
 
   test("direction during a review waits until it has ended, and then it is what the worker does", async (t) => {

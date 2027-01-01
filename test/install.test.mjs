@@ -180,6 +180,18 @@ describe("installing", { concurrency: 6 }, () => {
     });
   });
 
+  test("settings that are empty are filled, and ones with a mistake in them are named and left alone", (t) => {
+    const me = person(t);
+    me.write(".claude/settings.json", "");
+    me.write(".codex/hooks.json", '{"hooks": {},}');
+    const before = me.all();
+    me.refuses(/hooks\.json is not valid JSON\. Correct it first\./);
+    assert.deepEqual(me.all(), before);
+    me.write(".codex/hooks.json", "{}");
+    me.run();
+    assert.match(me.read(".claude/settings.json"), /hook\.mjs/);
+  });
+
   test("settings behind a link that leads nowhere are left alone", (t) => {
     const me = person(t);
     fs.rmSync(me.at(".claude/settings.json"));

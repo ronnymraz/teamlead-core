@@ -114,6 +114,12 @@ function destination(repo, saved) {
     hints.push(
       `Merging here looks like it deploys (${deploys}), so TeamLead opens the pull request and the owner decides when to merge. If the owner wants it merged without asking: ${tlConfig(repo, "land pr")}`,
     );
+  if (land !== "local" && !remote) {
+    const missing = remotes.length
+      ? `it is not clear which remote is meant: ${remotes.join(", ")}. Set it with: ${tlConfig(repo, "remote NAME")}`
+      : `this repository has no remote. Add one, or use: ${tlConfig(repo, "land local")}`;
+    fail(`teamlead.land is ${land}, but ${missing}`);
+  }
   if (["pr", "ask"].includes(land)) {
     if (!github) fail(`teamlead.land is ${land}, which needs a GitHub remote. Use push or local.`);
     if (tryRun("gh", ["--version"]).code)
@@ -171,7 +177,7 @@ export function detect(repo, ref = "HEAD", saved = {}) {
   const setup = [];
   const check = [];
   const hints = [];
-  const at = (dir, command) => (dir === "." ? command : `(cd '${dir}' && ${command})`);
+  const at = (dir, command) => (dir === "." ? command : `(cd ${quote(dir)} && ${command})`);
   const packages = tracked.filter((file) => basename(file) === "package.json");
   for (const file of packages) {
     const dir = dirname(file);
@@ -230,7 +236,8 @@ export function detect(repo, ref = "HEAD", saved = {}) {
   const local = fs
     .readdirSync(repo)
     .filter((name) => /^\.env(\.|$)/.test(name) || (name === ".venv" && !python))
-    .filter((name) => !all.has(name) && !prepared.includes(name));
+    .filter((name) => !all.has(name) && !prepared.includes(name))
+    .filter((name) => fs.existsSync(join(repo, name))); // It can be a link that leads nowhere.
   if (local.length && (!saved.setup || saved.setup === "none")) {
     const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -sfn" : "cp";
     const command = [prepared, `${copy} "$TEAMLEAD_MAIN/${local[0]}" .`].filter(Boolean).join(" && ");

@@ -151,7 +151,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.equal(calls(out, "task_cancel").length, 1);
     await w.lead.refuses("go", /The run is stopped/);
     await workers.a.refuses("finish", /The owner stopped this run/);
-    const more = await w.lead.tl(["approve", "go on"]);
+    const more = await w.lead.tl(["continue", "go on"]);
     assert.match(more, /LANDED {2}b/);
     await w.lead.send(calls(more, "t3_thread_send")[0]);
     await pass(workers.a, { "a.txt": "a\n" });
@@ -280,7 +280,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("config"), /check +sh check\.sh\n/);
     await w.lead.refuses("config nonsense 1", /There is no setting/);
     await w.lead.refuses("config land sideways", /must be one of/);
-    await w.lead.refuses("config land pr", /needs a GitHub remote/);
+    await w.lead.refuses("config land pr", /land is pr, but this repository has no remote/);
     assert.match(await w.lead.tl("config land"), /not set/);
     await w.lead.tl("config parallel 3");
     assert.match(await w.lead.tl("config parallel"), /^3$/);
@@ -327,7 +327,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     const [first] = launches(await w.lead.tl(["approve", "ok"]));
     await w.lead.tl(["stop", "wait"]);
     await assert.rejects(w.lead.launch(first), /stopped this run/);
-    const [next] = launches(await w.lead.tl(["approve", "go on"]));
+    const [next] = launches(await w.lead.tl(["continue", "go on"]));
     assert.ok(next, "nothing is launched");
     assert.notEqual(idOf(next), idOf(first));
   });
@@ -367,6 +367,50 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.deepEqual(calls(out, "t3_thread_send"), [], "the old worker's end wakes the old lead, not this one");
     const b = await next.launch(launches(out)[0]);
     assert.match(b.brief, /It conflicts with[\s\S]*git merge \w+/, "the new worker learns why it came back");
+  });
+
+  test("after take, a passed change of the old lead that comes back is built by the new one", async (t) => {
+    const w = world(t);
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
+    const own = /Build a yourself: node '[^']+' (start \S+ \d)/;
+    const [, start] = (await w.lead.tl(["approve", "ok"])).match(own);
+    w.lead.brief = await w.lead.tl(start);
+    commit(w.lead, { "base.txt": "from a\n" });
+    for (const reviewer of await hand(w.lead, start.replace("start", "finish").replace(/ \d$/, "")))
+      await submit(reviewer, approval());
+    w.commitAsOwner({ "base.txt": "from the owner\n" });
+    const next = w.agent("lead-two", w.root);
+    const out = await next.tl("take");
+    assert.deepEqual(calls(out), [], "no agent is called lead");
+    assert.match(await next.tl(out.match(own)[1]), /It conflicts with[\s\S]*git merge \w+/);
+  });
+
+  test("the owner's OK for a finding does not bring back a change that was dropped", async (t) => {
+    const w = world(t);
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "bad\n" });
+    await submit((await hand(a))[0], block());
+    await w.lead.tl(["drop", "a", "not needed"]);
+    await w.lead.refuses(["waive", "a", "F1 is fine"], /a is dropped/);
+    assert.equal(w.change("a").state, "dropped");
+  });
+
+  test("stop also ends what runs in the checkout of a second reviewer", async (t) => {
+    const w = world(t, { settings: { setup: 'case "$PWD" in *risk*) sleep 60 ;; esac' } });
+    const { a } = (await begin(w, [change("a", { risk: "high" })])).workers;
+    commit(a, { "a.txt": "a\n" });
+    const [, call] = calls(await a.tl("finish"), "delegate_task");
+    w.env.TEAMLEAD_WAIT = "1";
+    await assert.rejects(a.launch(call), /still being prepared/);
+    const { pid } = jobs(w).find((job) => job.status === "running");
+    await w.lead.tl(["stop", "enough"]);
+    await until("the setup ends", () => {
+      try {
+        return !process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+    });
   });
 
   test("a dropped change that is planned twice again does not continue the rejected work", async (t) => {
@@ -525,7 +569,7 @@ describe("leading a run", { concurrency: 6 }, () => {
       /open run still lands on origin\/main \(push\).*send \{"land": "\.\.\."\} with tl plan/,
     );
     await w.lead.tl(["stop", "lunch"]);
-    assert.match(await w.lead.tl(["approve", "go on"]), /LANDED {2}a/);
+    assert.match(await w.lead.tl(["continue", "go on"]), /LANDED {2}a/);
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
     assert.throws(() => w.landed("a.txt", "origin/release"), "going on is not an answer to another question");
@@ -637,7 +681,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     for (const file of ["memory/MEMORY.md", "rules.md"]) assert.ok(out.includes(join(w.root, ".teamlead", file)), file);
   });
 
-  test("continuing a stopped run answers no other question", async (t) => {
+  test("continuing a stopped run answers no other question, also when it is sent more than once", async (t) => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
@@ -647,8 +691,9 @@ describe("leading a run", { concurrency: 6 }, () => {
     const OPEN = /does not answer what still waits for their OK: a, purge\./;
     assert.match(await w.lead.tl(["stop", "lunch"]), OPEN);
     await w.lead.refuses("go", OPEN);
-    const out = await w.lead.tl(["approve", "go on"]);
-    assert.deepEqual(ids(out), []);
+    await w.lead.refuses(["approve", "go on"], /The run is stopped\. When the owner wants .* continue "their words"/);
+    const [out] = await Promise.all([1, 2].map(() => w.lead.tl(["continue", "go on"])));
+    for (const said of [out, await w.lead.tl(["continue", "go on"])]) assert.deepEqual(ids(said), []);
     assert.equal(w.github().pulls[0].state, "OPEN");
     assert.match(out, /NEEDS YOU\n- a \(Change a\), purge \(Delete old customers\) need the owner's OK/);
     const last = await w.lead.tl(["approve", "yes to both"]);

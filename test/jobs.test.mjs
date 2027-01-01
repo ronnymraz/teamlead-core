@@ -16,6 +16,7 @@ const alive = (pid) => {
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const idle = (w) => until("all jobs end", () => jobs(w).every((job) => job.status !== "running"));
+const passedCheck = ({ kind, status }) => kind === "check" && status === "passed";
 /** A job that was stopped keeps its last status until somebody asks for it, so its process decides. */
 const busy = (w) => jobs(w).filter((job) => job.status === "running" && alive(job.pid));
 /** The owner keeps installed packages in an ignored folder, and setup links it into fresh checkouts. */
@@ -113,11 +114,48 @@ describe("checks and setup", { concurrency: 6 }, () => {
     assert.equal(count(), 3);
   });
 
+  test("a change to the script that prepares checkouts is checked with what the new one makes", async (t) => {
+    const w = world(t, {
+      files: {
+        ".gitignore": "tool\n",
+        "scripts/setup.sh": "echo 1 > tool\n",
+        "check.sh": "test ! -e a.txt || grep -q 2 tool\n",
+      },
+      settings: { setup: "sh ./scripts/setup.sh" },
+    });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n", "scripts/setup.sh": "echo 2 > tool\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a file from setup that a change lets Git ignore is there when it lands", async (t) => {
+    const w = world(t, {
+      settings: { setup: "touch tool" },
+      files: { "check.sh": "test ! -e a.txt || test -e tool\n" },
+    });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n", ".gitignore": "tool\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("what setup installs while nobody waits for it is there for the checks", async (t) => {
+    // The background looks for one second and then again two seconds later.
+    const settings = { setup: "sleep 2; touch tool", check: "test -e tool" };
+    const w = world(t, { files: { ".gitignore": "tool\n" }, settings });
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    await until("the base branch is checked", () => jobs(w).some(passedCheck));
+    assert.deepEqual(
+      jobs(w).map((job) => job.number),
+      [1, 1],
+      "something ran twice",
+    );
+  });
+
   test("work starts while Git is still making the landing checkout", async (t) => {
     const w = world(t, { settings: { setup: "true" } });
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
     const landing = join(w.env.TEAMLEAD_CACHE, "landing");
-    await until("the base branch is checked", () => jobs(w).some((job) => job.queued && job.status === "passed"));
+    await until("the base branch is checked", () => jobs(w).some(passedCheck));
     await until("the landing checkout is free", () => fs.readdirSync(landing).length === 1);
     w.git("config", "teamlead.check", "true"); // Nothing is known about this one yet.
     w.write({ ".git": "gitdir: /not/there/yet\n" }, join(landing, fs.readdirSync(landing)[0]));
@@ -333,7 +371,7 @@ describe("checks and setup", { concurrency: 6 }, () => {
       await checking(w);
       await w.lead.tl(["config", name, after]);
       await w.lead.tl("plan", plan);
-      await until("the base branch passes", () => jobs(w).some((job) => job.queued && job.status === "passed"));
+      await until("the base branch passes", () => jobs(w).some(passedCheck));
       await wait(3000); // Longer than the background waits between two looks.
       assert.deepEqual(busy(w), []);
       assert.ok(Math.max(...jobs(w).map((job) => job.number)) < 3, "two checks kept stopping each other");

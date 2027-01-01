@@ -86,6 +86,9 @@ describe("project settings", { concurrency: 6 }, () => {
     w.write({ ".env": "KEY=1\n" });
     assert.match(detect(w.root).hints.join(), /fresh checkouts lack them: \.env\. .*cp "\$TEAMLEAD_MAIN\/\.env"/);
     assert.deepEqual(detect(w.root, "HEAD", { setup: "./prepare.sh" }).hints, [], "whoever wrote that knows better");
+    fs.rmSync(join(w.root, ".env"));
+    fs.symlinkSync("/nothing/here", join(w.root, ".env"));
+    assert.deepEqual(detect(w.root).hints, [], "there is nothing to bring along");
   });
 
   test("a project's own script for new worktrees is pointed out", (t) => {
@@ -110,6 +113,18 @@ describe("project settings", { concurrency: 6 }, () => {
     assert.equal(settings(deploys.root).land, "pr");
   });
   const pick = ({ remote, base, land }) => ({ remote, base, land });
+
+  test("a push that could not go anywhere is refused before anything is planned", async (t) => {
+    const w = world(t);
+    await w.lead.refuses(["config", "land", "push"], /this repository has no remote\. Add one, or use: .*land local/);
+    const plan = { goal: "Improve the app", land: "push", changes: [change("a")] };
+    for (const name of ["mine", "theirs"]) w.git("remote", "add", name, join(w.dir, `${name}.git`));
+    await w.lead.refuses("plan", /not clear which remote is meant: mine, theirs\. Set it with: .*remote NAME/, plan);
+    w.git("init", "-q", "--bare", join(w.dir, "mine.git"));
+    w.git("push", "-q", "mine", "main");
+    await w.lead.tl(["config", "remote", "mine"]);
+    assert.match(await w.lead.tl("plan", plan), /pushes to mine\/main/);
+  });
 
   test("agents are read from short text, and makers are told apart across providers", () => {
     const [codex, grok] = parseAgents("codex gpt-6.3-astra high, cursor grok-4.7 reasoning_effort=high fastMode=true");

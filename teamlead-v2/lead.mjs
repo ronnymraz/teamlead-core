@@ -58,15 +58,18 @@ const since = (at) => (at ? Date.now() - Date.parse(at) : Infinity);
 /** Whether this thread may still start and change things in a run. Work of several minutes ends before this is asked. */
 const leads = (run) => run.phase === "active" && run.lead === thisThread();
 const APPROVE = () => text.tl('approve "their words"');
+const CONTINUE = () => text.tl('continue "their words"');
 const STOPPED = (run) => {
   const open = unapproved(run).map((change) => change.id);
   const rest = open.length ? `\nThat does not answer what still waits for their OK: ${open.join(", ")}.` : "";
-  return `The run is stopped. When the owner wants it to continue: ${APPROVE()}${rest}`;
+  return `The run is stopped. When the owner wants it to continue: ${CONTINUE()}${rest}`;
 };
 /** What moves a run on. Ending one in which everything landed or was dropped needs no OK. */
 const onward = (run) => {
   if (run.phase === "active" || finished(run)) return text.tl("go");
-  return `${run.phase === "draft" ? "show the owner the plan, then" : "when the owner wants it to continue,"} ${APPROVE()}`;
+  return run.phase === "draft"
+    ? `show the owner the plan, then ${APPROVE()}`
+    : `when the owner wants it to continue, ${CONTINUE()}`;
 };
 /** Names the changes that wait for the owner, and says why. */
 const questions = (run, changes) => {
@@ -296,14 +299,26 @@ function accept(run, words) {
   if (run.phase === "draft") run.phase = "active";
 }
 
+/** What the owner said, as the lead has to quote it. */
+const said = (words) => words?.trim() || fail("Quote what the owner said. Do this only after they said it.");
+
 export async function approve(words) {
-  if (!words?.trim()) fail("Quote what the owner said. Approve only after they said it.");
+  const quoted = said(words);
   const root = project();
-  const run = current(root);
-  await update(root, run.id, (fresh) => {
-    if (fresh.phase !== "stopped") return accept(fresh, words.trim());
-    // This only ends the stop. What waits for the owner's OK is another question, and go asks it again.
-    fresh.approvals.push({ at: now(), words: words.trim(), phase: fresh.phase });
+  await update(root, current(root).id, (run) => {
+    if (run.phase === "stopped") fail(STOPPED(run));
+    accept(run, quoted);
+  });
+  return go();
+}
+
+/** Ends a stop and nothing else, also when it is sent twice. What waits for the owner's OK is another question. */
+export async function resume(words) {
+  const quoted = said(words);
+  const root = project();
+  await update(root, current(root).id, (fresh) => {
+    if (fresh.phase !== "stopped") return;
+    fresh.approvals.push({ at: now(), words: quoted, phase: fresh.phase });
     fresh.phase = "active";
     for (const change of fresh.changes.filter(inProgress)) {
       // Stopping ended everyone. T3 answers a request id it knows with the agent that ended, so each gets a new one.
@@ -454,18 +469,21 @@ async function launch(root, id, out, attempt) {
     if (!leads(fresh)) return;
     for (const change of fresh.changes) change.held = held[change.id];
     for (const change of fresh.changes.filter((entry) => entry.state === "launched" && !entry.thread)) {
-      if (change.build === "lead")
-        out.notes.push(`Build ${change.id} yourself: ${text.tlFor(fresh, change, "start", ` ${change.attempt}`)}`);
-      else {
-        out.calls.push(text.launchWorker(fresh, change));
-        if (change.offeredAt)
-          out.notes.push(
-            `${change.id} was launched ${age(change.offeredAt)} and no worker has started. Its call is repeated in case it was never made. T3 starts it only once, so if T3 says that its task ended, launch another: ${text.tl(`retry ${change.id}`)}`,
-          );
-      }
-      change.offeredAt ??= now();
+      if (change.offeredAt && change.build !== "lead")
+        out.notes.push(
+          `${change.id} was launched ${age(change.offeredAt)} and no worker has started. Its call is repeated in case it was never made. T3 starts it only once, so if T3 says that its task ended, launch another: ${text.tl(`retry ${change.id}`)}`,
+        );
+      offer(out, fresh, change);
     }
   });
+}
+
+/** Puts into out what starts the worker of a change. */
+function offer(out, run, change) {
+  if (change.build === "lead")
+    out.notes.push(`Build ${change.id} yourself: ${text.tlFor(run, change, "start", ` ${change.attempt}`)}`);
+  else out.calls.push(text.launchWorker(run, change));
+  change.offeredAt ??= now();
 }
 
 /** Hands over the messages for workers whose change came back or got new direction. */
@@ -478,8 +496,7 @@ const deliver = (root, id, out) =>
       if (!message.text || change.thread === run.lead) continue;
       if (!text.reachable(change.thread)) {
         restart(change);
-        change.offeredAt = now();
-        out.calls.push(text.launchWorker(run, change));
+        offer(out, run, change);
         continue;
       }
       out.calls.push(text.messageWorker(run, change));
@@ -504,7 +521,7 @@ function restart(change, redirected = false) {
   Object.assign(change, { attempt: change.attempt + 1, thread: null, host: null, dir: null, branch: null });
   Object.assign(change, { message: null, offeredAt: null });
   // Reviewers belong to the old worker's thread, so their answers would wake the wrong agent.
-  for (const reviewer of change.reviewers) Object.assign(reviewer, { thread: null, startedAt: null, dir: null });
+  for (const reviewer of change.reviewers) Object.assign(reviewer, { thread: null, startedAt: null });
   if (change.judge) Object.assign(change.judge, { thread: null, startedAt: null });
   to(change, "launched");
 }
@@ -574,7 +591,7 @@ export async function drop(name, why) {
     const change = get(next, name);
     if (change.state === "landed") fail(`${name} has already landed.`);
     if (inProgress(change) && change.thread && change.thread !== next.lead) calls.push(text.cancelWorker(change));
-    if (change.dir) await stopJobs(change.dir);
+    await stopWork(change);
     change.why = why?.trim() || null;
     to(change, "dropped");
     for (const other of next.changes.filter((entry) => entry.state === "planned" && entry.after.includes(name))) {
@@ -608,6 +625,7 @@ export async function waive(name, words) {
     if (next.phase === "stopped") fail(STOPPED(next));
     const change = get(next, name);
     const open = openFindings(change);
+    if (INACTIVE.includes(change.state)) fail(`${name} is ${change.label.toLowerCase()}.`);
     if (!open.length || !change.head) fail(`${name} has no reviewed version with open findings.`);
     if (!reviewed(change))
       fail(
@@ -618,6 +636,11 @@ export async function waive(name, words) {
     to(change, "passed", "waived");
   });
   return go();
+}
+
+/** Ends what runs in the checkouts of a change. */
+async function stopWork(change) {
+  for (const { dir } of [change, ...change.reviewers]) if (dir) await stopJobs(dir);
 }
 
 /** What the owner has to know when a command that lands things could not be held back any more. */
@@ -637,7 +660,7 @@ export async function stop(why) {
       if (inProgress(change) && change.thread && change.thread !== next.lead) calls.push(text.cancelWorker(change));
     return next;
   });
-  for (const change of run.changes) if (change.dir) await stopJobs(change.dir);
+  for (const change of run.changes) await stopWork(change);
   const late = [];
   for (const repo of repos(run)) {
     await stopJobs(landingFolder(repo));

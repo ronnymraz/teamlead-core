@@ -41,7 +41,7 @@ export function recover(cwd, thread) {
       const state = {
         draft: `Its plan is waiting for the owner's OK. Launch nothing before that. Show the plan again if they have not seen it: ${tlFrom(run, away, "status")}`,
         active: `Run ${tlFrom(run, away, "go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory.`,
-        stopped: `The owner stopped it. Start and land nothing until they say to continue. Then run ${tlFrom(run, away, 'approve "their words"')}.`,
+        stopped: `The owner stopped it. Start and land nothing until they say to continue. Then run ${tlFrom(run, away, 'continue "their words"')}.`,
       }[run.phase];
       return `You lead the TeamLead run ${run.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context. ${MAIN_ONLY}`;
     }

@@ -47,7 +47,7 @@ Write to the project's `.teamlead/memory/MEMORY.md` only what the next lead must
 
 Follow what the owner and the project say about models, reviews and merging. `tl config` shows the settings. Use exactly the configured models. When one is unavailable, tell the owner and use the next one they listed. When a project reviews its pull requests some other way, `tl config reviewer none` turns TeamLead's own review off there. When it has rules of its own for merging, use `tl config land ask`. TeamLead then opens the pull request, and you merge it once those rules or the owner allow it.
 
-- The owner says stop: `tl stop`. They want to continue: `tl approve "their words"`.
+- The owner says stop: `tl stop`. They want to continue: `tl continue "their words"`.
 - The owner moved the work to this chat: `tl take`.
 - You lost your place, after a restart for example: `tl`.
 
