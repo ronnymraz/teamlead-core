@@ -37,6 +37,7 @@ async function landAll(at) {
   // Each pass lands a batch, sends a change back or starts over on a newer base. The limit only stops a runaway loop.
   for (let pass = 0; pass < 20; pass++) {
     const run = loadRun(root, id);
+    if (run.phase !== "active") return;
     const base = fetchBase(repo, config);
     const landing = openLanding(run, repo);
     if (landing && (await conclude(at, run, base, landing))) continue;
@@ -63,6 +64,7 @@ async function landAll(at) {
         (fresh) => void (fresh.flaky ??= []).push({ change: names(batch.members), log: result.failedLog }),
       );
 
+    if (!wanted(at, batch)) continue;
     const saved = await note(at, batch);
     if (contains(repo, base, batch.final)) continue; // Someone already merged it.
     if (config.land === "local" || config.land === "push") {
@@ -80,6 +82,13 @@ async function landAll(at) {
     if (!(await publish(at, saved, batch))) return;
   }
   out.decisions.push(`${config.base} keeps moving while changes land in ${repo}. Run this again when it is quieter.`);
+}
+
+/** Whether a batch may still land. Its checks take minutes, and the lead can stop, drop or redirect in that time. */
+function wanted({ root, id }, { members }) {
+  const run = loadRun(root, id);
+  const unchanged = ({ id, head }) => get(run, id).state === "passed" && get(run, id).head === head;
+  return run.phase === "active" && members.every(unchanged);
 }
 
 /** Ends a landing that was merged, closed or given up. Returns false while it is still going on. */
@@ -457,7 +466,7 @@ async function publish(at, landing, batch) {
         `GitHub does not allow merging ${landing.pr} yet, usually because it requires an approving review.`,
       );
     // Merge only onto the base that was checked. If it moved in the last seconds, look again first.
-    if (!contains(repo, batch.final, fetchBase(repo, config))) return true;
+    if (!contains(repo, batch.final, fetchBase(repo, config)) || !wanted(at, batch)) return true;
     const merged = gh([
       "pr",
       "merge",

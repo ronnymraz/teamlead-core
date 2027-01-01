@@ -77,6 +77,34 @@ describe("hunt landing", { concurrency: 4 }, () => {
     assert.equal(w.landed("a.txt"), "a");
   });
 
+  test("a change that is dropped while go checks it does not land", async (t) => {
+    const w = world(t, { files: HELD });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await pass(workers.b, { "b.txt": "b\n" });
+    hold(w);
+    const going = w.lead.try("go");
+    await checking(w);
+    assert.match(await w.lead.tl(["drop", "a", "the owner does not want it"]), /Dropped a/);
+    free(w);
+    await going;
+    assert.throws(() => w.landed("a.txt"), "a was dropped before it landed");
+  });
+
+  test("nothing lands after stop, even when go was checking", async (t) => {
+    const w = world(t, { files: HELD });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await pass(workers.b, { "b.txt": "b\n" });
+    hold(w);
+    const going = w.lead.try("go");
+    await checking(w);
+    assert.match(await w.lead.tl(["stop", "wait"]), /Nothing starts or lands/);
+    free(w);
+    await going;
+    assert.throws(() => w.landed("a.txt"), "the run was stopped");
+  });
+
   test("a conflict that only GitHub sees is solved by the merge that was already checked", async (t) => {
     const w = world(t, { github: true, settings: { land: "ask" }, files: { ".gitattributes": "NOTES.md merge=union\n", "NOTES.md": "# Notes\n" } });
     const { workers } = await begin(w, [change("a")]);
