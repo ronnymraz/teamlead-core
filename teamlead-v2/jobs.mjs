@@ -1,0 +1,215 @@
+// Runs setup and check commands in a detached process. An agent's tool timeout can end the command that
+// is waiting, never the job, and running the same command again picks the job up where it is.
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { cleanEnv, git, treeOf } from "./git.mjs";
+import { alive, atomic, CACHE, entries, fail, hash, locked, now, read, sleep } from "./store.mjs";
+
+const jobs = join(CACHE, "jobs");
+const queue = join(CACHE, "queue");
+const file = (key) => join(jobs, key + ".json");
+const load = (key) => JSON.parse(read(file(key)) ?? "null");
+const save = (job) => atomic(file(job.key), JSON.stringify(job, null, 1) + "\n");
+// One command waits this long in total. Several jobs in a row share it, so a command always answers in time.
+const deadline = Date.now() + Number(process.env.TEAMLEAD_WAIT || 90) * 1000;
+const running = (job) => job?.status === "running" && alive(job.pid, Date.parse(job.at));
+
+/**
+ * Checks one exact tree once. A pass is shared by everyone who needs that tree: worker, reviewer and landing.
+ * A failure is reported to one caller and then runs again when asked for again.
+ */
+export const checkTree = (dir, commit, settings, main, options) => {
+  const tree = treeOf(dir, commit);
+  const key = hash(["check", tree, settings.check].join("\0")).slice(0, 32);
+  return run(
+    { key, dir, command: settings.check, main, queued: true, slots: settings.slots, minutes: settings.minutes },
+    options,
+  );
+};
+
+/** What is already known about a tree, without running anything: passed, failed, running or null. */
+export function knownCheck(dir, commit, settings) {
+  const job = load(hash(["check", treeOf(dir, commit), settings.check].join("\0")).slice(0, 32));
+  return job?.status === "running" && !running(job) ? null : job;
+}
+
+/** Installs what a checkout needs, and again only when its manifests change. Returns null when nothing is needed. */
+export async function prepare(dir, settings, main) {
+  if (!settings.setup) return null;
+  const manifests = git(dir, "ls-files", "-s")
+    .split("\n")
+    .filter((line) => MANIFEST.test(basename(line)));
+  const key = hash(["setup", dir, settings.setup, ...manifests].join("\0")).slice(0, 32);
+  // Kept in the worktree's own Git folder, so it disappears with the worktree.
+  const marker = join(git(dir, "rev-parse", "--absolute-git-dir"), "teamlead-setup");
+  if (read(marker) === key) return null;
+  const job = await run({ key, dir, command: settings.setup, main, minutes: settings.minutes, always: true });
+  if (job.status === "passed") atomic(marker, key);
+  return job;
+}
+const MANIFEST =
+  /^(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements.*\.txt|pyproject\.toml|uv\.lock|poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock)$/;
+
+/** Starts or joins a job and waits for a while. The returned status is passed, failed or running. */
+async function run(job, { retry } = {}) {
+  await locked(join(jobs, ".lock"), () => {
+    const seen = load(job.key);
+    const again = retry ? seen?.failures < retry : seen?.reported;
+    if (running(seen)) return;
+    if (seen?.status === "passed" && !(job.always && seen.reported)) return;
+    if (seen?.status === "failed" && !again) return;
+    start(job, seen);
+  });
+  for (let announced = false; ; await sleep(200)) {
+    let current = load(job.key);
+    if (current.status === "running" && !running(current))
+      current = await locked(join(jobs, ".lock"), () => stopped(job.key));
+    if (current.status !== "running") {
+      if (!current.reported) save({ ...current, reported: true });
+      return current;
+    }
+    if (Date.now() >= deadline) return current;
+    if (!announced) {
+      const usual = current.usual ? `, usually about ${duration(current.usual)}` : "";
+      console.log(
+        `Running: ${current.command}${usual}. If this is cut off, run the same command again; the job keeps going.`,
+      );
+      announced = true;
+    }
+  }
+}
+
+/** Records a job whose process is gone. Looks again under the lock, because it may have finished a moment ago. */
+function stopped(key) {
+  const job = load(key);
+  if (job.status !== "running" || running(job)) return job;
+  Object.assign(job, { status: "failed", exit: null, failures: job.failures + 1 });
+  fs.appendFileSync(job.log, "\nTeamLead: this process was stopped before it finished.\n");
+  save(job);
+  return job;
+}
+
+function start(job, seen) {
+  const number = (seen?.failures ?? 0) + 1;
+  const log = join(jobs, `${job.key}.${number}.log`);
+  const usual = JSON.parse(read(join(jobs, "durations.json")) ?? "{}")[hash(job.command).slice(0, 16)];
+  const next = {
+    ...job,
+    status: "running",
+    at: now(),
+    log,
+    usual,
+    failures: seen?.failures ?? 0,
+    failedLog: seen?.log,
+  };
+  atomic(log, `$ ${job.command}\n`);
+  const output = fs.openSync(log, "a");
+  const child = spawn(process.execPath, [fileURLToPath(new URL("tl.mjs", import.meta.url)), "run-job", job.key], {
+    detached: true,
+    stdio: ["ignore", output, output],
+    cwd: job.dir,
+    env: cleanEnv({ CI: process.env.CI ?? "1", TEAMLEAD_MAIN: job.main }),
+  });
+  fs.closeSync(output);
+  child.unref();
+  save({ ...next, pid: child.pid });
+}
+
+/** The detached process itself. */
+export async function runJob(key) {
+  // The parent records this process before it releases the lock.
+  const job = await locked(join(jobs, ".lock"), () => load(key));
+  if (job?.pid !== process.pid) fail("This is an internal command.");
+  const release = job.queued ? await slot(job.slots) : () => {};
+  const started = Date.now();
+  const log = fs.openSync(job.log, "a");
+  const env = { ...process.env };
+  delete env.T3CODE_THREAD_ID; // A project's tests must not act as this agent.
+  const child = spawn("sh", ["-c", job.command], { cwd: job.dir, env, detached: true, stdio: ["ignore", log, log] });
+  const stop = () => {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // It already ended.
+    }
+  };
+  process.on("SIGTERM", () => {
+    stop();
+    process.exit(143);
+  });
+  let late = false;
+  const timer = setTimeout(() => ((late = true), stop()), job.minutes * 60_000);
+  const exit = await new Promise((done) => {
+    child.on("error", () => done(127));
+    child.on("exit", (code, signal) => done(code ?? signal));
+  });
+  clearTimeout(timer);
+  stop(); // Servers and watchers the command left behind.
+  release();
+  if (late) fs.appendFileSync(job.log, `\nTeamLead: stopped after ${job.minutes} minutes.\n`);
+  const seconds = Math.round((Date.now() - started) / 1000);
+  const passed = exit === 0;
+  await locked(join(jobs, ".lock"), () => {
+    save({
+      ...job,
+      status: passed ? "passed" : "failed",
+      exit,
+      seconds,
+      failures: job.failures + (passed ? 0 : 1),
+      flaky: passed && job.failures > 0,
+      reported: false,
+    });
+    if (!passed) return;
+    const durations = join(jobs, "durations.json");
+    atomic(
+      durations,
+      JSON.stringify({ ...JSON.parse(read(durations) ?? "{}"), [hash(job.command).slice(0, 16)]: seconds }),
+    );
+  });
+  prune();
+}
+
+/** Ends the jobs that run in a folder. */
+export async function stopJobs(dir) {
+  for (const name of entries(jobs)) {
+    if (!/^[0-9a-f]{32}\.json$/.test(name)) continue;
+    const job = JSON.parse(read(join(jobs, name)) ?? "null");
+    if (job?.dir !== dir || !running(job)) continue;
+    process.kill(job.pid, "SIGTERM");
+    for (let tries = 0; running(job) && tries < 100; tries++) await sleep(50);
+  }
+}
+
+/** Waits for a place in the machine-wide queue, first come first served. */
+async function slot(slots) {
+  fs.mkdirSync(queue, { recursive: true, mode: 0o700 });
+  const ticket = `${Date.now()}-${process.pid}`;
+  atomic(join(queue, ticket), "");
+  for (;;) {
+    const ahead = fs.readdirSync(queue).filter((name) => {
+      const [since, pid] = name.split("-").map(Number);
+      if (!pid || name.includes(".")) return false;
+      if (alive(pid, since)) return name < ticket;
+      fs.rmSync(join(queue, name), { force: true });
+      return false;
+    });
+    if (ahead.length < slots) return () => fs.rmSync(join(queue, ticket), { force: true });
+    await sleep(300);
+  }
+}
+
+function prune() {
+  for (const name of fs.readdirSync(jobs)) {
+    const path = join(jobs, name);
+    const stat = fs.statSync(path, { throwIfNoEntry: false });
+    if (stat?.isFile() && Date.now() - stat.mtimeMs > 14 * 86_400_000) fs.rmSync(path, { force: true });
+  }
+}
+
+export const duration = (seconds) => (seconds < 90 ? `${seconds} s` : `${Math.round(seconds / 60)} min`);
+
+/** The end of a log, where test runners print what failed. */
+export const tail = (path, lines = 40) =>
+  (read(path) ?? "").trimEnd().split("\n").slice(-lines).join("\n").slice(-4000);

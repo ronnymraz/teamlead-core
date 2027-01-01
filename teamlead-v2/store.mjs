@@ -1,0 +1,190 @@
+// State on disk: one JSON file per run under <main checkout>/.teamlead/runs.
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { homedir, hostname, uptime } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { describe } from "./status.mjs";
+
+export const VERSION = 3;
+export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
+
+/** An expected failure. The CLI prints its message without a stack and exits 1. */
+export class Problem extends Error {}
+export function fail(message) {
+  throw new Problem(message);
+}
+export const hash = (text) => createHash("sha256").update(text).digest("hex");
+export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+export const now = () => new Date().toISOString();
+
+export function read(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export function atomic(file, text) {
+  fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}`;
+  try {
+    fs.writeFileSync(temp, text, { flag: "wx", mode: 0o600, flush: true });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+/** Whether a process recorded at a given time still runs. Process ids restart when the machine does. */
+export function alive(pid, since) {
+  if (since < Date.now() - uptime() * 1000 - 5000) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+/** Runs fn while holding a lock directory. Waits for other holders and clears dead ones. */
+export async function locked(lock, fn, { wait = 30_000, busy } = {}) {
+  fs.mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+  const marker = [process.pid, Date.now(), hostname(), randomUUID()].join("@");
+  const pending = fs.mkdtempSync(lock + "-");
+  try {
+    fs.writeFileSync(join(pending, marker), "");
+    for (const end = Date.now() + wait; !take(pending, lock);) {
+      if (Date.now() >= end) fail(busy ?? `Another TeamLead command holds ${lock}. Run this again.`);
+      await sleep(20 + Math.random() * 40);
+    }
+  } finally {
+    fs.rmSync(pending, { recursive: true, force: true });
+  }
+  try {
+    return await fn();
+  } finally {
+    fs.rmSync(join(lock, marker), { force: true });
+    try {
+      fs.rmdirSync(lock);
+    } catch {
+      // A waiting process already replaced the empty directory with its own.
+    }
+  }
+}
+
+// A directory can only be renamed over an empty one, so exactly one waiting process wins.
+// A dead holder is cleared by removing its own marker, never a directory another process may have just taken.
+function take(pending, lock) {
+  for (const holder of entries(lock)) {
+    const [pid, since, host] = holder.split("@");
+    if (host !== hostname() || alive(Number(pid), Number(since))) return false;
+    fs.rmSync(join(lock, holder), { force: true });
+  }
+  try {
+    fs.renameSync(pending, lock);
+    return true;
+  } catch (error) {
+    if (["ENOTEMPTY", "EEXIST", "ENOENT"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+/** The names in a folder, or none when it does not exist. */
+export function entries(dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/**
+ * The main checkout of the repository that contains cwd, or null outside one.
+ * Reads Git's own pointer files, so hooks never run Git in an unknown folder.
+ */
+export function mainCheckout(cwd) {
+  for (let dir = fs.realpathSync(cwd); ; dir = dirname(dir)) {
+    const pointer = join(dir, ".git");
+    const stat = fs.statSync(pointer, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) return dir;
+    if (stat?.isFile()) {
+      const gitDir = resolve(
+        dir,
+        read(pointer)
+          .replace(/^gitdir:\s*/, "")
+          .trim(),
+      );
+      const common = read(join(gitDir, "commondir"));
+      if (common === null) return dir; // A submodule keeps its own state.
+      const shared = resolve(gitDir, common.trim());
+      return basename(shared) === ".git" ? dirname(shared) : null;
+    }
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+const RUN_ID = /^[a-z0-9][a-z0-9-]{0,60}$/;
+const MAX_BYTES = 900_000; // The dashboard reads at most 1 MiB per file.
+
+export function runsFolder(root) {
+  for (const part of [".teamlead", ".teamlead/runs"])
+    if (fs.lstatSync(join(root, part), { throwIfNoEntry: false })?.isSymbolicLink())
+      fail(`${join(root, part)} is a symbolic link. TeamLead only writes inside the project.`);
+  return join(root, ".teamlead", "runs");
+}
+
+/** One row per run, newest first. */
+export const listRuns = (root) => JSON.parse(read(join(runsFolder(root), "index.json")) ?? "[]");
+
+export function loadRun(root, id) {
+  if (!RUN_ID.test(id)) fail(`"${id}" is not a run name.`);
+  const text = read(join(runsFolder(root), id + ".json"));
+  if (text === null) fail(`There is no run "${id}" in ${root}.`);
+  const run = JSON.parse(text);
+  if (run.version !== VERSION)
+    fail(`Run ${id} has state version ${run.version}. This TeamLead reads version ${VERSION}.`);
+  return run;
+}
+
+export const openRuns = (root) =>
+  listRuns(root)
+    .filter((row) => row.phase !== "done")
+    .map((row) => loadRun(root, row.id));
+
+/** Loads a run, lets edit change it and saves it, all under the project's lock. */
+export const update = (root, id, edit) =>
+  locked(join(runsFolder(root), ".lock"), async () => {
+    const run = loadRun(root, id);
+    const result = await edit(run);
+    save(root, run);
+    return result;
+  });
+
+export const createRun = (root, run) =>
+  locked(join(runsFolder(root), ".lock"), () => {
+    if (read(join(runsFolder(root), run.id + ".json"))) fail(`Run ${run.id} already exists.`);
+    save(root, run);
+  });
+
+function save(root, run) {
+  const dir = runsFolder(root);
+  run.updatedAt = now();
+  describe(run);
+  const text = JSON.stringify(run, null, 1) + "\n";
+  if (Buffer.byteLength(text) > MAX_BYTES)
+    fail(`Run ${run.id} is too large to save. Put the remaining changes in a new run.`);
+  if (!fs.existsSync(join(dir, ".gitignore"))) atomic(join(dir, ".gitignore"), "*\n");
+  atomic(join(dir, run.id + ".json"), text);
+  const { id, goal, lead, phase, createdAt, updatedAt } = run;
+  const rows = listRuns(root).filter((row) => row.id !== id);
+  rows.push({ id, goal, lead, phase, createdAt, updatedAt });
+  rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  atomic(join(dir, "index.json"), JSON.stringify(rows, null, 1) + "\n");
+  // Chats in this project only check for a TeamLead role while this file exists.
+  const open = rows.filter((row) => row.phase !== "done").map((row) => row.id);
+  if (open.length) atomic(join(dir, "active"), open.join("\n") + "\n");
+  else fs.rmSync(join(dir, "active"), { force: true });
+}

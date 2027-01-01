@@ -1,0 +1,214 @@
+// Settings come from `git config teamlead.*`: a global value applies everywhere, a local one overrides it.
+// Setup and check commands are detected from the project's manifests until they are set.
+import fs from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { githubRepo, tryGit, tryRun } from "./git.mjs";
+import { fail } from "./store.mjs";
+
+export const SETTINGS = {
+  builder: "agents that build, in order of preference: provider model effort, comma separated",
+  reviewer: "agents that review, same form, or none when the project reviews the pull request itself",
+  judge: "agents that judge blocking findings, same form, or none to fix every finding",
+  check: "command that must pass before review and before landing, or none",
+  setup: "command that prepares a fresh checkout, or none",
+  land: "pr (open and merge), ask (open, you merge), push (push to the base branch) or local",
+  remote: "Git remote that changes land on",
+  base: "branch that changes land on",
+  approve: "plan (you approve each plan) or auto",
+  parallel: "how many changes may be in progress at once",
+  slots: "how many checks may run at once on this machine",
+  minutes: "when to stop a check that hangs",
+};
+
+/** Everything that applies to one repository. A plan can choose its own way of landing. */
+export function settings(repo, land) {
+  const saved = {};
+  for (const entry of tryGit(repo, "config", "-z", "--get-regexp", "^teamlead\\.").out.split("\0")) {
+    const [key, ...value] = entry.split("\n");
+    if (key) saved[key.slice("teamlead.".length)] = value.join("\n").trim();
+  }
+  const found = detect(repo);
+  const number = (name, fallback) => {
+    const value = Number(saved[name] ?? fallback);
+    return value > 0 ? value : fail(`teamlead.${name} must be a number above 0.`);
+  };
+  const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
+  const landing = destination(repo, land ? { ...saved, land } : saved);
+  return {
+    saved,
+    hints: [...found.hints, ...landing.hints],
+    builder: parseAgents(saved.builder),
+    reviewer: parseAgents(saved.reviewer),
+    judge: parseAgents(saved.judge),
+    check: command("check"),
+    setup: command("setup"),
+    ...landing,
+    approve: oneOf(saved.approve ?? "plan", "approve", ["plan", "auto"]),
+    parallel: number("parallel", 8),
+    slots: number("slots", 2),
+    minutes: number("minutes", 45),
+  };
+}
+
+const oneOf = (value, name, allowed) =>
+  allowed.includes(value) ? value : fail(`teamlead.${name} must be one of: ${allowed.join(", ")}.`);
+
+function destination(repo, saved) {
+  const has = (ref) => tryGit(repo, "rev-parse", "--verify", "--quiet", ref).code === 0;
+  const remotes = tryGit(repo, "remote").out.split("\n").filter(Boolean);
+  let remote = saved.remote || (remotes.includes("origin") ? "origin" : remotes.length === 1 ? remotes[0] : null);
+  if (remote && !remotes.includes(remote))
+    fail(`teamlead.remote is ${remote}, but this repository has no such remote.`);
+  const github = remote && githubRepo(repo, remote);
+  const deploys = github ? deployment(repo) : null;
+  const land = oneOf(saved.land ?? (github ? (deploys ? "ask" : "pr") : "local"), "land", [
+    "pr",
+    "ask",
+    "push",
+    "local",
+  ]);
+  const hints = [];
+  if (deploys && !saved.land)
+    hints.push(
+      `Merging here looks like it deploys (${deploys}), so TeamLead opens the pull request and the owner decides when to merge. Use "config land pr" if the owner wants it merged without asking.`,
+    );
+  if (["pr", "ask"].includes(land)) {
+    if (!github) fail(`teamlead.land is ${land}, which needs a GitHub remote. Use push or local.`);
+    if (tryRun("gh", ["--version"]).code)
+      fail('Landing by pull request needs the GitHub CLI (gh). Install it or use "config land local".');
+  }
+  if (land === "local") remote = null;
+  const pointer =
+    remote && tryGit(repo, "symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`).out.slice(remote.length + 1);
+  const prefix = remote ? `refs/remotes/${remote}/` : "refs/heads/";
+  const base =
+    saved.base ||
+    pointer ||
+    ["main", "master"].find((name) => has(prefix + name)) ||
+    tryGit(repo, "branch", "--show-current").out ||
+    fail("Cannot tell which branch changes land on. Set it with: config base BRANCH");
+  return { remote, base, land, github, hints };
+}
+
+function deployment(repo) {
+  const files = [
+    "netlify.toml",
+    "vercel.json",
+    "fly.toml",
+    "render.yaml",
+    "wrangler.toml",
+    "app.yaml",
+    "Procfile",
+    "firebase.json",
+    "amplify.yml",
+  ];
+  const tracked = tryGit(repo, "ls-files", "--", ...files, ".github/workflows")
+    .out.split("\n")
+    .filter(Boolean);
+  return tracked.find((file) => files.includes(file) || /deploy|publish|release/i.test(basename(file)));
+}
+
+const LOCKFILES = {
+  "package-lock.json": { run: "npm", install: "npm ci" },
+  "npm-shrinkwrap.json": { run: "npm", install: "npm ci" },
+  "pnpm-lock.yaml": { run: "pnpm", install: "pnpm install --frozen-lockfile" },
+  "yarn.lock": { run: "yarn", install: "yarn install --frozen-lockfile" },
+  "bun.lock": { run: "bun", install: "bun install --frozen-lockfile" },
+  "bun.lockb": { run: "bun", install: "bun install --frozen-lockfile" },
+};
+
+/** Best guess at how to install and check the project. Every result is shown in the plan before it is used. */
+export function detect(repo) {
+  const tracked = tryGit(repo, "ls-files").out.split("\n").filter(Boolean);
+  const all = new Set(tracked);
+  const setup = [];
+  const check = [];
+  const hints = [];
+  const at = (dir, command) => (dir === "." ? command : `(cd '${dir}' && ${command})`);
+  const packages = tracked.filter((file) => basename(file) === "package.json" && !file.includes("node_modules/"));
+  for (const file of packages) {
+    const dir = dirname(file);
+    const lock = Object.keys(LOCKFILES).find((name) => all.has(join(dir, name)));
+    if (!lock && dir !== ".") continue; // Part of a workspace that the root installs and checks.
+    const { run, install } = LOCKFILES[lock] ?? { run: "npm" };
+    const { scripts = {} } = JSON.parse(fs.readFileSync(join(repo, file), "utf8"));
+    const usable = (name) => scripts[name] && !/no test specified/.test(scripts[name]);
+    const chosen = ["typecheck", "type-check", "lint", "test"].filter(usable);
+    if (!usable("test") && usable("build")) chosen.push("build");
+    const others = Object.keys(scripts).filter((name) => /^(test|check)[:-]/.test(name));
+    if (!usable("test") && others.length) hints.push(`${file} also has: ${others.join(", ")}.`);
+    if (install) setup.push(at(dir, install));
+    check.push(...chosen.map((name) => at(dir, `${run} run ${name}`)));
+  }
+  const has = (name) => all.has(name);
+  if (has("uv.lock")) {
+    setup.push("uv sync --frozen");
+    check.push("uv run pytest -q");
+  } else if (has("poetry.lock")) {
+    setup.push("poetry install");
+    check.push("poetry run pytest -q");
+  } else if (tracked.some((file) => /(^|\/)(test_[^/]*|[^/]*_test)\.py$/.test(file))) {
+    const source = has("requirements.txt")
+      ? "-r requirements.txt"
+      : has("pyproject.toml") || has("setup.py")
+        ? "-e ."
+        : "";
+    setup.push(`python3 -m venv .venv && .venv/bin/pip install -q pytest ${source}`.trim());
+    check.push(".venv/bin/python -m pytest -q");
+  }
+  if (has("Cargo.toml")) check.push("cargo test");
+  if (has("go.mod")) check.push("go test ./...");
+  if (has("Package.swift")) check.push("swift test");
+  if (!check.length && has("Makefile")) {
+    const target = fs.readFileSync(join(repo, "Makefile"), "utf8").match(/^(check|test):/m)?.[1];
+    if (target) check.push(`make ${target}`);
+  }
+  const local = fs.readdirSync(repo).filter((name) => /^\.env(\.|$)|^\.venv$/.test(name) && !all.has(name));
+  if (local.length)
+    hints.push(
+      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, add it to setup, for example: cp "$TEAMLEAD_MAIN/${local[0]}" .`,
+    );
+  return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };
+}
+
+const EFFORT = {
+  codex: "reasoningEffort",
+  claudeAgent: "effort",
+  cursor: "reasoning_effort",
+  antigravity: "thought_level",
+};
+
+/** "codex gpt-6.3-astra high, cursor grok-4.7 reasoning_effort=high fastMode=true" */
+export function parseAgents(text) {
+  if (!text || text === "none") return text ? [] : null;
+  return text.split(",").map((entry) => parseAgent(entry.trim()));
+}
+
+export function parseAgent(text) {
+  const [provider, model, ...rest] = text.split(/\s+/);
+  if (!provider || !model)
+    fail(`"${text}" is not an agent. Use: provider model effort, for example "codex gpt-6.3-astra high".`);
+  const options = {};
+  for (const item of rest) {
+    const [key, value] = item.includes("=") ? item.split("=") : [EFFORT[provider] ?? "effort", item];
+    options[key] = value === "true" ? true : value === "false" ? false : value;
+  }
+  return { provider, model, options };
+}
+
+const FAMILIES = [
+  ["anthropic", /claude|opus|sonnet|haiku|fable/i],
+  ["openai", /gpt|codex|^o\d/i],
+  ["google", /gemini/i],
+  ["xai", /grok/i],
+];
+/** Who made the model. One provider can offer models from several makers. */
+export const family = (agent) => FAMILIES.find(([, pattern]) => pattern.test(agent.model))?.[0] ?? agent.provider;
+
+/** "gpt-6.3-astra high" */
+export function agentName(agent) {
+  const effort = Object.entries(agent.options).find(([key]) => /effort|thought/i.test(key))?.[1];
+  return `${agent.model} ${effort ?? "(default effort)"}`;
+}
+
+export const delegateTarget = ({ provider, model, options }) => ({ providerInstanceId: provider, model, options });

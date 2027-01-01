@@ -1,0 +1,297 @@
+// A throwaway project with real Git repositories, real TeamLead commands and stand-ins for T3 and GitHub.
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+export const TL = fileURLToPath(new URL("../teamlead-v2/tl.mjs", import.meta.url));
+const here = fileURLToPath(new URL(".", import.meta.url));
+const AGENTS = {
+  builder: "codex gpt-6.3-astra high",
+  reviewer: "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high",
+  judge: "antigravity gemini-4-neon high, cursor grok-4.7 high",
+};
+
+export class World {
+  constructor({ files = {}, github = false, settings = {} } = {}) {
+    this.dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "teamlead-test-")));
+    this.root = join(this.dir, "app");
+    this.home = join(this.dir, "home");
+    this.threads = 0;
+    fs.mkdirSync(this.root);
+    fs.mkdirSync(this.home);
+    this.env = {
+      PATH: `${join(here, "bin")}:${process.env.PATH}`,
+      HOME: this.home,
+      TEAMLEAD_CACHE: join(this.dir, "cache"),
+      TEAMLEAD_WAIT: "30",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_SSH_COMMAND: join(here, "bin", "ssh"),
+      FAKE_GITHUB: join(this.dir, "github"),
+      TMPDIR: this.dir,
+    };
+    fs.writeFileSync(
+      join(this.home, ".gitconfig"),
+      "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n",
+    );
+    this.git("init", "-q", "-b", "main");
+    this.write({
+      "package.json": '{"name":"app"}\n',
+      "check.sh": "test ! -e broken\n",
+      "base.txt": "one\ntwo\nthree\nfour\nfive\n",
+      ...files,
+    });
+    this.git("add", "-A");
+    this.git("commit", "-qm", "Start");
+    if (github) {
+      const bare = join(this.env.FAKE_GITHUB, "acme", "app.git");
+      fs.mkdirSync(join(this.env.FAKE_GITHUB, "acme"), { recursive: true });
+      this.git("clone", "-q", "--bare", this.root, bare);
+      this.git("remote", "add", "origin", "git@github.com:acme/app.git");
+      this.git("fetch", "-q", "origin");
+      this.git("branch", "-q", "--set-upstream-to=origin/main");
+    }
+    for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
+      this.git("config", `teamlead.${name}`, value);
+    this.lead = this.agent("lead-thread", this.root);
+  }
+  git(...args) {
+    return this.gitIn(this.root, ...args);
+  }
+  gitIn(cwd, ...args) {
+    return execFileSync("git", args, {
+      cwd,
+      env: this.env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  }
+  write(files, dir = this.root) {
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(join(dir, name, ".."), { recursive: true });
+      fs.writeFileSync(join(dir, name), text);
+    }
+  }
+  agent(thread, cwd, env) {
+    return new Agent(this, thread, cwd, env);
+  }
+  /** Commits to GitHub's main the way another person would. */
+  pushAsSomeoneElse(files, message = "Someone else") {
+    const dir = fs.mkdtempSync(join(this.dir, "other-"));
+    this.gitIn(this.dir, "clone", "-q", "git@github.com:acme/app.git", dir);
+    this.write(files, dir);
+    this.gitIn(dir, "add", "-A");
+    this.gitIn(dir, "commit", "-qm", message);
+    this.gitIn(dir, "push", "-q", "origin", "main");
+  }
+  /** What GitHub's stand-in knows, and a way to change it. */
+  github(edit) {
+    const file = join(this.env.FAKE_GITHUB, "state.json");
+    const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { pulls: [] };
+    if (edit) {
+      edit(state);
+      fs.writeFileSync(file, JSON.stringify(state));
+    }
+    return state;
+  }
+  run(id) {
+    const runs = JSON.parse(fs.readFileSync(join(this.root, ".teamlead/runs/index.json"), "utf8"));
+    return JSON.parse(fs.readFileSync(join(this.root, ".teamlead/runs", `${id ?? runs[0].id}.json`), "utf8"));
+  }
+  change(id) {
+    return this.run().changes.find((change) => change.id === id);
+  }
+  /** The file as the base branch has it after landing. */
+  landed(file, branch = "main") {
+    return this.git("show", `${branch}:${file}`);
+  }
+  close() {
+    fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+/** A world that is removed when the test ends. */
+export function world(t, options) {
+  const made = new World(options);
+  t.after(() => made.close());
+  return made;
+}
+
+const TOOLS = [
+  "delegate_task",
+  "t3_thread_send",
+  "task_cancel",
+  "link_pull_request",
+  "watch_pull_request",
+  "pull_request_merge",
+];
+
+export class Agent {
+  constructor(world, thread, cwd, env = {}) {
+    Object.assign(this, { world, thread, cwd, env, children: {} });
+  }
+  async try(args, input = "") {
+    const list = Array.isArray(args) ? args : args.split(" ");
+    const child = promisify(execFile)(process.execPath, [TL, ...list], {
+      cwd: this.cwd,
+      env: { ...this.world.env, ...(this.thread ? { T3CODE_THREAD_ID: this.thread } : {}), ...this.env },
+      maxBuffer: 1e7,
+    });
+    child.child.stdin.end(typeof input === "string" ? input : JSON.stringify(input));
+    try {
+      const { stdout } = await child;
+      return { ok: true, out: stdout.trim() };
+    } catch (error) {
+      if (typeof error.code !== "number") throw error;
+      assert.ok(!/at .*\.mjs:\d+/.test(error.stderr), `crashed: ${error.stderr}`);
+      return { ok: false, out: error.stderr.trim() };
+    }
+  }
+  async tl(args, input) {
+    const result = await this.try(args, input);
+    assert.ok(result.ok, `tl ${args} failed:\n${result.out}`);
+    return result.out;
+  }
+  exec(command, args) {
+    return execFileSync(command, args, { cwd: this.cwd, env: this.world.env, encoding: "utf8" });
+  }
+  async refuses(args, pattern, input) {
+    const result = await this.try(args, input);
+    assert.ok(!result.ok, `tl ${args} should have been refused, but said:\n${result.out}`);
+    assert.match(result.out, pattern);
+    return result.out;
+  }
+  /** Does what T3 does with a delegate_task call, and returns the child after its first command. */
+  async launch(call) {
+    const { task, isolation, clientRequestId, target } = call.input;
+    const thread = `thread:delegated-task:${clientRequestId}`;
+    let cwd = this.cwd;
+    if (isolation === "worktree") {
+      cwd = join(this.world.dir, "t3", clientRequestId.replaceAll("/", "-"));
+      this.world.gitIn(
+        this.cwd,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        `t3/${clientRequestId.replaceAll("/", "-")}`,
+        cwd,
+        "HEAD",
+      );
+    }
+    const child = this.world.agent(thread, cwd, PROVIDERS[target.providerInstanceId]);
+    child.target = target;
+    child.parent = this;
+    child.first = command(task);
+    this.children[thread] = child;
+    child.brief = await child.tl(child.first);
+    return child;
+  }
+  /** Delivers a t3_thread_send call and returns the child after it ran the command in the message. */
+  async send(call, family = this) {
+    const child = family.children[call.input.threadId];
+    assert.ok(child, `no child thread ${call.input.threadId}`);
+    child.brief = await child.tl(command(call.input.message));
+    return child;
+  }
+}
+
+const PROVIDERS = {
+  codex: { CODEX_THREAD_ID: "c" },
+  claudeAgent: { CLAUDECODE: "1" },
+  antigravity: { ANTIGRAVITY_AGENT: "1" },
+  cursor: { CURSOR_AGENT: "1" },
+};
+
+/** The TeamLead command in a task or message, as arguments. */
+function command(text) {
+  const line =
+    text.match(/Run node '[^']+' (.*?)(?: and (?:follow|continue)| again\.|$)/i)?.[1] ??
+    assert.fail(`no command in: ${text}`);
+  return [...line.matchAll(/'([^']*)'|(\S+)/g)].map((match) => match[1] ?? match[2]);
+}
+
+/** The T3 calls in a command's output. */
+export const calls = (out, tool) =>
+  out.split("\n").flatMap((line) => {
+    const name = TOOLS.find((entry) => line.startsWith(entry + " {"));
+    return name && (!tool || tool === name) ? [{ tool: name, input: JSON.parse(line.slice(name.length + 1)) }] : [];
+  });
+
+export const change = (id, extra = {}) => ({
+  id,
+  title: `Change ${id}`,
+  do: `Create the file ${id}.txt with one line of text in it.`,
+  accept: [`${id}.txt exists`],
+  ...extra,
+});
+
+export const approval = (extra = {}) => ({
+  verdict: "approve",
+  summary: "Works.",
+  tried: ["main path: fine", "empty input: fine"],
+  findings: [],
+  notes: [],
+  unchecked: [],
+  ...extra,
+});
+export const finding = (extra = {}) => ({
+  title: "Wrong text",
+  where: "a.txt:1",
+  impact: "every reader",
+  steps: "cat a.txt",
+  expected: "good",
+  observed: "bad",
+  rule: "text is good",
+  ...extra,
+});
+export const block = (...findings) =>
+  approval({ verdict: "block", summary: "Broken.", findings: findings.length ? findings : [finding()] });
+
+/** Starts a run with these changes and returns the launched workers by change id. */
+export async function begin(world, changes, plan = {}) {
+  const proposal = await world.lead.tl("plan", { goal: "Improve the app", changes, ...plan });
+  const out = await world.lead.tl(["approve", "yes, go"]);
+  return { proposal, out, workers: await launchAll(world.lead, out) };
+}
+
+export async function launchAll(agent, out) {
+  const workers = {};
+  for (const call of calls(out, "delegate_task")) {
+    const child = await agent.launch(call);
+    workers[child.first[child.first.length - 1].split("/").at(-1)] = child;
+  }
+  return workers;
+}
+
+/** Writes files in the worker's checkout and commits them. */
+export function commit(worker, files, message = "Work") {
+  const dir = worker.brief.match(/WHERE YOU WORK\n {2}(.*)/)?.[1] ?? worker.cwd;
+  worker.dir = dir;
+  worker.world.write(files, dir);
+  worker.world.gitIn(dir, "add", "-A");
+  worker.world.gitIn(dir, "commit", "-qm", message);
+  return worker.world.gitIn(dir, "rev-parse", "HEAD");
+}
+
+/** Takes a change from a launched worker to "passed" with an approving review. */
+export async function pass(worker, files) {
+  commit(worker, files);
+  const out = await worker.tl("finish");
+  for (const call of calls(out, "delegate_task")) {
+    const reviewer = await worker.launch(call);
+    await submit(reviewer, approval());
+  }
+  const last = await worker.tl("finish");
+  assert.match(last, /is done/);
+  return last;
+}
+
+/** Submits a verdict or ruling with the command that the brief printed. */
+export async function submit(agent, answer) {
+  const args = agent.first.map((word) => (word === "review" ? "verdict" : word === "judge" ? "ruling" : word));
+  return agent.tl(args, answer);
+}

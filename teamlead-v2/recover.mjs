@@ -1,0 +1,46 @@
+// Gives an agent its TeamLead role back after a restart or compaction. Reads state only, never runs Git,
+// and answers with fixed text and names, never with text written in a project.
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { listRuns, loadRun, mainCheckout } from "./store.mjs";
+import { inProgress } from "./status.mjs";
+import { skill, tl, tlFor } from "./text.mjs";
+
+/** What an agent is told when its own thread cannot be seen from a hook or a rule file. */
+export const guard = (dir = dirname(fileURLToPath(import.meta.url))) =>
+  `TeamLead check, only if .teamlead/runs/active exists at this Git root or you were launched by a TeamLead run: before answering a new message, and after a restart or compaction, call the teamlead_recover tool once, or run node '${join(dir, "tl.mjs")}' recover. If it gives this thread a role, follow it. Otherwise continue normally without mentioning the check. Never start a run because of it.`;
+
+const NAME = /^[a-z0-9][a-z0-9-]{0,60}$/;
+const open = (root) => listRuns(root).filter((row) => row.phase !== "done" && NAME.test(row.id));
+
+export const hasOpenRun = (cwd) => {
+  const root = mainCheckout(cwd);
+  return root !== null && open(root).length > 0;
+};
+
+export function recover(cwd, thread) {
+  const root = thread && mainCheckout(cwd);
+  if (!root) return "";
+  for (const row of open(root)) {
+    const run = loadRun(root, row.id);
+    if (run.lead === thread) {
+      const state = {
+        draft: `Its plan is waiting for the owner's OK. Launch nothing before that. Show the plan again if they have not seen it: ${tl("status")}`,
+        active: `Run ${tl("go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory.`,
+        stopped: "The owner stopped it. Start and land nothing until they say to continue.",
+      }[run.phase];
+      return `You lead the TeamLead run ${row.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context.`;
+    }
+    for (const change of run.changes.filter((entry) => inProgress(entry) && NAME.test(entry.id))) {
+      const name = `${row.id}/${change.id}`;
+      if (change.thread === thread)
+        return `You are the worker of ${name} in a TeamLead run. Run ${tlFor(run, change, "start")} to see your brief and the next step.`;
+      const reviewer = change.reviewers.find((entry) => entry.thread === thread && entry.pending);
+      if (reviewer)
+        return `You review ${name} in a TeamLead run. Run ${tlFor(run, change, "review", reviewer.slot === "risk" ? " risk" : "")} to see what to check.`;
+      if (change.judge?.thread === thread)
+        return `You judge the findings on ${name} in a TeamLead run. Run ${tlFor(run, change, "judge")} to see them.`;
+    }
+  }
+  return "";
+}
