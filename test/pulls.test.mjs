@@ -943,7 +943,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       assert.equal(w.github().pulls.length, 1);
     });
 
-  test("a pull request that TeamLead closed is not taken for the owner's decision when its go was cut off", async (t) => {
+  test("a pull request that TeamLead closes is closed once, also when its go is cut off, and not taken for the owner's decision", async (t) => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
@@ -955,9 +955,13 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const going = begun(w);
     await reached(w);
     await kill(going);
+    const again = await within(20_000, hurried(w.lead).tl("go"), "go waits for a second request");
+    assert.match(again, /The closing of .*pull\/1 is under way .* go again to continue/);
+    assert.doesNotMatch(await w.lead.tl(["stop", "lunch"]), /already under way/);
     free(w);
     await until("it is closed", () => w.github().pulls[0].state === "CLOSED");
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2 \(Change a\)/);
+    assert.match(await w.lead.tl(["continue", "go on"]), /Ready for the owner: .*pull\/2 \(Change a\)/);
+    assert.equal(w.github().log.filter((line) => line === "pr close").length, 1, "it was closed twice");
   });
 
   test("a push that failed after its go was cut off is tried again by the next one", async (t) => {

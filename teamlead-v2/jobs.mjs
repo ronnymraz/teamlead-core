@@ -195,6 +195,11 @@ export function mergePull(url, commit, method, settings) {
   return send(`The merge of ${url}`, command, settings);
 }
 
+/** Closes a pull request and says why on it. */
+export function closePull(url, why, settings) {
+  return send(`The closing of ${url}`, `gh pr close ${quote(url)} --comment ${quote(why)}`, settings);
+}
+
 /** What is being published from a repository now, if anything. */
 export const sent = (repo) => find((job) => job.kind === "send" && job.main === repo);
 

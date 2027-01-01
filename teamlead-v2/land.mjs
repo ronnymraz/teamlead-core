@@ -18,6 +18,7 @@ import {
 } from "./git.mjs";
 import {
   checkTree,
+  closePull,
   jobIn,
   knownCheck,
   knownHook,
@@ -53,7 +54,8 @@ const inFolder = (repo, fn, wait = 15_000) =>
 export async function landingNow(root, id, repo) {
   const look = () => {
     const landing = openLanding(loadRun(root, id), repo);
-    return Boolean(landing && (landing.status === "sent" || sent(repo)));
+    // While its pull request is being closed, nothing of it can land any more.
+    return Boolean(landing && landing.status !== "closing" && (landing.status === "sent" || sent(repo)));
   };
   return inFolder(repo, look, 5000).catch((error) => (error instanceof Problem ? look() : Promise.reject(error)));
 }
@@ -227,11 +229,12 @@ async function conclude(at, run, landing) {
 
 /** Gives a landing up. What was published is never rewritten, so changes that are left get a new pull request. */
 async function withdraw(at, landing, why) {
-  const { root, id, repo, out } = at;
+  const { root, id, repo, config, out } = at;
   if (landing.pr) {
     await note(at, { status: "closing" }); // First, because this can be cut off before the end is recorded.
-    const result = gh(["pr", "close", landing.pr, "--comment", why]);
-    if (result.code) fail(`Could not close ${landing.pr}. ${why} ${result.err}`);
+    const job = await closePull(landing.pr, why, config);
+    if (job.status === "running") return; // The next look waits for it.
+    if (job.status === "failed") fail(`Could not close ${landing.pr}. ${why} ${said(job)}`);
     out.notes.push(`Closed ${landing.pr}. ${why}`);
   }
   await update(root, id, (run) => void (openLanding(run, repo).state = "closed"));
