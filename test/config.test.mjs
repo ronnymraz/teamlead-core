@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { join } from "node:path";
-import { describe, test } from "node:test";
+import { join, resolve } from "node:path";
+import { after, describe, test } from "node:test";
 import { detect, family, parseAgents, settings } from "../teamlead-v2/config.mjs";
 import { destinationOf } from "../teamlead-v2/git.mjs";
 import { riskyPaths } from "../teamlead-v2/plan.mjs";
-import { begin, change, commit, pass, world } from "./world.mjs";
+import { begin, change, commit, pass, Sandbox, world } from "./world.mjs";
 
 // These tests call the modules directly, so keep this machine's own settings and GitHub out of them.
-Object.assign(process.env, {
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  PATH: `${import.meta.dirname}/bin:${process.env.PATH}`,
-});
+const own = new Sandbox();
+after(() => own.close());
+for (const name of Object.keys(process.env)) if (/^(GIT|GH|XDG)_/.test(name)) delete process.env[name];
+Object.assign(process.env, own.env);
 
 const json = (scripts) => JSON.stringify({ name: "x", scripts });
 /** Detects setup and checks for a project made of these files. */
@@ -87,7 +86,7 @@ describe("project settings", { concurrency: 6 }, () => {
     assert.match(detect(w.root).hints.join(), /fresh checkouts lack them: \.env\. .*cp "\$TEAMLEAD_MAIN\/\.env"/);
     assert.deepEqual(detect(w.root, "HEAD", { setup: "./prepare.sh" }).hints, [], "whoever wrote that knows better");
     fs.rmSync(join(w.root, ".env"));
-    fs.symlinkSync("/nothing/here", join(w.root, ".env"));
+    fs.symlinkSync("/nothing/here", join(w.root, ".env"), "junction");
     assert.deepEqual(detect(w.root).hints, [], "there is nothing to bring along");
   });
 
@@ -133,7 +132,7 @@ describe("project settings", { concurrency: 6 }, () => {
     w.git("commit", "-qm", "Executable");
     w.lead.exec("sh", ["-c", (await w.lead.tl([])).match(/To use it: (.*)/)[1]]);
     const { workers } = await begin(w, [change("a")]);
-    assert.equal(fs.readFileSync(join(workers.a.cwd, "prepared"), "utf8").trim(), w.root);
+    assert.equal(resolve(fs.readFileSync(join(workers.a.cwd, "prepared"), "utf8").trim()), w.root);
   });
 
   test("where changes land follows the repository", (t) => {

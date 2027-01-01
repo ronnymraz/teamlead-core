@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { tail } from "../teamlead-v2/jobs.mjs";
+import { WINDOWS } from "./tools.mjs";
 import {
   begin,
   calls,
@@ -14,6 +16,7 @@ import {
   hold,
   hurried,
   jobs,
+  linkFolder,
   pass,
   until,
   world,
@@ -37,11 +40,17 @@ const busy = (w) => jobs(w).filter((job) => job.status === "running" && alive(jo
 function linked(t) {
   const w = world(t, {
     files: { ".gitignore": "deps/\n" },
-    settings: { setup: 'ln -sfn "$TEAMLEAD_MAIN/deps" deps', check: "sh deps/check.sh" },
+    settings: { setup: linkFolder("deps"), check: "sh deps/check.sh" },
   });
   w.write({ "deps/check.sh": "true\n", "deps/big": "took ten minutes to install\n" });
   return w;
 }
+
+/** A server that the checks start. It tells its process id itself, because shells on Windows count in their own way. */
+const SERVER = {
+  "server.cjs":
+    'require("fs").writeFileSync(process.env.TEAMLEAD_MAIN + "/../pid", String(process.pid)); setTimeout(() => {}, 60_000);\n',
+};
 
 describe("checks and setup", { concurrency: 6 }, () => {
   test("only as many checks run at once as the machine is allowed", async (t) => {
@@ -86,19 +95,23 @@ describe("checks and setup", { concurrency: 6 }, () => {
 
   test("a check that hangs is stopped with everything it started", async (t) => {
     const w = world(t, {
-      settings: { minutes: "0.03" },
-      files: { "check.sh": 'test -e a.txt || exit 0; sleep 60 & echo $! > "$TEAMLEAD_MAIN/../pid"; wait\n' },
+      settings: { minutes: "0.1" },
+      files: { ...SERVER, "check.sh": "test -e a.txt || exit 0; node server.cjs & wait\n" },
     });
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
-    await worker.refuses("finish", /stopped after 0\.03 minutes/);
+    await worker.refuses("finish", /stopped after 0\.1 minutes/);
     const pid = Number(lines(join(w.dir, "pid"))[0]);
     await until("the child process ends", () => !alive(pid));
   });
 
   test("a server the checks leave running is ended", async (t) => {
     const w = world(t, {
-      files: { "check.sh": 'test -e a.txt || exit 0; sleep 60 & echo $! > "$TEAMLEAD_MAIN/../pid"\n' },
+      files: {
+        ...SERVER,
+        "check.sh":
+          'test -e a.txt || exit 0; node server.cjs & while test ! -s "$TEAMLEAD_MAIN/../pid"; do sleep 0.1; done\n',
+      },
     });
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
@@ -108,9 +121,9 @@ describe("checks and setup", { concurrency: 6 }, () => {
   });
 
   test("setup runs once per checkout, and again when a manifest changes", async (t) => {
-    const w = world(t, { settings: { setup: 'echo "$PWD" >> "$TEAMLEAD_MAIN/../setups"' } });
+    const w = world(t, { settings: { setup: 'node -p "process.cwd()" >> "$TEAMLEAD_MAIN/../setups"' } });
     const { a: worker } = (await begin(w, [change("a")])).workers;
-    const count = () => lines(join(w.dir, "setups")).filter((line) => line === worker.dir).length;
+    const count = () => lines(join(w.dir, "setups")).filter((line) => resolve(line) === worker.dir).length;
     commit(worker, { "a.txt": "a\n" });
     assert.equal(count(), 1);
     await worker.tl("finish");
@@ -368,7 +381,9 @@ test ! -e a.txt || test ! -e b.txt\n`;
 
   test("only the end of a log is read, however large it is", (t) => {
     const log = join(world(t).dir, "huge.log");
-    const file = fs.openSync(log, "w");
+    fs.writeFileSync(log, "");
+    if (WINDOWS) execFileSync("fsutil", ["sparse", "setflag", log]);
+    const file = fs.openSync(log, "r+");
     fs.ftruncateSync(file, 6_000_000_000); // Sparse, so it takes no room on the disk.
     fs.writeSync(file, "\nthe end\n", 6_000_000_000);
     fs.closeSync(file);
@@ -388,7 +403,7 @@ test ! -e a.txt || test ! -e b.txt\n`;
       bin,
     );
     fs.chmodSync(join(bin, "python3"), 0o755);
-    w.env.PATH = `${bin}:${w.env.PATH}`;
+    w.env.PATH = [bin, w.env.PATH].join(delimiter);
     w.git("config", "--unset", "teamlead.check");
     const { a } = (await begin(w, [change("a")])).workers;
     commit(a, { "a.txt": "a\n" });
@@ -441,9 +456,10 @@ test ! -e a.txt || test ! -e b.txt\n`;
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
     const closed = join(w.dir, "closed");
-    fs.mkdirSync(closed, { mode: 0o500 });
+    fs.mkdirSync(closed);
+    w.forbid(closed, "writing");
     const other = w.agent(worker.thread, worker.cwd, { ...worker.env, TEAMLEAD_CACHE: closed });
-    await other.refuses("finish", /cannot use a file it needs\. EACCES.*closed/);
+    await other.refuses("finish", /cannot use a file it needs\. (EACCES|EPERM).*closed/);
   });
 
   test("a result from one project is not used for another one with the same files", async (t) => {
@@ -494,12 +510,12 @@ test ! -e a.txt || test ! -e b.txt\n`;
         "package.json": '{"name":"app","version":"1.0.0"}\n',
         "package-lock.json": '{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{}}\n',
       },
-      settings: { setup: 'npm ci && { test -e node_modules || ln -s "$TEAMLEAD_MAIN/node_modules" .; }' },
+      settings: { setup: `npm ci && { test -e node_modules || ${linkFolder("node_modules")}; }` },
     });
     Object.assign(w.env, { npm_config_offline: "true", npm_config_audit: "false" });
     w.write({ "node_modules/tool/index.js": "\n" });
     // T3 or a hook of the project can have linked them before.
-    const hook = `#!/bin/sh\ntest -e node_modules || ln -s '${w.root}/node_modules' .\n`;
+    const hook = `#!/bin/sh\nexport TEAMLEAD_MAIN='${w.root}'\ntest -e node_modules || ${linkFolder("node_modules")}\n`;
     w.write({ "post-checkout": hook }, join(w.root, ".git/hooks"));
     fs.chmodSync(join(w.root, ".git/hooks/post-checkout"), 0o755);
     const { workers } = await begin(w, [change("a")]);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { WINDOWS } from "./tools.mjs";
 import {
   approval,
   begin,
@@ -22,6 +23,7 @@ import {
   submit,
   TL,
   until,
+  words,
   world,
 } from "./world.mjs";
 
@@ -264,10 +266,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     const { b } = await launchAll(w.lead, await w.lead.tl("go"));
     commit(b, { "b.txt": "b\n" });
     assert.match(b.brief, /finish \S+\/b/);
-    const finish = b.brief
-      .match(/(-C '[^']+' finish \S+)/)[1]
-      .replaceAll("'", "")
-      .split(" ");
+    const finish = words(b.brief.match(/(-C '[^']+' finish \S+)/)[1]);
     const [call] = calls(await b.tl(finish), "delegate_task");
     const reviewer = await b.launch(call);
     w.write({ "probe.txt": "x\n" }, b.dir);
@@ -281,7 +280,8 @@ describe("leading a run", { concurrency: 6 }, () => {
 
   test("a command that names its project works from a folder that T3 has removed", (t) => {
     const w = world(t);
-    const status = `cd "$(mktemp -d)" && rmdir "$PWD" && '${process.execPath}' '${TL}' -C '${w.root}' status`;
+    const leave = WINDOWS ? "true" : 'rmdir "$PWD"'; // Windows does not remove a folder that somebody is in.
+    const status = `cd "$(mktemp -d)" && ${leave} && '${process.execPath}' '${TL}' -C '${w.root}' status`;
     assert.match(w.lead.exec("sh", ["-c", status]), /No open run/);
   });
 

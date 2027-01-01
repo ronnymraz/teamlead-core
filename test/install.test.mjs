@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { shell, WINDOWS } from "./tools.mjs";
+import { sandbox } from "./world.mjs";
 
 const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
 const SKILL = ".agents/skills/teamlead-v2";
@@ -13,10 +14,8 @@ const RECORD = ".agents/teamlead-v2-install.json";
 
 /** A home folder with someone's own settings in it. */
 function person(t) {
-  const home = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "teamlead-home-")));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = sandbox(t);
   const at = (path) => join(home, path);
-  const env = { PATH: process.env.PATH, HOME: home };
   const me = {
     home,
     at,
@@ -41,7 +40,7 @@ function person(t) {
           .filter((entry) => entry.isFile())
           .map((entry) => join(entry.parentPath, entry.name))
           .sort()
-          .map((path) => [path.slice(home.length + 1), fs.readFileSync(path, "utf8")]),
+          .map((path) => [path.slice(home.length + 1).replaceAll(sep, "/"), fs.readFileSync(path, "utf8")]),
       ),
   };
   me.write(
@@ -53,6 +52,21 @@ function person(t) {
     ) + "\n",
   );
   return me;
+}
+
+/** A path as it is written in a JSON file, where Windows paths have two backslashes for each. */
+const inJson = (path) => JSON.stringify(path).slice(1, -1);
+
+/** Links a file. On Windows that takes Developer Mode or an administrator, and without them nobody has such a link. */
+function linkFile(t, target, path) {
+  try {
+    fs.symlinkSync(target, path, "file");
+    return true;
+  } catch (error) {
+    if (!WINDOWS || error.code !== "EPERM") throw error;
+    t.skip("This Windows account is not allowed to link files.");
+    return false;
+  }
 }
 
 /** Turns an installation into one of an older release that had another set of files. */
@@ -75,15 +89,21 @@ describe("installing", { concurrency: 6 }, () => {
     const before = me.all();
     assert.match(me.run(), /TeamLead is installed[\s\S]*t3_mcp_server_update and \{"name":"teamlead"/);
     for (const folder of [SKILL, ".claude/skills/teamlead-v2", ".gemini/config/skills/teamlead-v2"])
-      assert.ok(me.read(`${folder}/SKILL.md`).includes(`node '${me.at(SKILL)}/tl.mjs'`), folder);
+      assert.ok(me.read(`${folder}/SKILL.md`).includes(`node '${me.at(`${SKILL}/tl.mjs`)}'`), folder);
     assert.match(me.read(".gemini/config/rules/teamlead-v2.md"), /^---\ntrigger: always_on\n---\n\nTeamLead check/);
-    assert.match(execFileSync(process.execPath, [me.at(SKILL + "/tl.mjs"), "help"], { encoding: "utf8" }), /tl plan/);
+    assert.match(
+      execFileSync(process.execPath, [me.at(SKILL + "/tl.mjs"), "help"], { env: me.env, encoding: "utf8" }),
+      /tl plan/,
+    );
     const claude = JSON.parse(me.read(".claude/settings.json"));
     assert.equal(claude.model, "x");
     assert.equal(claude.hooks.SessionStart.length, 2);
     const [{ hooks }] = claude.hooks.UserPromptSubmit;
     const event = JSON.stringify({ hook_event_name: "UserPromptSubmit", cwd: me.home });
-    assert.equal(execFileSync("sh", ["-c", hooks[0].command], { input: event, encoding: "utf8" }), "{}\n");
+    assert.equal(
+      execFileSync(shell(), ["-c", hooks[0].command], { env: me.env, input: event, encoding: "utf8" }),
+      "{}\n",
+    );
     assert.match(me.read(".codex/hooks.json"), /hook\.mjs' codex/);
     assert.match(me.run("status"), /up to date/);
     assert.match(me.run(), /already up to date/);
@@ -150,7 +170,7 @@ describe("installing", { concurrency: 6 }, () => {
   test("rollback also brings back the hook commands of the old version", (t) => {
     const me = person(t);
     me.run();
-    for (const path of SETTINGS) me.write(path, me.read(path).replaceAll(process.execPath, "/old/node"));
+    for (const path of SETTINGS) me.write(path, me.read(path).replaceAll(inJson(process.execPath), "/old/node"));
     const old = older(me);
     me.run();
     for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /\/old\/node/);
@@ -162,7 +182,7 @@ describe("installing", { concurrency: 6 }, () => {
     const me = person(t);
     fs.rmSync(me.at(".claude/settings.json"));
     me.write("dotfiles/claude.json", '{"model":"x"}\n');
-    fs.symlinkSync("../dotfiles/claude.json", me.at(".claude/settings.json"));
+    if (!linkFile(t, "../dotfiles/claude.json", me.at(".claude/settings.json"))) return;
     me.run();
     const settings = JSON.parse(me.read("dotfiles/claude.json"));
     assert.match(settings.hooks.SessionStart[0].hooks[0].command, /hook\.mjs' claude/);
@@ -195,7 +215,7 @@ describe("installing", { concurrency: 6 }, () => {
   test("settings behind a link that leads nowhere are left alone", (t) => {
     const me = person(t);
     fs.rmSync(me.at(".claude/settings.json"));
-    fs.symlinkSync("../gone.json", me.at(".claude/settings.json"));
+    if (!linkFile(t, "../gone.json", me.at(".claude/settings.json"))) return;
     const before = me.all();
     me.refuses(/settings\.json.*link/);
     assert.deepEqual(me.all(), before);
@@ -214,20 +234,20 @@ describe("installing", { concurrency: 6 }, () => {
 
   test("hooks start Node through a link that outlives an upgrade, and one that is gone is noticed and repaired", (t) => {
     const me = person(t);
-    const link = me.at("bin/node"); // Homebrew keeps one to its newest version on the PATH.
+    const link = me.at(WINDOWS ? "bin/node.exe" : "bin/node"); // Homebrew keeps one to its newest version on the PATH.
     fs.mkdirSync(dirname(link));
-    fs.symlinkSync(process.execPath, link);
-    me.env.PATH = `${dirname(link)}:${me.env.PATH}`;
+    if (!linkFile(t, process.execPath, link)) return;
+    me.env.PATH = [dirname(link), me.env.PATH].join(delimiter);
     me.run();
     for (const path of SETTINGS) {
-      assert.ok(me.read(path).includes(`'${link}' `), path);
-      me.write(path, me.read(path).replaceAll(link, "/Cellar/node/24.1.0/bin/node"));
+      assert.ok(me.read(path).includes(`'${inJson(link)}' `), path);
+      me.write(path, me.read(path).replaceAll(inJson(link), "/Cellar/node/24.1.0/bin/node"));
     }
     const files = [...SETTINGS].reverse().map(me.at).join("\n");
     assert.ok(me.run("status").includes(`start a Node that was removed:\n${files}\nRepair them with`));
     const out = me.run();
     assert.match(out, /already up to date[\s\S]*t3_mcp_server_update and \{"name":"teamlead"/);
-    assert.ok(out.includes(`"command":"${link}"`), "the recovery tool has to start it the same way");
+    assert.ok(out.includes(`"command":${JSON.stringify(link)}`), "the recovery tool has to start it the same way");
     assert.match(me.run("status"), /up to date/);
     for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /Cellar/);
   });

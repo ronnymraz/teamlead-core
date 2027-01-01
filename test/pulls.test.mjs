@@ -21,6 +21,7 @@ import {
   submit,
   TL,
   until,
+  word,
   world,
 } from "./world.mjs";
 
@@ -35,6 +36,15 @@ const published = (w, number) => w.gitIn(bare(w), "rev-parse", w.github().pulls[
 /** What GitHub says about the checks of every pull request from now on. */
 const failing = (w) => w.github((state) => (state.checks = [{ name: "e2e", conclusion: "FAILURE" }]));
 const passing = (w) => w.github((state) => (state.checks = []));
+
+/** Lets a pre-push hook find out how it was called. Returns a condition for its script: the push uses force. */
+function forced(w) {
+  // Git notes the command of each process in a file, and tells a hook the name of the one for the push.
+  w.env.GIT_TRACE2_EVENT = join(w.dir, "trace");
+  fs.mkdirSync(w.env.GIT_TRACE2_EVENT);
+  const command = '"$GIT_TRACE2_EVENT/${GIT_TRACE2_PARENT_SID##*/}"';
+  return `! grep -q '"push"' ${command} || grep -qE 'force|"-f"|"[+]' ${command}`;
+}
 
 describe("landing through GitHub", { concurrency: 6 }, () => {
   test("passed changes land together through one pull request", async (t) => {
@@ -362,9 +372,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "push" } });
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    w.beforePush(
-      'case "$(ps -o command= -p $PPID)" in *force* | *" -f "* | *" +"*) echo "never with force"; exit 1 ;; esac',
-    );
+    w.beforePush(`if ${forced(w)}; then echo "never with force"; exit 1; fi`);
     assert.match(await w.lead.tl("go"), /FINISHED/);
   });
 
@@ -695,9 +703,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
 
   /** Runs a shell script before Git's side on GitHub answers. It finds the command of that side in $*. */
   function whenConnecting(w, script) {
-    const ssh = `#!/bin/sh\n${script}\nexec '${w.env.GIT_SSH_COMMAND}' "$@"\n`;
-    w.env.GIT_SSH_COMMAND = join(fs.mkdtempSync(join(w.dir, "ssh-")), "ssh");
-    fs.writeFileSync(w.env.GIT_SSH_COMMAND, ssh, { mode: 0o755 });
+    const ssh = join(fs.mkdtempSync(join(w.dir, "ssh-")), "ssh");
+    fs.writeFileSync(ssh, `#!/bin/sh\n${script}\nexec ${w.env.GIT_SSH_COMMAND} "$@"\n`, { mode: 0o755 });
+    w.env.GIT_SSH_COMMAND = word(ssh);
   }
 
   /** Has GitHub refuse what is pushed there. Returns a function that ends this. */
@@ -775,7 +783,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
         w,
         `case "$*" in *receive-pack*) git -C '${bare(w)}' update-ref refs/heads/main ${before} ;; esac`,
       );
-      const forbids = "case \"$(ps -o command= -p $PPID)\" in *force*) echo 'no force pushes'; exit 1 ;; esac\n";
+      const forbids = `if ${forced(w)}; then echo 'no force pushes'; exit 1; fi\n`;
       const ran = `echo ran >> '${w.dir}/hooks'\n`;
       if (hook !== "no hook") w.beforePush(ran + (hook === "a hook" ? "" : forbids));
       assert.match(await w.lead.tl("go"), /FINISHED/);
@@ -947,7 +955,15 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "push" } });
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    fs.writeFileSync(join(bare(w), "hooks/post-receive"), "#!/bin/sh\nkill -9 $PPID\n", { mode: 0o755 });
+    // GitHub's side is killed as soon as the push has arrived, before it can say so.
+    const [arrived, cut] = ["arrived", "cut"].map((name) => word(join(w.dir, name)));
+    const hook = `#!/bin/sh\ntouch ${arrived}\nwhile test ! -e ${cut}; do sleep 0.1; done\n`;
+    fs.writeFileSync(join(bare(w), "hooks/post-receive"), hook, { mode: 0o755 });
+    const side = `exec 3<&0; ${w.env.GIT_SSH_COMMAND} "$@" <&3 3<&- & side=$!
+while test ! -e ${arrived} && kill -0 $side 2>/dev/null; do sleep 0.1; done
+test -e ${arrived} || { wait $side; exit; }
+kill -9 $side; touch ${cut}; exit 1`;
+    whenConnecting(w, `case "$*" in *receive-pack*) ${side} ;; esac`);
     assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
   });
 
