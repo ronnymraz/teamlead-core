@@ -27,13 +27,13 @@ export function settings(repo, land) {
     const [key, ...value] = entry.split("\n");
     if (key) saved[key.slice("teamlead.".length)] = value.join("\n").trim();
   }
-  const found = detect(repo);
   const number = (name, fallback) => {
     const value = Number(saved[name] ?? fallback);
     return value > 0 ? value : fail(`teamlead.${name} must be a number above 0.`);
   };
+  const { ref, ...landing } = destination(repo, land ? { ...saved, land } : saved);
+  const found = detect(repo, ref);
   const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
-  const landing = destination(repo, land ? { ...saved, land } : saved);
   return {
     saved,
     hints: [...found.hints, ...landing.hints],
@@ -60,7 +60,19 @@ function destination(repo, saved) {
   if (remote && !remotes.includes(remote))
     fail(`teamlead.remote is ${remote}, but this repository has no such remote.`);
   const github = remote && githubRepo(repo, remote);
-  const deploys = github ? deployment(repo) : null;
+  if ((saved.land ?? (github ? "pr" : "local")) === "local") remote = null;
+  const pointer =
+    remote && tryGit(repo, "symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`).out.slice(remote.length + 1);
+  const prefix = remote ? `refs/remotes/${remote}/` : "refs/heads/";
+  const base =
+    saved.base ||
+    pointer ||
+    ["main", "master"].find((name) => has(prefix + name)) ||
+    tryGit(repo, "branch", "--show-current").out ||
+    fail("Cannot tell which branch changes land on. Set it with: config base BRANCH");
+  // The project is read from the branch that changes land on. The owner's checkout can be on any other one.
+  const ref = has(prefix + base) ? prefix + base : "HEAD";
+  const deploys = github ? deployment(repo, ref) : null;
   const land = oneOf(saved.land ?? (github ? (deploys ? "ask" : "pr") : "local"), "land", [
     "pr",
     "ask",
@@ -77,20 +89,10 @@ function destination(repo, saved) {
     if (tryRun("gh", ["--version"]).code)
       fail('Landing by pull request needs the GitHub CLI (gh). Install it or use "config land local".');
   }
-  if (land === "local") remote = null;
-  const pointer =
-    remote && tryGit(repo, "symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`).out.slice(remote.length + 1);
-  const prefix = remote ? `refs/remotes/${remote}/` : "refs/heads/";
-  const base =
-    saved.base ||
-    pointer ||
-    ["main", "master"].find((name) => has(prefix + name)) ||
-    tryGit(repo, "branch", "--show-current").out ||
-    fail("Cannot tell which branch changes land on. Set it with: config base BRANCH");
-  return { remote, base, land, github, hints };
+  return { remote, base, ref, land, github, hints };
 }
 
-function deployment(repo) {
+function deployment(repo, ref) {
   const files = [
     "netlify.toml",
     "vercel.json",
@@ -102,7 +104,7 @@ function deployment(repo) {
     "firebase.json",
     "amplify.yml",
   ];
-  const tracked = tryGit(repo, "ls-files", "--", ...files, ".github/workflows")
+  const tracked = tryGit(repo, "ls-tree", "-r", "--name-only", ref, "--", ...files, ".github/workflows")
     .out.split("\n")
     .filter(Boolean);
   return tracked.find((file) => files.includes(file) || /deploy|publish|release/i.test(basename(file)));
@@ -118,8 +120,9 @@ const LOCKFILES = {
 };
 
 /** Best guess at how to install and check the project. Every result is shown in the plan before it is used. */
-export function detect(repo) {
-  const tracked = tryGit(repo, "ls-files").out.split("\n").filter(Boolean);
+export function detect(repo, ref = "HEAD") {
+  const tracked = tryGit(repo, "ls-tree", "-r", "-z", "--name-only", ref).out.split("\0").filter(Boolean);
+  const text = (file) => tryGit(repo, "show", `${ref}:${file}`).out;
   const all = new Set(tracked);
   const setup = [];
   const check = [];
@@ -131,7 +134,7 @@ export function detect(repo) {
     const lock = Object.keys(LOCKFILES).find((name) => all.has(join(dir, name)));
     if (!lock && dir !== ".") continue; // Part of a workspace that the root installs and checks.
     const { run, install } = LOCKFILES[lock] ?? { run: "npm" };
-    const { scripts = {} } = JSON.parse(fs.readFileSync(join(repo, file), "utf8"));
+    const { scripts = {} } = JSON.parse(text(file));
     const usable = (name) => scripts[name] && !/no test specified/.test(scripts[name]);
     const chosen = ["typecheck", "type-check", "lint", "test"].filter(usable);
     if (!usable("test") && usable("build")) chosen.push("build");
@@ -160,7 +163,7 @@ export function detect(repo) {
   if (has("go.mod")) check.push("go test ./...");
   if (has("Package.swift")) check.push("swift test");
   if (!check.length && has("Makefile")) {
-    const target = fs.readFileSync(join(repo, "Makefile"), "utf8").match(/^(check|test):/m)?.[1];
+    const target = text("Makefile").match(/^(check|test):/m)?.[1];
     if (target) check.push(`make ${target}`);
   }
   const local = fs.readdirSync(repo).filter((name) => /^\.env(\.|$)|^\.venv$/.test(name) && !all.has(name));
