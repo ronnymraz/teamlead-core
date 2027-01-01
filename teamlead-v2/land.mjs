@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { settings } from "./config.mjs";
 import { contains, fetchBase, git, head, merge, resetTo, short, tryGit, tryRun } from "./git.mjs";
-import { checkTree, duration, knownCheck, prepare, stopJobs, tail } from "./jobs.mjs";
+import { checkTree, duration, jobIn, knownCheck, prepare, tail } from "./jobs.mjs";
 import { inOrder } from "./plan.mjs";
 import { to } from "./status.mjs";
 import { CACHE, fail, hash, loadRun, locked, now, sleep, update } from "./store.mjs";
@@ -236,14 +236,16 @@ const note = ({ root, id, repo }, { members, commit, status, pushed, pr, watched
 
 // Checks
 
-/** Puts a commit in the landing checkout with everything installed. Returns the preparation, which may still be running. */
+/** Puts a commit in the landing checkout with everything installed. Returns what still runs there, if anything. */
 async function place(repo, config, commit) {
   const dir = landingFolder(repo);
   if (!fs.existsSync(join(dir, ".git"))) {
     tryGit(repo, "worktree", "prune");
     git(repo, "worktree", "add", "--quiet", "--force", "--detach", dir, commit);
   } else if (head(dir) !== commit) {
-    await stopJobs(dir);
+    // Another landing may need what runs here now. Its result is kept, so waiting always gets everyone further.
+    const busy = jobIn(dir);
+    if (busy) return busy;
     resetTo(dir, "HEAD");
     git(dir, "checkout", "--quiet", "--detach", commit);
   }
@@ -307,15 +309,14 @@ export async function startingPoint(root, id, repo, out) {
 
 /**
  * Checks the base branch in the background, so a broken command or branch shows before anyone builds on it.
- * The lock is free between looks, and a landing that needs the folder takes it over.
+ * The lock is free between looks.
  */
 export async function checkBase(repo, land) {
   const config = settings(repo, land || undefined);
   if (!config.check) return;
   const commit = fetchBase(repo, config);
-  const look = (first) =>
-    inFolder(repo, () => (first || head(landingFolder(repo)) === commit ? check(repo, config, commit) : null));
-  for (let result = await look(true); result?.status === "running"; result = await look(false)) await sleep(2000);
+  const look = () => inFolder(repo, () => check(repo, config, commit));
+  while ((await look()).status === "running") await sleep(2000);
 }
 
 /** Checks a base branch that ended up different from what was tested, because someone else merged at the same moment. */

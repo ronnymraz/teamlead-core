@@ -56,4 +56,50 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
     commit(workers.a, { "a.txt": "a\n" });
     assert.match(await workers.a.tl("finish"), /ready for review/);
   });
+
+  test("two runs landing in one repository do not stop each other's checks forever", async (t) => {
+    const two = '[ $(ls a.txt b.txt c.txt d.txt 2>/dev/null | wc -l) -lt 2 ] || sleep 4\n';
+    const w = world(t, { files: { "check.sh": two } });
+    const first = await begin(w, [change("a"), change("b")]);
+    const other = w.agent("lead-2", w.root);
+    const mine = w.lead;
+    w.lead = other;
+    const second = await begin(w, [change("c"), change("d")]);
+    w.lead = mine;
+    for (const [name, worker] of Object.entries({ ...first.workers, ...second.workers })) {
+      commit(worker, { [`${name}.txt`]: "x\n" });
+      await pass(worker, {  [`${name}.txt`]: "y\n" });
+    }
+    await idle(w);
+    const landed = [];
+    const loop = async (lead) => {
+      for (const end = Date.now() + 40_000; Date.now() < end; ) {
+        const { out } = await hurried(w, lead).try("go");
+        if (/FINISHED/.test(out)) return landed.push(lead.thread);
+        await wait(300);
+      }
+    };
+    await Promise.all([loop(mine), loop(other)]);
+    assert.equal(landed.length, 2, `after 40 s of a 4 s check only these finished: ${landed}`);
+  });
+
+  test("checking a landed base does not stop the next landing's check, and the other way round", async (t) => {
+    const two = '[ $(ls a.txt b.txt else.txt 2>/dev/null | wc -l) -lt 2 ] || sleep 4\n';
+    const w = world(t, { github: true, settings: { land: "ask" }, files: { "check.sh": two } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    w.pushAsSomeoneElse({ "else.txt": "x\n" });
+    const pull = w.github().pulls[0];
+    const sha = w.gitIn(`${w.env.FAKE_GITHUB}/acme/app.git`, "rev-parse", pull.head);
+    w.lead.exec("gh", ["pr", "merge", "https://github.com/acme/app/pull/1", "--repo", "acme/app", "--merge", "--match-head-commit", sha]);
+    await pass(workers.b, { "b.txt": "b\n" });
+    await idle(w);
+    let out;
+    for (const end = Date.now() + 40_000; Date.now() < end; await wait(300)) {
+      ({ out } = await hurried(w, w.lead).try("go"));
+      if (/Ready for the owner/.test(out)) return;
+    }
+    assert.fail(`after 40 s of two 4 s checks:\n${out}`);
+  });
 });

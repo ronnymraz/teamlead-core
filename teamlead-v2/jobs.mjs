@@ -174,12 +174,16 @@ export async function runJob(key) {
   prune();
 }
 
+/** The job that runs in a folder now, if any. */
+export const jobIn = (dir) =>
+  entries(jobs)
+    .filter((name) => /^[0-9a-f]{32}\.json$/.test(name))
+    .map((name) => JSON.parse(read(join(jobs, name)) ?? "null"))
+    .find((job) => job?.dir === dir && running(job));
+
 /** Ends the jobs that run in a folder. */
 export async function stopJobs(dir) {
-  for (const name of entries(jobs)) {
-    if (!/^[0-9a-f]{32}\.json$/.test(name)) continue;
-    const job = JSON.parse(read(join(jobs, name)) ?? "null");
-    if (job?.dir !== dir || !running(job)) continue;
+  for (let job = jobIn(dir); job; job = jobIn(dir)) {
     process.kill(job.pid, "SIGTERM");
     for (let tries = 0; running(job) && tries < 100; tries++) await sleep(50);
   }
