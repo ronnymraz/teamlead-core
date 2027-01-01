@@ -438,12 +438,14 @@ async function publish(at, landing, batch) {
     landing = await note(at, { pr: openPullRequest(at, landing, words) });
     out.calls.push(text.call("link_pull_request", { url: landing.pr }));
   }
-  /** Leaves the pull request with a reason. T3 wakes the lead when something happens on it, so this is asked once. */
+  /** Leaves the pull request with a reason. T3 wakes the lead when something happens on it, if the lead watches it. */
   const leave = async (status, message) => {
     await note(at, { status, watched: true });
     out.notes.push(message);
     const until = config.land === "ask" ? "checks" : "merged"; // How long T3 shows this thread as working.
-    if (!landing.watched) out.calls.push(text.call("watch_pull_request", { url: landing.pr, until }));
+    const watch = text.call("watch_pull_request", { url: landing.pr, until });
+    if (landing.watched) out.notes.push(`Only T3 can wake you for this. If this thread does not watch it yet: ${watch}`);
+    else out.calls.push(watch);
     return false;
   };
 

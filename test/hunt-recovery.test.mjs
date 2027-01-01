@@ -35,3 +35,14 @@ test("a launch whose printed call was lost in a restart is offered again at the 
   await w.lead.send(message);
   assert.deepEqual(calls(await w.lead.tl("go")), []);
 });
+
+test("a watch whose printed call was lost in a restart is still asked for while the pull request waits", async (t) => {
+  const w = world(t, { github: true });
+  const { workers } = await begin(w, [change("a")]);
+  await pass(workers.a, { "a.txt": "a\n" });
+  w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
+  assert.equal(calls(await w.lead.tl("go"), "watch_pull_request").length, 1); // T3 stops before this call is made.
+  const again = await w.lead.tl("go");
+  assert.match(again, /The checks are running on/);
+  assert.match(again, /watch_pull_request \{/, "nothing else wakes the lead");
+});
