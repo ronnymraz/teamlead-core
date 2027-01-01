@@ -20,7 +20,7 @@ export const tlFor = (run, change, command, rest = "", away = false) =>
   tlFrom(run, away || change.repo !== run.root, `${command} ${ref(run, change)}${rest}`);
 
 export const REMOVED =
-  "This folder was removed. TeamLead removes the worktrees of a change when it has landed, so there is nothing left to do here. End your turn.";
+  "This folder was removed, because the change that it was made for has landed. If you lead the run, run this again in the folder of the project. Otherwise there is nothing left to do here, so end your turn.";
 
 /** Whether T3 can deliver a message to this agent. See thread() in worker.mjs. */
 export const reachable = (thread) => Boolean(thread) && !thread.startsWith("cursor:");

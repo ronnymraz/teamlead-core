@@ -8,10 +8,14 @@ import { describe } from "./status.mjs";
 
 export const VERSION = 3;
 export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
+/** Where a folder is moved that is no longer needed. Deleting it takes a while, and nobody has to wait for that. */
+export const aside = (dir) => `${dir}.old-${Date.now()}`;
+export const ASIDE = /\.old-\d{13}(?=\/|$)/;
 /** The folder that this command works in, or null when it was removed since. */
 export function workingFolder() {
   try {
-    return process.cwd();
+    const here = process.cwd();
+    return ASIDE.test(here) ? null : here;
   } catch {
     return null;
   }
@@ -27,6 +31,8 @@ export function fail(message) {
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export const now = () => new Date().toISOString();
+/** Whether a path is this folder or lies in it. */
+export const within = (folder, path) => `${path}/`.startsWith(`${folder}/`);
 /** Text as one word for a shell. */
 export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 
@@ -121,7 +127,7 @@ export function entries(dir) {
   try {
     return fs.readdirSync(dir);
   } catch (error) {
-    if (error.code === "ENOENT") return [];
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return [];
     throw error;
   }
 }

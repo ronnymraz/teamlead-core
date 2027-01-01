@@ -128,7 +128,13 @@ describe("leading a run", { concurrency: 6 }, () => {
       .catch(async () =>
         assert.match(await workers.a.tl(["finish", w.run().id + "/a"]), /The lead has a now \(not needed\)/),
       );
-    assert.deepEqual(ids(await w.lead.tl("go")), ["b.build.1"]);
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    await pass(b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.deepEqual(
+      [workers.a, b].map(({ cwd }) => fs.existsSync(cwd)),
+      [true, false],
+    );
   });
 
   test("a dropped change can be planned again and starts from nothing", async (t) => {

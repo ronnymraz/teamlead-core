@@ -77,8 +77,9 @@ Workers and reviewers are told to follow the repository's own `AGENTS.md` and `C
 
 - `.teamlead/runs/` in the project holds one JSON file per run. It is never committed.
 - `.teamlead/memory/MEMORY.md` holds what the next lead needs to know. It stays out of Git unless the project already tracks it.
-- The worktrees of a change are removed when it has landed, together with the files in them that Git ignores. A worktree with files that were not committed or commits that are on no branch stays, and the lead names it. Branches and chats stay as well. If you write to the agent that built the change, T3 Code makes its worktree again with its commits. Until then its chat shows no branch and no diff. A change that was dropped keeps its worktrees.
-- `~/.cache/teamlead` holds check results, their logs and, for each repository, the checkout in which changes are combined and checked. Results, logs and checkouts that were not used for 14 days are removed. The folder can be deleted when no run is active.
+- The worktrees of a change are removed when it has landed, together with the files in them that Git ignores. A worktree with files that were not committed or commits that are on no branch stays, and the final report names it. The worktrees of a dropped change and of an agent that did not get to work stay as well.
+- Branches and chats stay. If you write to the agent that built a change, T3 Code makes its worktree again with its commits, unless the repository is not part of the T3 project. Until then its chat shows no diff.
+- `~/.cache/teamlead` holds check results, their logs and, for each repository, the checkout in which changes are combined and checked. Results, logs and checkouts that were not used for 14 days are removed. Its `work` folder holds the worktrees that TeamLead makes itself. Everything else in the cache can be deleted when no run is active.
 
 Boards from earlier versions in `.teamlead/v2` stay on disk and are no longer used.
 

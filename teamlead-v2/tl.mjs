@@ -64,6 +64,10 @@ async function main([...args]) {
   if (["help", "--help", "-h"].includes(command)) return HELP;
   const { flags, rest } = parse(others);
   const [first, ...more] = rest;
+  // Internal, started in the background by other commands, whose folder can be gone by now.
+  if (command === "run-job") return (await import("./jobs.mjs")).runJob(first);
+  if (command === "check-base") return (await import("./land.mjs")).checkBase(first, ...more);
+  if (!workingFolder()) throw new Problem((await import("./text.mjs")).REMOVED);
   const words = more.join(" ");
   const lead = () => import("./lead.mjs");
   const worker = () => import("./worker.mjs");
@@ -114,11 +118,6 @@ async function main([...args]) {
         (await import("./recover.mjs")).recover(workingFolder(), thisThread()) ||
         "No TeamLead role in this thread. Continue normally."
       );
-    // Internal, started in the background by other commands.
-    case "run-job":
-      return (await import("./jobs.mjs")).runJob(first);
-    case "check-base":
-      return (await import("./land.mjs")).checkBase(first, ...more);
     default:
       throw new Problem(`Unknown command "${command}".\n\n${HELP}`);
   }

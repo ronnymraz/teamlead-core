@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setupFor } from "./config.mjs";
 import { cleanEnv, detach, dirty, exclude, git, head, resetTo, treeOf, tryGit } from "./git.mjs";
-import { alive, atomic, CACHE, entries, fail, hash, locked, now, quote, read, sleep } from "./store.mjs";
+import { alive, aside, ASIDE, atomic, CACHE, entries, fail, hash, locked, now, quote, read, sleep } from "./store.mjs";
 
 const jobs = join(CACHE, "jobs");
 const queue = join(CACHE, "queue");
@@ -80,7 +80,7 @@ export function landingState(settings, commit) {
 /** Makes the landing checkout of a repository anew. */
 export function renew(repo, commit) {
   const dir = landingFolder(repo);
-  if (fs.existsSync(dir)) fs.renameSync(dir, `${dir}.old-${Date.now()}`); // Removing a large one takes a minute.
+  if (fs.existsSync(dir)) fs.renameSync(dir, aside(dir));
   detach(repo, dir, commit);
   atomic(marker(dir, "state"), "new");
 }
@@ -90,22 +90,24 @@ export function renew(repo, commit) {
  * they are, because package managers share them between checkouts.
  */
 const DELETE = 'for path; do rm -rf "$path" || { find "$path" -type d -exec chmod u+rwx {} +; rm -rf "$path"; }; done';
-const outOfTheWay = () => entries(landings).flatMap((name) => (/\.old-/.test(name) ? [join(landings, name)] : []));
+/** What was moved aside in a folder. */
+const leftovers = (place) => entries(place).flatMap((name) => (ASIDE.test(name) ? [join(place, name)] : []));
 
-/** Removes a worktree of a repository. Its files are only moved away, see sweep. */
-export function discard(repo, dir) {
-  fs.mkdirSync(landings, { recursive: true, mode: 0o700 });
+/** Removes a worktree of a repository. Its files are only moved to a place where sweep deletes them. */
+export function discard(repo, dir, place) {
   try {
-    fs.renameSync(dir, join(landings, `${hash(dir).slice(0, 16)}.old-${Date.now()}`));
+    fs.renameSync(dir, place);
   } catch {
-    spawnSync("sh", ["-c", DELETE, "sh", dir], { stdio: "ignore" }); // It is on another disk.
+    // Then Git deletes them below, which takes longer.
   }
-  tryGit(repo, "worktree", "remove", "--force", dir); // What Git knows of it.
+  tryGit(repo, "worktree", "remove", "--force", dir);
 }
 
-/** Deletes in the background what was moved away. A large worktree takes a minute, and nobody has to wait for it. */
-export const sweep = () =>
-  spawn("sh", ["-c", DELETE, "sh", ...outOfTheWay()], { detached: true, stdio: "ignore" }).unref();
+/** Deletes in the background what was moved aside in these places. A large worktree takes a minute. */
+export function sweep(places) {
+  const paths = [...new Set(places)].flatMap(leftovers);
+  if (paths.length) spawn("sh", ["-c", DELETE, "sh", ...paths], { detached: true, stdio: "ignore" }).unref();
+}
 
 /** Installs what a checkout needs, and again only when that changes. Returns null when nothing is needed. */
 export async function prepare(dir, settings) {
@@ -404,7 +406,7 @@ function prune() {
       .map((name) => join(folder, name));
   const unused = (path) => Date.now() - (fs.statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > FORTNIGHT;
   const old = [...files(jobs, /^[^.]/), ...files(landings, /^[0-9a-f]+$/)].filter(unused);
-  for (const path of [...old, ...outOfTheWay()]) spawnSync("sh", ["-c", DELETE, "sh", path], { stdio: "ignore" });
+  for (const path of [...old, ...leftovers(landings)]) spawnSync("sh", ["-c", DELETE, "sh", path], { stdio: "ignore" });
 }
 const FORTNIGHT = 14 * 86_400_000;
 

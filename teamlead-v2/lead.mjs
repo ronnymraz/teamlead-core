@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { agentName, parseAgent, savedSettings, SETTINGS, settings } from "./config.mjs";
 import { vacate } from "./folders.mjs";
 import { cleanEnv, contains, exclude, git, MOVE_RUN, tryGit } from "./git.mjs";
-import { landingFolder, stopJobs, sweep } from "./jobs.mjs";
+import { landingFolder, stopJobs } from "./jobs.mjs";
 import { combine, land, landingNow, startingPoint, verify } from "./land.mjs";
 import { assign, inOrder, overlaps, parsePlan } from "./plan.mjs";
 import {
@@ -345,6 +345,7 @@ const tell = (change, message) => {
 
 export async function go({ anyway } = {}) {
   const root = project();
+  process.chdir(root); // The lead can stand in the checkout of a change that it built, and that is removed here.
   let run = current(root);
   const { id } = run;
   const halted = (now) => now.phase === "stopped" && !finished(now);
@@ -373,7 +374,7 @@ export async function go({ anyway } = {}) {
     const next = repos({ changes: run.changes.filter((change) => change.after.some((id) => landed.includes(id))) });
     queue.push(...next.filter((repo) => !queue.includes(repo)));
   }
-  await attempt(() => tidy(root, id, out));
+  await attempt(() => tidy(root, id));
   if (!halted(loadRun(root, id))) await attempt(() => verify(root, id, out));
   if (leads(loadRun(root, id))) {
     await attempt(() => launch(root, id, out, attempt));
@@ -439,14 +440,12 @@ function say(run, out) {
 }
 
 /** Removes the worktrees of what has landed, once. T3 makes one again when somebody writes to its agent. */
-async function tidy(root, id, out) {
+async function tidy(root, id) {
   const run = loadRun(root, id);
-  const landed = run.changes.filter((change) => change.state === "landed" && !change.vacated);
-  for (const change of landed) {
-    out.notes.push(...(await vacate(run, change)));
-    await update(root, id, (fresh) => void Object.assign(get(fresh, change.id), { dir: null, vacated: true }));
+  for (const change of run.changes.filter((entry) => entry.state === "landed" && !entry.stays)) {
+    const stays = await vacate(run, change);
+    await update(root, id, (fresh) => void (get(fresh, change.id).stays = stays));
   }
-  if (landed.length) sweep();
 }
 
 /** Starts planned changes whose turn it is, and repeats launches until their worker starts: a restart can lose the call. */
@@ -862,6 +861,10 @@ export function report(id) {
     ...block(
       "Agents that did not answer",
       notes((change) => change.replaced ?? []),
+    ),
+    ...block(
+      "Worktrees that were not removed",
+      notes((change) => change.stays ?? []),
     ),
     ...block(
       "Checks that failed once and then passed on the same code",

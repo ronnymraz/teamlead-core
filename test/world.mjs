@@ -125,7 +125,8 @@ export class World {
     const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { pulls: [] };
     if (edit) {
       edit(state);
-      fs.writeFileSync(file, JSON.stringify(state));
+      fs.writeFileSync(`${file}.test`, JSON.stringify(state));
+      fs.renameSync(`${file}.test`, file); // In one step, because the stand-in can read it at any moment.
     }
     return state;
   }
@@ -141,7 +142,8 @@ export class World {
     return this.git("show", `${branch}:${file}`);
   }
   close() {
-    spawnSync("find", [this.dir, "-type", "d", "!", "-perm", "-u+w", "-exec", "chmod", "u+w", "{}", "+"]);
+    // One by one, because find can only go into an unreadable folder once it was changed.
+    spawnSync("find", [this.dir, "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", ";"]);
     // Checks in the background can still write here for a moment.
     fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 20 });
   }
@@ -220,10 +222,12 @@ export class Agent {
     const { task, isolation, clientRequestId, target } = call.input;
     const thread = `thread:delegated-task:${clientRequestId}`;
     let cwd = this.cwd;
+    let branch;
     if (isolation === "worktree") {
       const name = clientRequestId.replaceAll("/", "-");
       const { tracked, root } = this.world;
-      const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", `t3/${name}`, dir, "HEAD");
+      branch = `t3/${name}`;
+      const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", branch, dir, "HEAD");
       // A project with several folders gets a checkout of each, placed like the originals.
       const places = tracked.map((repo) => relative(root, repo));
       const folder = `${name}-${createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
@@ -232,8 +236,7 @@ export class Agent {
       for (const place of places) add(join(root, place), join(cwd, place));
     }
     const child = this.world.agent(thread, cwd, PROVIDERS[target.providerInstanceId]);
-    child.target = target;
-    child.parent = this;
+    Object.assign(child, { target, branch, parent: this });
     child.first = command(task);
     this.children[thread] = child;
     child.brief = await child.tl(child.first);
@@ -244,8 +247,7 @@ export class Agent {
     const { root, tracked } = this.world;
     for (const place of ["", ...tracked.map((repo) => relative(root, repo))]) {
       const dir = join(this.cwd, place);
-      const branch = `t3/${this.thread.replace("thread:delegated-task:", "").replaceAll("/", "-")}`;
-      if (!fs.existsSync(dir)) this.world.gitIn(join(root, place), "worktree", "add", "-q", dir, branch);
+      if (!fs.existsSync(dir)) this.world.gitIn(join(root, place), "worktree", "add", "-q", dir, this.branch);
     }
   }
   /** Delivers a t3_thread_send call and returns the child after it ran the command in the message. */

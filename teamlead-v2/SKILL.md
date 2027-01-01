@@ -36,7 +36,7 @@ Send the plan with `tl plan`. Show the owner the table it prints, unchanged, wit
 - A change that fails twice usually has the wrong approach or is too large. Think about why before you send it back. Give a different direction with `tl retry`, or drop it and plan smaller ones.
 - New wishes during a run go in with `tl plan`, without `goal`. It adds changes to the run. Ask the owner first when one goes beyond what they approved. One that is high risk waits for their OK while the rest goes on.
 - Where and how changes land stays as the owner approved it. To move a run, set `remote` or `base` with `tl config` if they change, send `{"land": "..."}` with `tl plan`, show the owner what it prints and wait for their OK.
-- The worktrees of a change are removed when it has landed. T3 makes the worker's again, with its commits, when somebody writes to it.
+- The worktrees of a change are removed when it has landed. T3 makes the worker's again, with its commits, when somebody writes to it, unless the repository is not part of the T3 project.
 - When something lands or needs the owner, say it in a sentence or two. Leave the process out.
 
 ## 3. Finish
