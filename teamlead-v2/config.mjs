@@ -232,24 +232,33 @@ export function detect(repo, ref = "HEAD", saved = {}) {
     hints.push(
       `The detected check does not cover ${rest.slice(0, 5).join(", ")}${rest.length > 5 ? " and others" : ""}. If changes can touch them, set a check and a setup that include them.`,
     );
-  const prepared = saved.setup === "none" ? "" : saved.setup || setup.join(" && ");
+  // The name alone also fits a page about it, a part of an app or a script for Windows. None of these can be started.
+  const starts = (file) =>
+    tryGit(repo, "ls-tree", ref, "--", file).out.startsWith("100755") && text(file).startsWith("#!");
+  const own =
+    !saved.setup && tracked.find((file) => /worktree.*setup|setup.*worktree/i.test(basename(file)) && starts(file));
+  const start = own && (/[^\w./-]/.test(own) ? quote(`./${own}`) : `./${own}`);
+  const prepared = saved.setup ? "" : [...setup, start].filter(Boolean).join(" && ");
+  if (own) {
+    const first = setup.length
+      ? "Keep the detected setup before it unless the script installs the packages itself. Packages that are only linked from the main checkout are not safe, because an install in a worktree can delete them there. "
+      : "";
+    hints.push(
+      `${own} looks like this project's own way to prepare a worktree. ${first}To use it: ${tlConfig(repo, `setup ${quote(prepared)}`)}`,
+    );
+  }
   const local = fs
     .readdirSync(repo)
     .filter((name) => /^\.env(\.|$)/.test(name) || (name === ".venv" && !python))
-    .filter((name) => !all.has(name) && !prepared.includes(name))
+    .filter((name) => !all.has(name))
     .filter((name) => fs.existsSync(join(repo, name))); // It can be a link that leads nowhere.
   if (local.length && (!saved.setup || saved.setup === "none")) {
     const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -sfn" : "cp";
     const command = [prepared, `${copy} "$TEAMLEAD_MAIN/${local[0]}" .`].filter(Boolean).join(" && ");
     hints.push(
-      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one, let the setup bring it: ${tlConfig(repo, `setup ${quote(command)}`)}`,
+      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one${own ? ` and ${own} does not bring it` : ""}, let the setup bring it: ${tlConfig(repo, `setup ${quote(command)}`)}`,
     );
   }
-  const own = tracked.find((file) => /worktree.*setup|setup.*worktree/i.test(basename(file)));
-  if (own && !saved.setup)
-    hints.push(
-      `${own} looks like this project's own way to prepare a worktree. To use it: ${tlConfig(repo, `setup ${quote(`./${own}`)}`)}`,
-    );
   return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };
 }
 

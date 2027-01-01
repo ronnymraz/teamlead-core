@@ -91,12 +91,49 @@ describe("project settings", { concurrency: 6 }, () => {
     assert.deepEqual(detect(w.root).hints, [], "there is nothing to bring along");
   });
 
-  test("a project's own script for new worktrees is pointed out", (t) => {
-    const found = detected(t, { "scripts/worktree_dev_setup.sh": "#!/bin/sh\n" });
+  test("a project's own script for new worktrees is suggested when it can be started, after the detected setup", (t) => {
+    const w = world(t, {
+      files: {
+        "package-lock.json": "{}",
+        "docs/worktree-setup.md": "Start the script in a new worktree.\n",
+        "scripts/worktree_setup.ps1": "param()\n",
+        "scripts/worktree_setup.sh": "#!/bin/sh\n",
+        "src/WorktreeSetupCard.tsx": "export {};\n",
+        "vendor/other/worktree-setup.sh": "#!/bin/sh\n",
+      },
+    });
+    const executable = (...files) => {
+      w.git("add", "--chmod=+x", ...files);
+      w.git("commit", "-qm", "Executable");
+    };
+    assert.deepEqual(detect(w.root).hints, []);
+    executable("docs/worktree-setup.md", "scripts/worktree_setup.ps1", "src/WorktreeSetupCard.tsx", "vendor");
+    assert.deepEqual(detect(w.root).hints, [], "some projects mark every file as executable");
+    executable("scripts/worktree_setup.sh");
+    w.write({ ".env": "KEY=1\n" });
+    const { setup, hints } = detect(w.root);
+    assert.equal(setup, "npm ci", "nothing runs before somebody saves it");
+    const [own, missing, ...others] = hints;
     assert.match(
-      found.hints.join(),
-      /scripts\/worktree_dev_setup\.sh .*config setup '\.\/scripts\/worktree_dev_setup\.sh'/,
+      own,
+      /^scripts\/worktree_setup\.sh .* Keep the detected setup before it .* config setup 'npm ci && \.\/scripts\/worktree_setup\.sh'$/,
     );
+    assert.match(
+      missing,
+      /lack them: \.env\. If the checks need one and scripts\/worktree_setup\.sh does not bring it, .* config setup 'npm ci && \.\/scripts\/worktree_setup\.sh && cp "\$TEAMLEAD_MAIN\/\.env" \.'$/,
+    );
+    assert.deepEqual(others, []);
+    assert.deepEqual(detect(w.root, "HEAD", { setup: "npm ci" }).hints, [], "whoever set that knows better");
+  });
+
+  test("the suggested script for new worktrees prepares a worker's checkout", async (t) => {
+    const script = '#!/bin/sh\necho "$TEAMLEAD_MAIN" > prepared\n';
+    const w = world(t, { files: { ".gitignore": "prepared\n", "bin/setup a worktree": script } });
+    w.git("add", "--chmod=+x", "bin/setup a worktree");
+    w.git("commit", "-qm", "Executable");
+    w.lead.exec("sh", ["-c", (await w.lead.tl([])).match(/To use it: (.*)/)[1]]);
+    const { workers } = await begin(w, [change("a")]);
+    assert.equal(fs.readFileSync(join(workers.a.cwd, "prepared"), "utf8").trim(), w.root);
   });
 
   test("where changes land follows the repository", (t) => {
