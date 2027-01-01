@@ -451,7 +451,7 @@ export function planTable(run, settingsOf) {
 
 /** Text for the pull request. Public, so it names changes and models and nothing else. */
 export function pullRequestText(run, changes, settings, sha) {
-  const title = changes.length === 1 ? changes[0].title : run.goal;
+  const title = (changes.length === 1 ? changes[0].title : run.goal).replace(/\s+/g, " ");
   const lines = changes.map((change) => {
     const fixed = change.findings.filter((finding) => finding.status === "fixed").length;
     return `- **${change.title}.** Built by ${change.builder.model}${change.reviewers.length ? `, reviewed by ${change.reviewers.map((reviewer) => reviewer.agent.model).join(" and ")}` : ""}.${fixed ? ` ${fixed} review finding${fixed === 1 ? " was" : "s were"} fixed.` : ""}`;

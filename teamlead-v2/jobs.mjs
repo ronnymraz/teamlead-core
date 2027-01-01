@@ -108,16 +108,16 @@ const MANIFEST =
 
 /**
  * Starts or joins a job and waits for a while. The returned status is passed, failed or running.
- * That a check or a hook passed is used again unless `again` is set. Any failure runs again up to `retry` times, or else
- * once it was reported.
+ * That a check passed is used again unless `again` is set. Any failure runs again up to `retry` times, or else once it
+ * was reported. What came of a hook counts for one push, and what publishes something always begins anew.
  */
 async function run(job, { retry, again } = {}) {
   await locked(join(jobs, ".lock"), async () => {
     const seen = load(job.key);
     const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
     if (running(seen)) return;
-    if (seen?.status === "passed" && ["check", "hook"].includes(job.kind) && !again) return;
-    if (seen?.status === "failed" && !repeat) return;
+    if (seen?.status === "passed" && (job.kind === "check" ? !again : job.kind === "hook" && !seen.reported)) return;
+    if (seen?.status === "failed" && job.kind !== "send" && !repeat) return;
     if (job.kind !== "send") await stopJobs(job.dir); // That was asked for files or settings that are outdated now.
     start(job, seen);
   });
@@ -146,7 +146,9 @@ async function follow(key) {
   }
 }
 
-const pushed = ({ remote }, commit, branch) => `${quote(remote)} ${quote(`${commit}:refs/heads/${branch}`)}`;
+/** The one branch that a push is about. Git can be set to send tags along, and nobody agreed to those. */
+const pushed = ({ remote }, commit, branch) =>
+  `--no-follow-tags ${quote(remote)} ${quote(`${commit}:refs/heads/${branch}`)}`;
 
 /**
  * The pre-push hook of a project for a commit, started by a push that changes nothing. It can run a whole test suite, so
@@ -178,6 +180,15 @@ export function push(commit, branch, settings, expected) {
   return send(`A push from ${settings.repo}`, command, settings);
 }
 
+/** Opens a pull request for a branch that was pushed. Its text goes in a file, so that the command is one line. */
+export function openPull(branch, { title, body }, settings) {
+  const path = join(jobs, `${hash(body).slice(0, 32)}.md`);
+  atomic(path, body);
+  const place = ["--repo", settings.github, "--head", branch, "--base", settings.base];
+  const command = ["gh pr create", ...[...place, "--title", title, "--body-file", path].map(quote)].join(" ");
+  return send(`A new pull request in ${settings.github}`, command, settings);
+}
+
 /** Lets GitHub merge a pull request that is still at this commit. */
 export function mergePull(url, commit, method, settings) {
   const command = `gh pr merge ${quote(url)} --match-head-commit ${commit} ${method}`;
@@ -207,7 +218,7 @@ export function progress({ started, slots, usual }) {
 function stopped(key) {
   const job = load(key);
   if (job.status !== "running" || running(job)) return job;
-  Object.assign(job, { status: "failed", exit: null });
+  Object.assign(job, { status: "failed", exit: null, failures: 0 }); // It says nothing about what it looked at.
   fs.appendFileSync(job.log, "\nTeamLead: this process was stopped before it finished.\n");
   save(job);
   return job;

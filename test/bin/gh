@@ -31,6 +31,7 @@ const die = (text) => {
   console.error(text);
   process.exit(1);
 };
+const body = () => fs.readFileSync(option("--body-file") === "-" ? 0 : option("--body-file"), "utf8");
 if (option("--repo") && option("--repo") !== "acme/app") die(`unexpected repository ${option("--repo")}`);
 (state.log ??= []).push(`${area} ${action}`);
 const broken = state.failOnce?.[`${area} ${action}`];
@@ -81,20 +82,27 @@ function rebase(base, head) {
 if (area === "repo") {
   console.log(JSON.stringify({ mergeCommitAllowed: !state.squash && !state.rebase, squashMergeAllowed: !state.rebase, rebaseMergeAllowed: true }));
 } else if (action === "list") {
-  console.log(JSON.stringify(state.pulls.filter((entry) => entry.head === option("--head") && entry.state === "OPEN").map(({ url }) => ({ url }))));
+  console.log(JSON.stringify(state.pulls.filter((entry) => entry.head === option("--head") && ["all", entry.state.toLowerCase()].includes(option("--state"))).map(({ url }) => ({ url }))));
 } else if (action === "create") {
   const url = `https://github.com/acme/app/pull/${state.pulls.length + 1}`;
-  state.pulls.push({ url, state: "OPEN", head: option("--head"), base: option("--base"), title: option("--title"), body: fs.readFileSync(0, "utf8") });
+  state.pulls.push({ url, state: "OPEN", head: option("--head"), base: option("--base"), title: option("--title"), body: body() });
   save();
   console.log(url);
 } else if (action === "edit") {
-  Object.assign(pull, { title: option("--title"), body: fs.readFileSync(0, "utf8") });
+  Object.assign(pull, { title: option("--title"), body: body() });
   save();
 } else if (action === "close") {
   pull.state = "CLOSED";
   save();
 } else if (action === "view") {
-  console.log(JSON.stringify(view(pull)));
+  const shown = view(pull);
+  // GitHub can need a moment after a push. Until then a pull request shows the commit before, with its checks.
+  if (state.behind && state.behind.headRefOid !== shown.headRefOid) {
+    Object.assign(shown, state.behind);
+    delete state.behind;
+    save();
+  }
+  console.log(JSON.stringify(shown));
 } else if (action === "merge") {
   const now = view(pull);
   if (now.headRefOid !== option("--match-head-commit")) die("head moved");

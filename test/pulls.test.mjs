@@ -111,7 +111,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     await w.lead.send(message);
     assert.match(workers.a.brief, /The windows check needs CRLF/);
     commit(workers.a, { "a.txt": "a\r\n" });
-    w.github((state) => (state.checks = []));
+    const behind = { headRefOid: published(w, 1), statusCheckRollup: w.github().checks };
+    w.github((state) => Object.assign(state, { checks: [], behind }));
     await submit(await workers.a.send(calls(await workers.a.tl("finish"), "t3_thread_send")[0]), approval());
     await workers.a.tl("finish");
     assert.match(await w.lead.tl("go"), /FINISHED/);
@@ -593,6 +594,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
   /** What a command has to do to wait while "hold" exists, and to show that it got there. */
   const waiting = (w) => `echo x >> '${w.dir}/sending'\nwhile test -e '${w.dir}/hold'; do sleep 0.1; done\n`;
   const reached = (w) => until("go gets there", () => fs.existsSync(join(w.dir, "sending")));
+  /** How often a job has begun so far. */
+  const starts = (w) => jobs(w).reduce((sum, job) => sum + job.number, 0);
 
   /**
    * A run with two changes whose go, as start runs it, waits at one point of publishing the first one: in the project's
@@ -674,7 +677,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     for (const [at, { pulls = 1, merges = 0, late = merges > 0 }] of Object.entries({
       branch: { pulls: 0, late: true },
       "after branch": { pulls: 0 },
-      "pr create": {},
+      "pr create": { late: true },
       "repo view": {},
       "after repo view": {},
       "pr merge": { merges: 1 },
@@ -769,6 +772,67 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl(["continue", "go on"]), /1 of 1 changes landed/);
   });
 
+  for (const both of [false, true])
+    test(`retry ${both ? "does not name a pull request that is replaced" : "names the pull request that has the version before"}`, async (t) => {
+      const w = world(t, { github: true });
+      w.github((state) => (state.queue = true));
+      const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+      await pass(a, { "a.txt": "a\n" });
+      if (both) await pass(b, { "b.txt": "b\n" });
+      await w.lead.tl("go");
+      const out = await w.lead.tl(["retry", "a", "The owner does not want this text."]);
+      assert.equal(/pull\/1 stays open\..*merge queue/.test(out), !both, out);
+      assert.equal(w.github().pulls[0].state, both ? "CLOSED" : "OPEN");
+    });
+
+  test("drop names a finished change of another repository that was planned after it", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const plan = [change("a"), change("b", { repo: w.secondRepository("site"), after: ["a"] })];
+    const { a } = (await begin(w, plan)).workers;
+    await pass(a, { "a.txt": "a\n" });
+    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    await pass(b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl(["drop", "a", "not now"]), /b was planned after it and will go on without it/);
+  });
+
+  test("a stop during the check after a landing says nothing about the base branch, which is checked later", async (t) => {
+    const w = world(t, { github: true, files: HELD, settings: { land: "ask" } });
+    const { a } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    w.mergePull(1);
+    w.pushAsSomeoneElse({ "other.txt": "x\n" });
+    hold(w);
+    const going = w.lead.tl("go");
+    await checking(w);
+    await w.lead.tl(["stop", "wait"]);
+    free(w);
+    assert.doesNotMatch(await going, /fails the checks/);
+    assert.equal(w.run().verify.length, 1);
+    await w.lead.tl(["continue", "go on"]);
+    assert.deepEqual(w.run().verify, []);
+  });
+
+  for (const land of ["push", "pr"])
+    test(`only the branch is pushed where Git is set to send tags along (${land})`, async (t) => {
+      const w = world(t, { github: true, settings: { land } });
+      w.gitIn(w.dir, "config", "--global", "push.followTags", "true");
+      const { a } = (await begin(w, [change("a")])).workers;
+      commit(a, { "a.txt": "a\n" });
+      w.gitIn(a.dir, "tag", "-a", "v9", "-m", "made by the worker");
+      await pass(a);
+      assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+      assert.equal(w.gitIn(bare(w), "tag"), "");
+    });
+
+  test("a push that arrived is recorded at once, also when its answer was lost", async (t) => {
+    const w = world(t, { github: true, settings: { land: "push" } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    fs.writeFileSync(join(bare(w), "hooks/post-receive"), "#!/bin/sh\nkill -9 $PPID\n", { mode: 0o755 });
+    assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+  });
+
   test("a landing that was stopped while its branch was being pushed goes on from there", async (t) => {
     const { w, going } = await sending(t, undefined, "branch");
     await w.lead.tl(["stop", "wait"]);
@@ -788,14 +852,19 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.doesNotMatch(await w.lead.tl(["drop", "b", "not needed"]), /under way/);
   });
 
-  /** The same, and then the agent's tool times out and ends that go. */
-  async function cutOff(t, land) {
-    const begun = ({ root, lead }) =>
-      spawn(process.execPath, [TL, "go"], { cwd: root, env: lead.shell, stdio: "ignore" });
-    const { w, going } = await sending(t, begun, land);
-    const ended = new Promise((done) => going.on("exit", done));
-    going.kill("SIGKILL");
-    await ended;
+  /** A go that can be ended as an agent's tool does it when its time is over. */
+  const begun = ({ root, lead }) =>
+    spawn(process.execPath, [TL, "go"], { cwd: root, env: lead.shell, stdio: "ignore" });
+  const kill = (going) =>
+    new Promise((done) => {
+      going.on("exit", done);
+      going.kill("SIGKILL");
+    });
+
+  /** A run as sending makes it, whose go was ended at that point. */
+  async function cutOff(t, at) {
+    const { w, going } = await sending(t, begun, at);
+    await kill(going);
     return w;
   }
 
@@ -827,9 +896,13 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       const w = await cutOff(t, "pr create");
       await w.lead.tl(["drop", "b", "not needed"]);
       if (dropped) await w.lead.tl(["drop", "a", "the owner does not want it"]);
+      assert.match(
+        await hurried(w.lead).tl("go"),
+        /A new pull request in acme\/app is under way \(running since .*go again to continue/,
+      );
       free(w);
-      await until("it is open", () => w.github().pulls.length === 1);
       const out = await w.lead.tl("go");
+      assert.equal(w.github().log.filter((entry) => entry === "pr create").length, 1);
       assert.match(
         out,
         dropped ? /FINISHED[\s\S]*Closed .*pull\/1\. Dropped: a\./ : /FINISHED[\s\S]*1 of 2 changes landed/,
@@ -840,14 +913,80 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       );
     });
 
-  test("a push that failed after its go was cut off is reported before it is tried again", async (t) => {
+  test("go names a pull request that opened after the run was stopped", async (t) => {
+    const w = await cutOff(t, "pr create");
+    assert.match(await w.lead.tl(["stop", "wait"]), /already under way in .*open its pull request/);
+    free(w);
+    const out = await w.lead.tl("go");
+    assert.deepEqual(
+      calls(out).map(({ tool, input }) => [tool, input.url]),
+      [["link_pull_request", PR]],
+    );
+    assert.match(out, /The run is stopped/);
+  });
+
+  for (const [what, decide, says] of [
+    ["merged", (w) => w.mergePull(1, undefined, "--squash"), /FINISHED[\s\S]*1 of 2 changes landed/],
+    [
+      "closed",
+      (w) => w.github((state) => (state.pulls[0].state = "CLOSED")),
+      /a: Its pull request was closed without merging: .*pull\/1/,
+    ],
+  ])
+    test(`a pull request that the owner ${what} before the next go is found, also when its go was cut off`, async (t) => {
+      const w = await cutOff(t, "pr create");
+      await w.lead.tl(["drop", "b", "not needed"]);
+      free(w);
+      await until("it is open", () => w.github().pulls.length === 1);
+      decide(w);
+      assert.match(await w.lead.tl("go"), says);
+      assert.equal(w.github().pulls.length, 1);
+    });
+
+  test("a pull request that TeamLead closed is not taken for the owner's decision when its go was cut off", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await pass(b, { "b.txt": "b\n" });
+    await w.lead.tl("go");
+    await w.lead.tl(["drop", "b", "not now"]);
+    w.github((state) => (state.during = { "pr close": waiting(w) }));
+    hold(w);
+    const going = begun(w);
+    await reached(w);
+    await kill(going);
+    free(w);
+    await until("it is closed", () => w.github().pulls[0].state === "CLOSED");
+    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2 \(Change a\)/);
+  });
+
+  test("a push that failed after its go was cut off is tried again by the next one", async (t) => {
     const w = await cutOff(t);
     const accept = refusing(w, "too late in the day");
     free(w);
+    await until("the push ends", () => jobs(w).every((job) => job.status !== "running"));
     assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Pushing to origin\/main was refused:[\s\S]*too late in the day/);
     accept();
     assert.match(await w.lead.tl("go"), /LANDED {2}a/);
   });
+
+  for (const land of ["push", "pr"])
+    test(`a push that is tried again asks the hook again (${land})`, async (t) => {
+      const w = world(t, { github: true, settings: { land } });
+      const { a } = (await begin(w, [change("a")])).workers;
+      await pass(a, { "a.txt": "a\n" });
+      w.beforePush("exit 0");
+      const accept = refusing(w, "not now");
+      assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Pushing .* was refused:[\s\S]*not now/);
+      const checks = () => jobs(w).filter((job) => job.kind === "check");
+      const before = checks();
+      accept();
+      w.beforePush("echo 'the release is frozen'\nexit 1");
+      assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Running the pre-push hook .* failed:\nthe release is frozen/);
+      assert.deepEqual(checks(), before, "the checks were repeated");
+      assert.equal(w.gitIn(bare(w), "for-each-ref", "--format=%(refname)"), "refs/heads/main");
+      assert.throws(() => w.gitIn(bare(w), "show", "main:a.txt"));
+    });
 
   test("a hook that failed after its go was cut off is reported before anything is tried again", async (t) => {
     const w = await cutOff(t, "hook");
@@ -855,10 +994,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     fs.appendFileSync(hook, "echo 'too late in the day'\nexit 1\n"); // A shell reads a script as it goes.
     free(w);
     await until("the hook ends", () => jobs(w).every((job) => job.status !== "running"));
-    const ran = () => jobs(w).reduce((sum, job) => sum + job.number, 0);
-    const before = ran();
+    const ran = starts(w);
     assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Running the pre-push hook .* failed:\ntoo late in the day/);
-    assert.equal(ran(), before, "the checks were repeated first");
+    assert.equal(starts(w), ran, "the checks were repeated first");
     fs.writeFileSync(hook, "#!/bin/sh\n");
     assert.match(await w.lead.tl("go"), /LANDED {2}a/);
   });
@@ -884,13 +1022,13 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       await until("the push ends", () => jobs(w).every((job) => job.status !== "running"));
       accept();
       w.pushAsSomeoneElse({ "other.txt": "x\n" }); // What is on the branch now was never checked.
-      const ran = jobs(w).length;
+      const ran = starts(w);
       const out = await w.lead.tl("go");
       assert.match(out, refused ? /^STATUS[\s\S]*The run is stopped/ : /^LANDED {2}a[\s\S]*The run is stopped/);
       assert.deepEqual([calls(out), w.run().phase], [[], "stopped"]);
       assert.equal(w.change("a").state, refused ? "passed" : "landed");
       await w.lead.refuses("go", /The run is stopped/);
-      assert.equal(jobs(w).length, ran, "something was started");
+      assert.equal(starts(w), ran, "something was started");
     });
 
   for (const moved of [false, true])
@@ -1091,7 +1229,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.failOnce = { "pr close": "HTTP 502: Bad Gateway" }));
     const out = await w.lead.tl("go");
     assert.match(out, /NEEDS YOU\n- Could not close .*pull\/1\. Dropped: b\.[\s\S]*go again/);
-    assert.doesNotMatch(out, /Merge the pull request/);
+    assert.equal(w.change("a").next, "A new pull request takes the place of the open one");
     assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2/);
     assert.equal(w.github().pulls[0].state, "CLOSED");
   });

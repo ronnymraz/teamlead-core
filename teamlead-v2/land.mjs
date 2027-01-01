@@ -24,6 +24,7 @@ import {
   landingFolder,
   landingState,
   mergePull,
+  openPull,
   prepare,
   progress,
   push,
@@ -50,7 +51,10 @@ const inFolder = (repo, fn, wait = 15_000) =>
 
 /** Whether something is on its way, after giving a go a moment to tell how it ended. A push can outlive its go. */
 export async function landingNow(root, id, repo) {
-  const look = () => Boolean(sent(repo)) || openLanding(loadRun(root, id), repo)?.status === "sent";
+  const look = () => {
+    const landing = openLanding(loadRun(root, id), repo);
+    return Boolean(landing && (landing.status === "sent" || sent(repo)));
+  };
   return inFolder(repo, look, 5000).catch((error) => (error instanceof Problem ? look() : Promise.reject(error)));
 }
 
@@ -210,7 +214,8 @@ async function conclude(at, run, landing) {
         : `merged, but ${landing.base} does not contain it. Someone may have reset that branch`;
   await update(root, id, (fresh) => {
     openLanding(fresh, repo).state = "closed";
-    if (moved(landing, config)) return; // The owner wants these in another place, so they still have to land there.
+    // TeamLead closed it itself, or the owner wants these in another place. So they still have to land.
+    if ((pull.state === "CLOSED" && landing.status === "closing") || moved(landing, config)) return;
     for (const change of members.map((member) => get(fresh, member.id))) {
       if (change.state !== "passed") continue;
       change.why = `Its pull request was ${how}: ${landing.pr}`;
@@ -224,7 +229,7 @@ async function conclude(at, run, landing) {
 async function withdraw(at, landing, why) {
   const { root, id, repo, out } = at;
   if (landing.pr) {
-    await note(at, { status: "blocked" }); // Nobody should merge it, also when closing it does not work.
+    await note(at, { status: "closing" }); // First, because this can be cut off before the end is recorded.
     const result = gh(["pr", "close", landing.pr, "--comment", why]);
     if (result.code) fail(`Could not close ${landing.pr}. ${why} ${result.err}`);
     out.notes.push(`Closed ${landing.pr}. ${why}`);
@@ -349,9 +354,10 @@ async function blame(at, run, batch) {
   for (const [index, member] of batch.members.entries()) {
     const last = index === batch.members.length - 1;
     const commit = last ? batch.final : (combine(run, onto, get(run, member.id)).commit ?? onto);
-    // A failure from before the base branch was checked can have had another cause, which is repaired by now.
+    // A failure can have had another cause that is repaired by now, when the base branch was checked or this change was
+    // submitted again since.
     const known = knownCheck(commit, config);
-    const again = known?.status === "failed" && known.at < own.at;
+    const again = known?.status === "failed" && [own.at, get(run, member.id).log.at(-1)[0]].some((at) => known.at < at);
     const result = await check(config, commit, { again });
     if (result.status === "running") return void (out.again = searching);
     const left = leftovers(config, base, result);
@@ -425,6 +431,10 @@ function note(at, news, sent) {
 
 // Checks
 
+/** What a job says, unless somebody stopped it. Then nothing follows from it, and the next look begins it again. */
+const unlessStopped = (job) =>
+  job?.exit === null ? fail(`"${job.command}" was stopped before it ended. Log: ${job.log}`) : job;
+
 /**
  * Puts a commit in the landing checkout with everything installed. What ran there before can have left anything, also
  * where nobody looks, and what setup makes can depend on any file of the project. So every check gets a new checkout.
@@ -441,7 +451,7 @@ async function place(config, commit) {
   // Another landing may need what runs here. Its result is kept, so waiting gets everyone further.
   if (job && (job.kind === "hook" || head(dir) !== commit)) return job;
   if (!job && !["new", "setup"].includes(landingState(config, commit))) renew(repo, commit);
-  const ready = await prepare(dir, config);
+  const ready = unlessStopped(await prepare(dir, config));
   if (ready?.status === "failed")
     fail(
       `Preparing a fresh checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log, 15)}\n\nCorrect it with ${text.tlConfig(repo, 'setup "..."')}, or repair this machine. Then run ${text.tl("go")}.`,
@@ -451,20 +461,17 @@ async function place(config, commit) {
 
 /**
  * Checks one commit in the landing checkout. That it passed in its worker's does not count, because files that Git
- * ignores can be why. A failure is repeated once, so an unstable test does not reject a change. With `built` what it
- * built has to be there as well.
+ * ignores can be why. A failure is repeated once, so an unstable test does not reject a change.
  */
-async function check(config, commit, { again, built } = {}) {
+async function check(config, commit, { again } = {}) {
   if (!config.check) return { status: "passed" };
   const known = knownCheck(commit, config);
-  const passed = known?.status === "passed";
-  if (passed && !(built && landingState(config, commit) !== "check")) return known;
-  if (known?.status === "failed" && known.failures > 1 && !again) return known;
+  if (!again && (known?.status === "passed" || (known?.status === "failed" && known.failures > 1))) return known;
   const attempt = async (options) =>
-    (await place(config, commit)) ?? checkTree(landingFolder(config.repo), commit, config, { retry: 2, ...options });
-  const job = await attempt({ again: again || passed });
-  // One that was stopped from outside has no exit code. Whoever stopped it had a reason, so it is not repeated here.
-  return job.status === "failed" && job.failures === 1 && job.exit !== null ? attempt() : job;
+    (await place(config, commit)) ??
+    unlessStopped(await checkTree(landingFolder(config.repo), commit, config, { retry: 2, ...options }));
+  const job = await attempt({ again });
+  return job.status === "failed" && job.failures === 1 ? attempt() : job;
 }
 
 const shown = new Set(); // Failures of a base branch that this command reports. Only the next one repeats them.
@@ -549,9 +556,10 @@ async function hookAllows(at, commit, branch) {
   const { repo, config, out } = at;
   if (!fs.existsSync(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"))) return true;
   const known = knownHook(commit, branch, config);
-  // It begins now, or once more after its failure was reported.
-  if (!known || (known.status === "failed" && known.reported)) {
-    const ready = config.check ? await check(config, commit, { built: true }) : await place(config, commit);
+  // It begins now, unless it has begun for this push already. It can need what the checks built, which may be gone.
+  if ((!known || known.reported) && !["check", "hook"].includes(landingState(config, commit))) {
+    const again = knownCheck(commit, config)?.status === "passed";
+    const ready = config.check ? await check(config, commit, { again }) : await place(config, commit);
     if (ready?.status === "running")
       out.again = `Preparing the checkout for the pre-push hook of ${repo} (${progress(ready)}).`;
     if (ready && ready.status !== "passed") return false; // When its checks fail this time, the next look finds out why.
@@ -579,9 +587,10 @@ async function pushBase(at, batch) {
   if (!(await hookAllows(at, commit, base))) return out.again ? "wait" : "again";
   if (!(await note(at, { status: "sent" }, batch))) return "again";
   const job = await push(commit, base, config, before);
-  if (job.status === "running" || (job.status === "failed" && MOVED.test(said(job)))) return "again";
-  if (job.status === "failed") return `Pushing to ${remote}/${base} was refused:\n${said(job)}`;
-  if (contains(repo, fetchBase(repo, config), commit)) return null;
+  if (job.status === "running") return "again";
+  if (contains(repo, fetchBase(repo, config), commit)) return null; // Also when only the answer was lost.
+  if (job.status === "failed")
+    return MOVED.test(said(job)) ? "again" : `Pushing to ${remote}/${base} was refused:\n${said(job)}`;
   return `${short(commit)} was pushed to ${remote}/${base}, but fetching ${base} from ${remote} does not show it. Find out where the push went, then run ${text.tl("go")} again.`;
 }
 
@@ -653,22 +662,27 @@ function notePull(at, news) {
   return note(at, news);
 }
 
-/** Opens the pull request for what was pushed, or has the open one name what was added to it. */
-async function present(at, landing, commit, { title, body }) {
-  const { github, base } = at.config;
+/**
+ * Opens the pull request for what was pushed, or has the open one name what was added to it. Returns null when it takes
+ * longer.
+ */
+async function present(at, landing, commit, words) {
   const { branch, pr, described } = landing;
   if (pr && described === commit) return landing;
-  const words = ["--title", title, "--body-file", "-"];
-  // Nothing waits for a better text. When this does not work, the next look tries it again.
-  if (pr) return gh(["pr", "edit", pr, ...words], body).code ? landing : note(at, { described: commit });
-  const made = gh(["pr", "create", "--repo", github, "--head", branch, "--base", base, ...words], body);
-  if (made.code) fail(`Could not open the pull request for ${branch}: ${made.err}`);
-  return notePull(at, { pr: made.out.split("\n").at(-1), described: commit });
+  if (pr) {
+    const edited = gh(["pr", "edit", pr, "--title", words.title, "--body-file", "-"], words.body);
+    return edited.code ? landing : note(at, { described: commit }); // Nothing waits for it. The next look tries it again.
+  }
+  const job = await openPull(branch, words, at.config);
+  if (job.status === "running") return null;
+  const urls = said(job).match(/https:\S+\/pull\/\d+/g);
+  if (job.status === "failed" || !urls) fail(`Could not open the pull request for ${branch}: ${said(job)}`);
+  return notePull(at, { pr: urls.at(-1), described: commit });
 }
 
-/** Finds the pull request of a landing branch that a go opened before it was cut off. */
+/** Finds the pull request of a landing branch that a go opened before it was cut off, whatever became of it since. */
 async function findPull(at, landing) {
-  const query = ["--repo", landing.to, "--head", landing.branch, "--state", "open", "--json", "url"];
+  const query = ["--repo", landing.to, "--head", landing.branch, "--state", "all", "--json", "url"];
   const pr = ghJson(["pr", "list", ...query])[0]?.url;
   return pr ? notePull(at, { pr }) : landing;
 }
@@ -709,6 +723,7 @@ async function publish(at, landing, batch) {
   if (!(await pushLanding(at, landing, batch, commit))) return !out.again;
   if (!landing.pr && !wanted(at, batch)) return true; // The push can have taken long.
   landing = await present(at, landing, commit, words);
+  if (!landing) return true;
   /** Leaves the pull request with a reason. T3 wakes the lead when something happens on it, if the lead watches it. */
   const leave = async (status, message, list = out.notes) => {
     await note(at, { status, watched: true, seen: commit });
@@ -736,7 +751,7 @@ async function publish(at, landing, batch) {
       );
     const waited = Date.now() - started;
     const { failed, running } = readChecks(pull);
-    if (failed.length) {
+    if (failed.length && pull.headRefOid === commit) {
       await note(at, { failed: commit });
       return leave(
         "blocked",

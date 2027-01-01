@@ -345,9 +345,8 @@ export async function go({ anyway } = {}) {
   let run = current(root);
   const { id } = run;
   const halted = (now) => now.phase === "stopped" && !finished(now);
-  // What was already on its way when the owner stopped the run is still recorded.
-  const sent = run.landings.some((landing) => landing.state === "open" && landing.status === "sent");
-  if (halted(run) && !sent) fail(STOPPED(run));
+  // What became of a landing that the owner's stop came too late for is still recorded.
+  if (halted(run) && !run.landings.some((landing) => landing.state === "open")) fail(STOPPED(run));
   if (run.phase === "draft" && !finished(run))
     fail(`The plan is waiting for the owner's OK. After they give it: ${APPROVE()}`);
   if (anyway) await update(root, id, (fresh) => void (fresh.anyway = true));
@@ -591,7 +590,14 @@ export async function retry(name, direction, { fresh, agent } = {}) {
     return to(change, change.head ? "fix" : "building", "redirected");
   });
   const out = await go();
-  return later ? `The worker of ${name} gets this when the review that is under way has ended.\n\n${out}` : out;
+  const pull = openPulls(loadRun(root, run.id)).find(({ published }) =>
+    published.members.some(({ id }) => id === name),
+  );
+  return [
+    ...(later ? [`The worker of ${name} gets this when the review that is under way has ended.`] : []),
+    ...(pull ? [staysOpen(pull)] : []),
+    out,
+  ].join("\n\n");
 }
 
 export async function drop(name, why) {
@@ -607,10 +613,11 @@ export async function drop(name, why) {
     await stopWork(change);
     change.why = why?.trim() || null;
     to(change, "dropped");
-    for (const other of next.changes.filter((entry) => entry.state === "planned" && entry.after.includes(name))) {
-      // What the dropped change built on, this one built on as well.
-      other.after = [...new Set(other.after.flatMap((id) => (id === name ? change.after : id)))];
+    for (const other of next.changes.filter((entry) => !INACTIVE.includes(entry.state) && entry.after.includes(name))) {
       freed.push(other.id);
+      // What the dropped change was to build on, this one builds on as well. One that has begun already does.
+      if (other.state === "planned")
+        other.after = [...new Set(other.after.flatMap((id) => (id === name ? change.after : id)))];
     }
     return onward(next);
   });
@@ -623,7 +630,7 @@ export async function drop(name, why) {
     ...(calls.length ? [`Make this call now:\n\n${calls[0]}\n`] : []),
     ...(freed.length
       ? [
-          `${freed.join(", ")} waited for it and will now start without it. Drop or plan ${freed.length > 1 ? "them" : "it"} again if that is wrong.`,
+          `${freed.join(", ")} ${freed.length > 1 ? "were" : "was"} planned after it and will go on without it. If that is wrong, drop ${freed.length > 1 ? "them" : "it"} too.`,
         ]
       : []),
     `Then: ${then}`,
@@ -667,7 +674,11 @@ async function stopWork(change) {
 
 /** What the owner has to know when a command that lands things could not be held back any more. */
 const underWay = (places) =>
-  `A landing was already under way in ${places.join(" and ")} and may still land what it had. Its go tells how it ended, or the next go if that one was cut off.`;
+  `A landing was already under way in ${places.join(" and ")} and may still land what it had or open its pull request. Its go tells how it ended, or the next go if that one was cut off.`;
+
+const openPulls = (run) => run.landings.filter((landing) => landing.state === "open" && landing.pr);
+const staysOpen = ({ pr }) =>
+  `${pr} stays open. GitHub still merges it if it is in a merge queue. Closing it prevents that.`;
 
 export async function stop(why) {
   const root = project();
@@ -688,13 +699,10 @@ export async function stop(why) {
     await stopJobs(landingFolder(repo));
     if (await landingNow(root, run.id, repo)) late.push(repo);
   }
-  const pulls = loadRun(root, run.id).landings.filter((landing) => landing.state === "open" && landing.pr);
   return [
     "Nothing starts or lands until the owner continues it.",
     ...(late.length ? [underWay(late)] : []),
-    ...pulls.map(
-      ({ pr }) => `${pr} stays open. GitHub still merges it if it is in a merge queue. Closing it prevents that.`,
-    ),
+    ...openPulls(loadRun(root, run.id)).map(staysOpen),
     ...(calls.length
       ? [
           `Make these calls now to end the work in progress. Commits and files stay where they are.\n\n${calls.join("\n\n")}`,

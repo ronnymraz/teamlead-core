@@ -3,7 +3,21 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { tail } from "../teamlead-v2/jobs.mjs";
-import { begin, change, checking, commit, free, HELD, hold, hurried, jobs, pass, until, world } from "./world.mjs";
+import {
+  begin,
+  calls,
+  change,
+  checking,
+  commit,
+  free,
+  HELD,
+  hold,
+  hurried,
+  jobs,
+  pass,
+  until,
+  world,
+} from "./world.mjs";
 
 const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : []);
 const alive = (pid) => {
@@ -293,6 +307,49 @@ describe("checks and setup", { concurrency: 6 }, () => {
     const out = await w.lead.tl("go");
     assert.match(out, /1 of 1 changes landed/);
   });
+
+  test("a change that came back because of the machine lands after it was submitted again", async (t) => {
+    const w = world(t, { files: { "check.sh": 'test ! -e "$TEAMLEAD_MAIN/../database-down"\n' } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await idle(w);
+    fs.writeFileSync(join(w.dir, "database-down"), "");
+    await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+    fs.rmSync(join(w.dir, "database-down"));
+    await pass(a);
+    assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+  });
+
+  // Alone a passes and together with b it fails, so go looks for the cause while "hold" exists.
+  const APART = `test -e a.txt -a ! -e b.txt && while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done
+test ! -e a.txt || test ! -e b.txt\n`;
+  for (const [kind, options] of [
+    ["setup", { settings: { setup: 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done' } }],
+    ["check", { files: { "check.sh": APART } }],
+  ])
+    test(`a ${kind} that another lead's stop ended is not taken for one that failed`, async (t) => {
+      const w = world(t, options);
+      const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+      const mine = w.lead;
+      const other = (w.lead = w.agent("lead-2", w.root));
+      await begin(w, [change("c")]);
+      w.lead = mine;
+      await pass(a, { "a.txt": "a\n" });
+      await pass(b, { "b.txt": "b\n" });
+      await idle(w);
+      w.commitAsOwner({ "owner.txt": "x\n" });
+      hold(w);
+      const going = mine.tl("go");
+      const alone = (dir) => fs.existsSync(join(dir, "a.txt")) && !fs.existsSync(join(dir, "b.txt"));
+      const held = (job) => job.kind === kind && job.status === "running" && job.started;
+      await until("it is held", () => jobs(w).some((job) => held(job) && (kind === "setup" || alone(job.dir))));
+      await other.tl(["stop", "wait"]);
+      free(w);
+      const out = await going;
+      assert.match(out, /was stopped before it ended/);
+      assert.doesNotMatch(out, /Correct it|cannot land yet/);
+      assert.match(await mine.tl("go"), /LANDED {2}a|2 of 2 changes landed/);
+    });
 
   test("a new check does not run beside an outdated one in the same checkout", async (t) => {
     // Tests that need a port for themselves, as many server projects have.

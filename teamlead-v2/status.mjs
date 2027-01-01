@@ -38,6 +38,7 @@ const LANDING = {
   ci: ["Landing", "The pull request's checks are running"],
   ask: ["Waiting for you", "Merge the pull request or tell the lead to"],
   blocked: ["Needs the lead", "The pull request cannot merge yet"],
+  closing: ["Landing", "A new pull request takes the place of the open one"],
 };
 
 function view(run, change) {
