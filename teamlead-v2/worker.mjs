@@ -163,6 +163,10 @@ async function submit(found) {
   const checked = config.check ? await runChecks(found, config, commit) : {};
   if (checked.wait) return checked.wait;
   await edit(found, (fresh, whole) => {
+    // The checks can take minutes, and the lead may have handed the change on or redirected it meanwhile.
+    mine(fresh);
+    if (fresh.directions.length !== change.directions.length)
+      fail(`The lead has new direction for you. Run ${text.tlFor(run, change, "start")} and continue from there.`);
     if (checked.flaky) (whole.flaky ??= []).push({ change: change.id, log: checked.flaky });
     if (!fresh.head && fresh.risk === null && fresh.reviewers.length) {
       fresh.risk = riskyPaths(files).length ? "high" : "normal";

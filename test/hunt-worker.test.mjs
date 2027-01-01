@@ -31,4 +31,30 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     await submit(reviewer, approval());
     assert.match(await worker.tl("finish"), /is done/);
   });
+
+  test("a submission that was still checking does not take a change back from its new worker", async (t) => {
+    const w = world(t, { files: { "check.sh": "test ! -e a.txt || sleep 4\n" } });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const late = worker.try("finish");
+    await new Promise((done) => setTimeout(done, 1500));
+    const launched = await w.lead.tl(["retry", "a", "--fresh", "Start with the tests."]);
+    const old = await late;
+    assert.equal(w.change("a").state, "launched", `the old worker moved it on and was told:\n${old.out}`);
+    const { a: next } = await launchAll(w.lead, launched);
+    await pass(next, { "a.txt": "b\n" });
+  });
+
+  test("new direction that arrives while the checks run is not skipped", async (t) => {
+    const w = world(t, { files: { "check.sh": "test ! -e a.txt || sleep 4\n" } });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const late = worker.try("finish");
+    await new Promise((done) => setTimeout(done, 1500));
+    const [message] = calls(await w.lead.tl(["retry", "a", "Write b instead."]), "t3_thread_send");
+    const old = await late;
+    assert.equal(w.change("a").state, "building", `it was submitted anyway:\n${old.out}`);
+    await w.lead.send(message);
+    await pass(worker, { "a.txt": "b\n" });
+  });
 });
