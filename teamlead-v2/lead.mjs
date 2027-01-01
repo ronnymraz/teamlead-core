@@ -596,7 +596,7 @@ export async function retry(name, direction, { fresh, agent } = {}) {
   );
   return [
     ...(later ? [`The worker of ${name} gets this when the review that is under way has ended.`] : []),
-    ...(pull ? [staysOpen(pull)] : []),
+    ...(pull ? [staysOpen(pull, " until the new version is in it")] : []),
     out,
   ].join("\n\n");
 }
@@ -678,8 +678,8 @@ const underWay = (places) =>
   `A landing was already under way in ${places.join(" and ")} and may still land what it had or open its pull request. Its go tells how it ended, or the next go if that one was cut off.`;
 
 const openPulls = (run) => run.landings.filter((landing) => landing.state === "open" && landing.pr);
-const staysOpen = ({ pr }) =>
-  `${pr} stays open. GitHub still merges it if it is in a merge queue. Closing it prevents that.`;
+const staysOpen = ({ pr }, until = "") =>
+  `${pr} stays open. GitHub still merges it if it is in a merge queue or set to merge automatically. To prevent that, take it out of the queue or turn automatic merging off${until}.`;
 
 export async function stop(why) {
   const root = project();
@@ -703,7 +703,7 @@ export async function stop(why) {
   return [
     "Nothing starts or lands until the owner continues it.",
     ...(late.length ? [underWay(late)] : []),
-    ...openPulls(loadRun(root, run.id)).map(staysOpen),
+    ...openPulls(loadRun(root, run.id)).map((pull) => staysOpen(pull)),
     ...(calls.length
       ? [
           `Make these calls now to end the work in progress. Commits and files stay where they are.\n\n${calls.join("\n\n")}`,

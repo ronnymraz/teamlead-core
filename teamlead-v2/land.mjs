@@ -109,7 +109,7 @@ export async function land(root, id, repo, out) {
  */
 async function landAll(given) {
   const { root, id, repo, out } = given;
-  let first = null; // A change that has to land before the others can be judged.
+  let first = null; // What the last pass found to land before everything else.
   // Each pass lands a batch, sends a change back or starts over on a newer base. The limit only stops a runaway loop.
   for (let pass = 0; pass < 20; pass++) {
     // What is on its way decides first, also when the go that sent it was cut off.
@@ -127,10 +127,19 @@ async function landAll(given) {
     if (landing?.status === "sent") Object.assign(landing, await note(at, { status: "checking" })); // It did not arrive.
     if (!mayLand(run, repo)) return;
 
+    if (first && !stands(run, at, { members: first })) first = null; // One of them was dropped or goes back.
     const batch = await choose(at, run, landing, first);
+    first = null;
     if (!batch) continue;
-    if (!batch.members.length) return;
-    if (landing?.published && !contains(repo, batch.commit, landing.published.commit)) {
+    if (!batch.members.length) {
+      const found = await blame(at, run, batch);
+      if (!found) return;
+      first = found.first;
+      continue;
+    }
+    const own = kept(config, landing);
+    const joined = own && !batch.members.every(({ id }) => own.includes(id));
+    if (landing?.published && (joined || !contains(repo, batch.commit, landing.published.commit))) {
       await withdraw(at, landing, "What is ready to land now differs from it, so a new one takes its place.");
       continue;
     }
@@ -263,20 +272,51 @@ function outdated(run, config, base, change) {
   return { why: `It contains commits of ${gone.id} that ${why}.`, since: ownStart(change, built[gone.id]) };
 }
 
-/**
- * Decides what to land now: every passed change that waits for nothing else, merged onto the base branch.
- * What is being checked already lands first, or nothing would land while more changes keep passing their reviews.
- * A pull request stays as it is, so its checks are not restarted, unless one of its changes has a new version, its
- * checks failed anyway or the owner has not been asked about a newer change yet. Then it gets further commits.
- */
-async function choose(at, run, landing, first) {
-  const { repo, config, base } = at;
+/** The passed changes of a repository that wait for nothing else, in an order in which they can land. */
+function landable(run, repo) {
   const all = [];
   for (const change of inOrder(run.changes)) {
     const settled = (id) => INACTIVE.includes(get(run, id).state) || all.some((other) => other.id === id);
     if (change.repo === repo && change.state === "passed" && change.after.every(settled)) all.push(change);
   }
-  const ready = all.some((change) => change.id === first) ? all.filter((change) => change.id === first) : all;
+  return all;
+}
+
+/**
+ * The changes that nothing may join in an open pull request, or null. With `ask` others review it, and some of them only
+ * once.
+ */
+const kept = ({ land }, landing) =>
+  land === "ask" && landing?.pr ? landing.published.members.map(({ id }) => id) : null;
+
+/** The version of a change that something was found out about. */
+const version = ({ id, head }) => ({ id, head });
+
+/** Some of the ready changes, with everything that they build on and that has not landed yet. */
+function together(ready, ids) {
+  const wanted = new Set(ids);
+  for (const { id, after } of ready.toReversed()) if (wanted.has(id)) after.forEach((other) => wanted.add(other));
+  return ready.filter(({ id }) => wanted.has(id));
+}
+
+/**
+ * Decides what to land now: every passed change that waits for nothing else, merged onto the base branch.
+ * What is being checked already lands first, or nothing would land while more changes keep passing their reviews.
+ * A pull request stays as it is, so its checks are not restarted, unless one of its changes has a new version or its
+ * checks failed anyway. Then it gets further commits. Where nothing may join it, it waits for its own changes, and what
+ * else is ready goes into the next one. `first` is what has to land before everything else.
+ * Returns no members when nothing can land now, with `back` to return a change that conflicts to its worker.
+ */
+async function choose(at, run, landing, first) {
+  const { repo, config, base } = at;
+  const published = landing?.published;
+  const all = landable(run, repo);
+  const ids = first?.map(({ id }) => id) ?? kept(config, landing);
+  const ready = ids ? together(all, ids) : all;
+  if (ids && !first && !ids.every((id) => ready.some((change) => change.id === id))) {
+    await note(at, { status: "waiting" });
+    return { members: [] };
+  }
   const undone = (change) => outdated(run, config, base, change);
   const same = (now, then) => now === then;
   // Where the owner took commits off the base branch, what was put together with them would bring them back.
@@ -289,9 +329,8 @@ async function choose(at, run, landing, first) {
   if (["running", "passed"].includes(known) && holds(landing, same) && !ready.some(undone))
     return { members: landing.members, commit: begun, final: begun, onto: base };
 
-  const published = landing?.published;
   // A change that repairs failed checks of the pull request has to join it, or neither of them ever lands.
-  const open = config.land === "ask" || landing?.failed === published?.commit;
+  const open = first || landing?.failed === published?.commit;
   if (holds(published, same) && !(open && ready.length > published.members.length) && !ready.some(undone)) {
     const final = merge(repo, base, published.commit, `Merge ${short(base)} into ${landing.branch}`).commit;
     if (final) return { members: published.members, commit: published.commit, final, onto: published.onto };
@@ -311,10 +350,10 @@ async function choose(at, run, landing, first) {
       const reason = `It conflicts with ${others} in ${result.conflicts.join(", ")}.`;
       // Where GitHub only rebases, it drops merges, and with them how this is resolved.
       const rebases = ["pr", "ask"].includes(config.land) && mergeMethods(config).join() === REBASE;
-      await sendBack(at, run, change, members, commit, reason, rebases && ownStart(change, change.from));
-      return null;
+      const start = rebases && ownStart(change, change.from);
+      return { members: [], back: () => sendBack(at, run, change, members, commit, reason, start) };
     }
-    members.push({ id: change.id, head: change.head });
+    members.push(version(change));
     commit = result.commit;
   }
   if (holds(published, (now, then) => contains(repo, now, then)))
@@ -332,27 +371,41 @@ function leftovers(config, base, job) {
 }
 
 /**
- * Finds the change that makes a combination fail and returns it to its worker, or names the one that has to land
- * first. Returns nothing when this has to wait.
+ * Decides what follows when nothing can land as it is: a batch failed its checks, a change conflicts and goes `back`, or
+ * an open pull request waits. Returns { first } with what has to land before everything else, {} to go on, or nothing
+ * when this has to wait.
  */
 async function blame(at, run, batch) {
-  const { repo, config, base, out } = at;
-  const own = await baseCheck(at, base);
-  const searching = `${names(batch.members)} did not pass the checks together. Finding out which change causes it.`;
-  if (own.status === "running") return void (out.again = searching);
-  if (own.status === "failed") {
-    // The lead has let changes start on a branch that fails. One that repairs it does not wait for the others.
-    for (const { id } of run.anyway && batch.members.length > 1 ? batch.members : []) {
-      const alone = combine(run, base, get(run, id)).commit;
-      const result = alone && (await check(config, alone));
-      if (result?.status === "running") return void (out.again = searching);
-      if (result?.status === "passed") return { first: id };
+  const { root, id, repo, config, base, out } = at;
+  const failed = batch.members.length > 0;
+  const ready = landable(run, repo);
+  const wait = () =>
+    void (out.again = failed
+      ? `${names(batch.members)} did not pass the checks together. Finding out which change causes it.`
+      : `Finding out whether a change repairs ${config.base}.`);
+  // With `anyway` the lead has let changes start on a branch that fails, and what repairs it can be among them.
+  const own = failed || (run.anyway && ready.length) ? await baseCheck(at, base) : null;
+  if (own?.status === "running") return wait();
+  if (own?.status === "failed") {
+    // Only what repairs it can land there: everything that is ready together, or one change with what it builds on.
+    for (const some of run.anyway ? [ready, ...ready.map(({ id }) => together(ready, [id]))] : []) {
+      const commit = some.reduce((onto, change) => onto && combine(run, onto, change).commit, base);
+      const result = commit && (await check(config, commit));
+      if (result?.status === "running") return wait();
+      if (result?.status === "passed" && !leftovers(config, base, result).length) return { first: some.map(version) };
     }
-    out.decisions.push(
-      `The checks fail on ${config.base} itself, so nothing can land. ${text.repairBase(config, own, tail(own.log, 15))}`,
-    );
-    return null;
+    if (!batch.back) {
+      const why = text.repairBase(config, own, tail(own.log, 15));
+      return void out.decisions.push(`The checks fail on ${config.base} itself, so nothing can land. ${why}`);
+    }
   }
+  if (batch.back) {
+    // These checks can take minutes. What is ready or on the base branch by then can be what repairs it.
+    const now = () => landable(loadRun(root, id), repo).map(version);
+    if (!own || (fetchBase(repo, config) === base && isDeepStrictEqual(now(), ready.map(version)))) await batch.back();
+    return {};
+  }
+  if (!failed) return null;
   let onto = base;
   for (const [index, member] of batch.members.entries()) {
     const last = index === batch.members.length - 1;
@@ -362,7 +415,7 @@ async function blame(at, run, batch) {
     const known = knownCheck(commit, config);
     const again = known?.status === "failed" && [own.at, get(run, member.id).log.at(-1)[0]].some((at) => known.at < at);
     const result = await check(config, commit, { again });
-    if (result.status === "running") return void (out.again = searching);
+    if (result.status === "running") return wait();
     const left = leftovers(config, base, result);
     if (result.status === "failed" || left.length) {
       const earlier = batch.members.slice(0, index);
@@ -385,15 +438,16 @@ async function blame(at, run, batch) {
  * Returns a change to its worker, to be made to work on top of everything it has to land with. With `since` only its
  * commits after that one are taken along.
  */
-function sendBack({ root, id, repo, base }, run, { id: name, head }, earlier, onto, reason, since) {
+function sendBack(at, run, { id: name, head }, earlier, onto, reason, since) {
+  const { root, id, repo, base } = at;
   const commit = since ? onto : linked(repo, onto, head, squashes(run, repo));
   const how = since ? `rebase --onto ${commit} ${since}` : `merge ${commit}`;
   const done = !since && contains(repo, head, commit);
   const modules = tryGit(repo, "cat-file", "-e", `${onto}:.gitmodules`).code === 0;
   const command = `Run "git ${how}"${modules ? ', then "git submodule update --init --recursive"' : ""}`;
   return update(root, id, (fresh) => {
+    if (!stands(fresh, at, { members: [...earlier, { id: name, head }] })) return;
     const change = get(fresh, name);
-    if (!mayLand(fresh, repo) || change.state !== "passed" || change.head !== head) return;
     change.after = [...new Set([...change.after, ...earlier.map((member) => member.id)])];
     change.built = { ...change.built, ...Object.fromEntries(earlier.map((member) => [member.id, member.head])) };
     change.task = `${reason} ${done ? "Correct that" : `${command}, make it work on top of that`} and commit.`;
@@ -722,6 +776,7 @@ async function publish(at, landing, batch) {
   const run = loadRun(root, id);
   const changes = batch.members.map((member) => get(run, member.id));
   const words = text.pullRequestText(run, changes, config, short(batch.final));
+  const asks = config.land === "ask";
   let { commit } = landing;
   if (!(await pushLanding(at, landing, batch, commit))) return !out.again;
   if (!landing.pr && !wanted(at, batch)) return true; // The push can have taken long.
@@ -731,7 +786,8 @@ async function publish(at, landing, batch) {
   const leave = async (status, message, list = out.notes) => {
     await note(at, { status, watched: true, seen: commit });
     list.push(message);
-    const until = config.land === "ask" ? "checks" : "merged"; // How long T3 shows this thread as working.
+    if (asks) out.notes.push(text.pullRules(config));
+    const until = asks ? "checks" : "merged"; // How long T3 shows this thread as working.
     const watch = text.call("watch_pull_request", { url: landing.pr, until });
     if (landing.watched)
       out.notes.push(`Only T3 can wake you for this. If this thread does not watch it yet: ${watch}`);
@@ -756,9 +812,12 @@ async function publish(at, landing, batch) {
     const { failed, running } = readChecks(pull);
     if (failed.length && pull.headRefOid === commit) {
       await note(at, { failed: commit });
+      const repair = asks
+        ? "have one of their workers repair it as well, because no other change joins this pull request"
+        : "plan a change that repairs it, and it joins this pull request";
       return leave(
         "blocked",
-        `Checks failed on ${landing.pr}: ${failed.join(", ")}. Read their logs. If one of ${names(batch.members)} caused it: ${text.tl('retry ID "what failed and why"')}. If the cause is older than these changes, plan a change that repairs it, and it joins this pull request. If the owner says to merge anyway, merge the pull request yourself and run this again.`,
+        `Checks failed on ${landing.pr}: ${failed.join(", ")}. Read their logs. If one of ${names(batch.members)} caused it: ${text.tl('retry ID "what failed and why"')}. If the cause is older than these changes, ${repair}. If the owner says to merge anyway, merge the pull request yourself and run this again.`,
         out.decisions,
       );
     }
@@ -780,7 +839,7 @@ async function publish(at, landing, batch) {
       continue;
     }
     if (!wanted(at, batch)) return true;
-    if (config.land === "ask") {
+    if (asks) {
       const number = Number(landing.pr.split("/").at(-1));
       const merging = text.call("pull_request_merge", { repository: config.github, number, expectedHeadSha: commit });
       const titles = changes.map((change) => change.title).join("; ");

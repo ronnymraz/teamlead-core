@@ -651,21 +651,96 @@ describe("landing", { concurrency: 6 }, () => {
     assert.equal(fs.readFileSync(join(w.dir, "checked"), "utf8").trim().split("\n").at(-1), newest);
   });
 
-  test("a change that repairs the base branch lands although another one that is ready does not fit", async (t) => {
-    const check = `! grep -q syntax-error *.txt || exit 1
+  for (const [what, work, more, told] of [
+    ["fails with it", { "a.use": "v1\n" }, {}, /pass on your branch but fail together with the current main\./],
+    [
+      "conflicts with it",
+      { "base.txt": "a\n" },
+      { "base.txt": "fix\n" },
+      /conflicts with what is now on the base branch/,
+    ],
+  ])
+    test(`a repair of the base branch lands with what it builds on, although another change ${what}`, async (t) => {
+      const check = `! grep -q syntax-error *.txt || exit 1
 for file in *.use; do test ! -e $file || cmp -s $file api.txt || exit 1; done\n`;
-    const w = world(t, { files: { "api.txt": "v1\n", "check.sh": check } });
-    const { a } = (await begin(w, [change("a")])).workers;
-    await pass(a, { "a.use": "v1\n" });
-    w.commitAsOwner({ "api.txt": "v2\n", "main.txt": "syntax-error\n" });
-    assert.match(await w.lead.tl("go"), /The checks fail on main itself/);
-    await w.lead.tl("plan", { changes: [change("fix")] });
-    const { fix } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
-    await pass(fix, { "main.txt": "fine\n" });
-    const out = await w.lead.tl("go");
-    assert.match(out, /LANDED {2}fix\n/);
-    await w.lead.send(calls(out, "t3_thread_send")[0]);
-    assert.match(a.brief, /The checks pass on your branch but fail together with the current main\./);
+      const w = world(t, { files: { "api.txt": "v1\n", "check.sh": check } });
+      const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+      await pass(a, work);
+      await pass(b, { "b.txt": "b\n" });
+      w.commitAsOwner({ "api.txt": "v2\n", "main.txt": "syntax-error\n" });
+      assert.match(await w.lead.tl("go"), /The checks fail on main itself/);
+      await w.lead.tl("plan", { changes: [change("fix", { after: ["b"] })] });
+      const { fix } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
+      await pass(fix, { "main.txt": "fine\n", ...more });
+      const out = await w.lead.tl("go");
+      assert.match(out, /LANDED {2}b, fix\n/);
+      const [first] = w.run().landings.map((landing) => landing.members.map((member) => member.id));
+      assert.deepEqual(first, ["b", "fix"], "everything that lands is named");
+      await w.lead.send(calls(out, "t3_thread_send")[0]);
+      assert.match(a.brief, told);
+    });
+
+  for (const [what, more, meanwhile, happened, end] of [
+    [
+      "another change repairs it",
+      {},
+      (w, { fix }) => pass(fix, { fixed: "x\n" }),
+      (w) => w.change("fix").state === "passed",
+      /LANDED {2}fix, a\n/,
+    ],
+    [
+      "the owner repairs it",
+      { "base.txt": "owner\n" },
+      (w) => w.git("revert", "--no-edit", "HEAD"),
+      () => true,
+      /LANDED {2}a\n/,
+    ],
+    [
+      "one of them is dropped",
+      {},
+      (w) => w.lead.tl(["drop", "a", "not now"]),
+      (w) => w.change("a").state === "dropped",
+      /- b: Ready\./,
+    ],
+  ])
+    test(`changes that conflict are looked at again when ${what} while the base branch is checked`, async (t) => {
+      const check = `test -e broken && test ! -e fixed || exit 0
+while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done\nexit 1\n`;
+      const w = world(t, { files: { "check.sh": check } });
+      const { workers } = await begin(w, [change("a"), change("b"), change("fix")]);
+      for (const id of ["a", "b"]) await pass(workers[id], { "base.txt": `${id}\n` });
+      w.commitAsOwner({ broken: "x\n", ...more });
+      hold(w);
+      const going = w.lead.tl("go --anyway");
+      await checking(w);
+      const done = meanwhile(w, workers); // It can wait for the landing.
+      await until(what, () => happened(w));
+      free(w);
+      const [out] = await Promise.all([going, done]);
+      assert.match(out, end);
+      for (const message of calls(out, "t3_thread_send")) {
+        const [, commit] = (await w.lead.send(message)).brief.match(/Run "git merge (\w+)"/);
+        const files = w.git("ls-tree", "--name-only", commit).split("\n");
+        assert.ok(!files.includes("broken") || files.includes("fixed"), "a worker has to build on what is broken");
+      }
+    });
+
+  test("a change is not sent back for another one that is dropped while the cause of a failure is searched", async (t) => {
+    const check = `case "$PWD" in */landing/*) test -e b.txt || : > "$TEAMLEAD_MAIN/../alone" ;; esac
+while test -e "$TEAMLEAD_MAIN/../hold" -a ! -e b.txt; do sleep 0.1; done\ntest ! -e a.txt || test ! -e b.txt\n`;
+    const w = world(t, { files: { "check.sh": check } });
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    await pass(b, { "b.txt": "b\n" });
+    fs.rmSync(join(w.dir, "alone"), { force: true });
+    hold(w);
+    const going = w.lead.tl("go");
+    await until("a is checked without b", () => fs.existsSync(join(w.dir, "alone")));
+    const dropping = w.lead.tl(["drop", "a", "not now"]);
+    await until("a is dropped", () => w.change("a").state === "dropped");
+    free(w);
+    await Promise.all([going, dropping]);
+    assert.match(await going, /FINISHED[^]*- Change b: landed/);
   });
 
   test("changes that pass while others are checked for landing do not make those wait", async (t) => {

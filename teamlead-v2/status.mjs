@@ -39,6 +39,7 @@ const LANDING = {
   ask: ["Waiting for you", "Merge the pull request or tell the lead to"],
   blocked: ["Needs the lead", "The pull request cannot merge yet"],
   closing: ["Landing", "A new pull request takes the place of the open one"],
+  waiting: ["Landing", "Its pull request waits for a new version of another change in it"],
 };
 
 function view(run, change) {
@@ -70,7 +71,9 @@ function view(run, change) {
       if (question(run, change)) return ["Waiting for you", `Lands after your OK: ${question(run, change)}`];
       const { status, pr } = landingOf(run, change) ?? {};
       if (status === "blocked" && !pr) return ["Needs the lead", "It cannot land yet"];
-      return LANDING[status] ?? ["Ready", "Lands next"];
+      const earlier = run.landings.find((landing) => landing.state === "open" && landing.repo === change.repo)?.pr;
+      const waits = earlier && run.places[change.repo].land === "ask"; // Otherwise it can still join that one.
+      return LANDING[status] ?? ["Ready", waits ? `Lands after ${earlier}` : "Lands next"];
     }
     case "landed":
       return ["Landed", change.pr ?? ""];
