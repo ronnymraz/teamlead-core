@@ -66,7 +66,7 @@ The default for `land` is `pr` on GitHub, `ask` when merging looks like it deplo
 
 A run lands where and how its plan said when you approved it. If `land`, `base`, `remote` or the address of that remote change later, the open run follows only after the lead shows you a new plan for it and you agree.
 
-Changes are combined and checked in a separate checkout. Before each check there, TeamLead removes all files that Git ignores and `setup` did not create. To keep a build cache from one check to the next, put it outside the checkout, for example with `CARGO_TARGET_DIR`.
+Changes are combined and checked in a separate checkout. Each of these checks gets a new one, in which `setup` runs first. To keep a build cache from one check to the next, put it outside the checkout, for example with `CARGO_TARGET_DIR`.
 
 A project can add rules for every worker in `.teamlead/rules.md`.
 
@@ -74,7 +74,7 @@ A project can add rules for every worker in `.teamlead/rules.md`.
 
 - `.teamlead/runs/` in the project holds one JSON file per run. It is never committed.
 - `.teamlead/memory/MEMORY.md` holds what the next lead needs to know. It stays out of Git unless the project already tracks it.
-- `~/.cache/teamlead` holds check results, their logs and, for each repository, the clean checkout in which changes are combined and checked. It can be deleted when no run is active.
+- `~/.cache/teamlead` holds check results, their logs and, for each repository, the checkout in which changes are combined and checked. Results, logs and checkouts that were not used for 14 days are removed. The folder can be deleted when no run is active.
 
 Boards from earlier versions in `.teamlead/v2` stay on disk and are no longer used.
 

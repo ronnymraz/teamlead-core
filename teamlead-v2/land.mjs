@@ -12,7 +12,6 @@ import {
   linked,
   merge,
   MOVE_RUN,
-  resetTo,
   short,
   tryGit,
   tryRun,
@@ -22,11 +21,14 @@ import {
   jobIn,
   knownCheck,
   landingFolder,
+  landingState,
+  mergePull,
   prepare,
   progress,
   push,
-  pushing,
-  reuse,
+  renew,
+  said,
+  sending,
   setupFails,
   stopJobs,
   tail,
@@ -96,8 +98,8 @@ async function landAll(given) {
   // Each pass lands a batch, sends a change back or starts over on a newer base. The limit only stops a runaway loop.
   for (let pass = 0; pass < 20; pass++) {
     // What is on its way decides first, also when the go that sent it was cut off.
-    const sending = await pushing(repo);
-    if (sending) return void (out.again = `A push from ${repo} is under way (${progress(sending)}).`);
+    const job = await sending(repo);
+    if (job) return void (out.again = `${job.what} is under way (${progress(job)}).`);
     const run = loadRun(root, id);
     const landing = openLanding(run, repo);
     if (!mayLand(run, repo) && !landing) return;
@@ -106,6 +108,7 @@ async function landAll(given) {
     const at = { ...given, config, place: run.places[repo], base };
     // What has happened is recorded in a stopped run too.
     if (landing && (await conclude(at, run, landing))) continue;
+    if (landing?.status === "sent") Object.assign(landing, await note(at, { status: "checking" })); // It did not arrive.
     if (!mayLand(run, repo)) return;
 
     const batch = await choose(at, run, landing, first);
@@ -134,8 +137,9 @@ async function landAll(given) {
     const saved = await note(at, batch);
     if (contains(repo, base, batch.final)) continue; // Someone already merged it.
     if (config.land === "local" || config.land === "push") {
-      const from = config.land === "push" && (await pushFrom(config, batch.final));
-      if (!wanted(at, batch)) continue;
+      const from = config.land === "push" && (await pushFrom(at, batch.final));
+      if (from === null && out.again) return;
+      if (from === null || !wanted(at, batch)) continue;
       await note(at, { status: "sent" });
       const problem = from ? await pushBase(at, batch.final, from) : moveLocal(at, batch.final);
       if (problem === "running") continue;
@@ -157,11 +161,12 @@ async function landAll(given) {
   );
 }
 
-/** Whether a batch may still land, and where this pass would put it. */
-function wanted({ root, id, repo, place }, { members }) {
+/** Whether a batch may still land where this pass would put it, without bringing back what the owner took off there. */
+function wanted({ root, id, repo, place, config, base }, { members }) {
   const run = loadRun(root, id);
   const unchanged = ({ id, head }) => get(run, id).state === "passed" && get(run, id).head === head;
-  return mayLand(run, repo) && isDeepStrictEqual(run.places[repo], place) && members.every(unchanged);
+  const same = mayLand(run, repo) && isDeepStrictEqual(run.places[repo], place) && members.every(unchanged);
+  return same && contains(repo, fetchBase(repo, config), base);
 }
 
 /** Whether the base branch has what a landing was made for. After a merge GitHub can need a moment to show it. */
@@ -176,6 +181,9 @@ async function arrived({ repo, config, base }, landing, pull) {
   }
 }
 
+/** Whether changes land somewhere else now than when a landing began. */
+const moved = (landing, config) => ["remote", "base", "to"].some((key) => landing[key] !== config[key]);
+
 /** Ends a landing that arrived, was closed or is given up. Returns false while it is still going on. */
 async function conclude(at, run, landing) {
   const { root, id, repo, config } = at;
@@ -185,11 +193,10 @@ async function conclude(at, run, landing) {
     return true;
   }
   const members = landing.published?.members ?? landing.members;
-  const moved = ["remote", "base", "to"].some((key) => landing[key] !== config[key]);
   if (!pull || pull.state === "OPEN") {
     // One that was planned again after it was dropped has no version yet.
     const dropped = members.map((member) => get(run, member.id)).filter((one) => one.state === "dropped" || !one.head);
-    if (!dropped.length && !(moved && mayLand(run, repo))) return false;
+    if (!dropped.length && !(moved(landing, config) && mayLand(run, repo))) return false;
     await withdraw(at, landing, dropped.length ? `Dropped: ${names(dropped)}.` : "Changes land somewhere else now.");
     return true;
   }
@@ -201,7 +208,7 @@ async function conclude(at, run, landing) {
         : `merged, but ${landing.base} does not contain it. Someone may have reset that branch`;
   await update(root, id, (fresh) => {
     openLanding(fresh, repo).state = "closed";
-    if (moved) return; // The owner wants these changes in another place, so they still have to land there.
+    if (moved(landing, config)) return; // The owner wants these in another place, so they still have to land there.
     for (const change of members.map((member) => get(fresh, member.id))) {
       if (change.state !== "passed") continue;
       change.why = `Its pull request was ${how}: ${landing.pr}`;
@@ -226,17 +233,24 @@ async function withdraw(at, landing, why) {
 /** Where the work of a change itself begins, given a commit that it was built on. */
 const ownStart = ({ repo, base }, commit) => (contains(repo, base, commit) ? base : commit);
 
-/** Commits in a change that must not land with it, or null: what the owner undid, or a change that was given up. */
+/** Commits in a change that must not land with it, or null: what the owner took back, or a change that was given up. */
 function outdated(run, config, base, change) {
   const { repo, head, from, built = {} } = change;
   const stale = (commit) => commit && contains(repo, head, commit) && !contains(repo, base, commit);
   if (stale(from))
     return { why: `It contains commits that are not on ${config.base} any more.`, since: ownStart(change, from) };
+  // What landed somewhere else, before the owner moved the run, still belongs to what was built on it.
+  const reverted = ({ landed }) =>
+    landed && !contains(repo, base, landed) && !run.landings.some((one) => one.landed === landed && moved(one, config));
   const gone = change.after
     .map((id) => get(run, id))
-    .find(({ id, state, head }) => stale(built[id]) && (state === "dropped" || !contains(repo, head, built[id])));
+    .find((one) => {
+      const then = built[one.id];
+      return stale(then) && (one.state === "dropped" || reverted(one) || !contains(repo, one.head, then));
+    });
   if (!gone) return null;
-  return { why: `It contains commits of ${gone.id} that will not land.`, since: ownStart(change, built[gone.id]) };
+  const why = gone.landed ? `are not on ${config.base} any more` : "will not land";
+  return { why: `It contains commits of ${gone.id} that ${why}.`, since: ownStart(change, built[gone.id]) };
 }
 
 /**
@@ -360,7 +374,7 @@ async function blame(at, run, batch) {
  * Returns a change to its worker, to be made to work on top of everything it has to land with. With `since` only its
  * commits after that one are taken along.
  */
-function sendBack({ root, id, repo }, run, { id: name, head }, earlier, onto, reason, since) {
+function sendBack({ root, id, repo, base }, run, { id: name, head }, earlier, onto, reason, since) {
   const commit = since ? onto : linked(repo, onto, head, squashes(run, repo));
   const how = since ? `rebase --onto ${commit} ${since}` : `merge ${commit}`;
   const done = !since && contains(repo, head, commit);
@@ -373,6 +387,7 @@ function sendBack({ root, id, repo }, run, { id: name, head }, earlier, onto, re
     change.built = { ...change.built, ...Object.fromEntries(earlier.map((member) => [member.id, member.head])) };
     change.task = `${reason} ${done ? "Correct that" : `${command}, make it work on top of that`} and commit.`;
     change.onto = { commit, how };
+    change.from = base; // The worker takes it in now, and the owner can take it back before this is submitted again.
     if (since) change.base = onto;
     change.message = {
       number: (change.message?.number ?? 0) + 1,
@@ -404,7 +419,8 @@ const note = ({ root, id, repo, config: { remote, base, to } }, news) =>
 // Checks
 
 /**
- * Puts a commit in the landing checkout with everything installed and nothing else in it.
+ * Puts a commit in the landing checkout with everything installed. What ran there before can have left anything, also
+ * where nobody looks, and what setup makes can depend on any file of the project. So every check gets a new checkout.
  * Returns what still has to end there first, if anything.
  */
 async function place(config, commit) {
@@ -416,33 +432,30 @@ async function place(config, commit) {
     await stopJobs(dir);
   const job = jobIn(dir);
   // Another landing may need what runs here. Its result is kept, so waiting gets everyone further.
-  if (job && (job.kind === "push" || head(dir) !== commit)) return job;
-  if (!job && !reuse(dir, config, commit)) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    tryGit(repo, "worktree", "prune");
-    git(repo, "worktree", "add", "--quiet", "--force", "--detach", dir, commit);
-  }
+  if (job && (job.kind === "send" || head(dir) !== commit)) return job;
+  if (!job && !["new", "setup"].includes(landingState(config, commit))) renew(repo, commit);
   const ready = await prepare(dir, config);
   if (ready?.status === "failed")
     fail(
       `Preparing a fresh checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log, 15)}\n\nCorrect it with ${text.tlConfig(repo, 'setup "..."')}, or repair this machine. Then run ${text.tl("go")}.`,
     );
-  if (ready?.status === "running") return ready;
-  if (!jobIn(dir)) resetTo(dir, commit); // Otherwise the check of this commit already runs here.
-  return null;
+  return ready?.status === "running" ? ready : null;
 }
 
 /**
  * Checks one commit in the landing checkout. That it passed in its worker's does not count, because files that Git
- * ignores can be why. A failure is repeated once, so an unstable test does not reject a change.
+ * ignores can be why. A failure is repeated once, so an unstable test does not reject a change. With `built` what it
+ * built has to be there as well.
  */
-async function check(config, commit, { again } = {}) {
+async function check(config, commit, { again, built } = {}) {
   if (!config.check) return { status: "passed" };
   const known = knownCheck(commit, config);
-  if (known?.status === "passed" || (known?.status === "failed" && known.failures > 1 && !again)) return known;
+  const passed = known?.status === "passed";
+  if (passed && !(built && landingState(config, commit) !== "check")) return known;
+  if (known?.status === "failed" && known.failures > 1 && !again) return known;
   const attempt = async (options) =>
     (await place(config, commit)) ?? checkTree(landingFolder(config.repo), commit, config, { retry: 2, ...options });
-  const job = await attempt({ again });
+  const job = await attempt({ again: again || passed });
   // One that was stopped from outside has no exit code. Whoever stopped it had a reason, so it is not repeated here.
   return job.status === "failed" && job.failures === 1 && job.exit !== null ? attempt() : job;
 }
@@ -518,32 +531,31 @@ export async function verify(root, id, out) {
 // Publishing without a pull request
 
 /**
- * The folder to push a commit from. A pre-push hook looks at the files around it, so it gets the landing checkout at
- * that commit, with what its check built there.
+ * The folder to push a commit from, or null when it is not ready. A pre-push hook looks at the files around it and can
+ * need what was built, so it gets the landing checkout as the check of this commit left it.
  */
-async function pushFrom(config, commit) {
+async function pushFrom({ config, out }, commit) {
   const { repo, remote } = config;
   const hooked = fs.existsSync(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"));
-  const dir = hooked ? landingFolder(repo) : repo;
-  if (hooked && tryGit(dir, "rev-parse", "HEAD").out === commit) resetTo(dir, commit);
-  else if (hooked && (await place(config, commit)))
-    fail("The landing checkout is still being prepared. Run this again in a minute.");
+  const job = hooked && (config.check ? await check(config, commit, { built: true }) : await place(config, commit));
+  if (job?.status === "running")
+    out.again = `Preparing the checkout for the pre-push hook of ${repo} (${progress(job)}).`;
+  if (job && job.status !== "passed") return null; // When its checks fail this time, the next look finds out why.
   leadsTo(destinationOf(repo, remote).to, config); // The check before this can have taken long.
-  return dir;
+  return hooked ? landingFolder(repo) : repo;
 }
 
 /**
  * Returns null when a commit is on the base branch of the remote, "running" while its push goes on, "moved" when that
  * branch is not where it was, or what is wrong.
  */
-async function pushBase({ repo, config, base: before }, commit, from) {
+async function pushBase({ repo, config }, commit, from) {
   const { remote, base } = config;
-  const job = await push(from, commit, base, config, before);
+  const job = await push(from, commit, base, config);
   if (job.status === "running") return "running";
   if (job.status === "failed") {
-    const said = tail(job.log);
-    const moved = /^ ! \[.*\((stale info|non-fast-forward|fetch first|cannot lock ref|failed to update ref)/m;
-    return moved.test(said) ? "moved" : `Pushing to ${remote}/${base} was refused:\n${said}`;
+    const other = /^ ! \[.*\((non-fast-forward|fetch first|cannot lock ref|failed to update ref)/m;
+    return other.test(said(job)) ? "moved" : `Pushing to ${remote}/${base} was refused:\n${said(job)}`;
   }
   if (contains(repo, fetchBase(repo, config), commit)) return null;
   return `${short(commit)} was pushed to ${remote}/${base}, but fetching ${base} from ${remote} does not show it. Find out where the push went, then run ${text.tl("go")} again.`;
@@ -582,7 +594,7 @@ const FIELDS = "state,baseRefName,headRefOid,mergeStateStatus,mergeCommit,status
 // A pull request is named by its address, because a run can land somewhere else than when it was opened.
 const view = (landing) => ghJson(["pr", "view", landing.pr, "--json", FIELDS]);
 
-/** Brings a commit to the landing branch, unless someone else put commits there. Returns false while that goes on. */
+/** Brings a commit to the landing branch, unless someone else put commits there. Returns false when it takes longer. */
 async function pushLanding(at, landing, batch, commit, words) {
   const { repo, config, base } = at;
   const ref = `refs/heads/${landing.branch}`;
@@ -592,12 +604,13 @@ async function pushLanding(at, landing, batch, commit, words) {
     fail(
       `${landing.branch} on ${config.remote} has commits that TeamLead did not push (${short(remote)}). "Update branch" on GitHub adds one too. If they belong there, merge ${landing.pr ?? "the branch"} yourself and run ${text.tl("go")}. If not, close it and run that, and TeamLead opens a new one when its changes are sent again.`,
     );
-  const from = await pushFrom(config, commit);
+  const from = await pushFrom(at, commit);
+  if (!from) return false;
   const onto = commit === batch.final ? base : batch.onto;
   await note(at, { published: { commit, members: batch.members, onto } }); // First, because the reply can be lost.
   if (landing.pr) gh(["pr", "edit", landing.pr, "--title", words.title, "--body-file", "-"], words.body);
   const job = await push(from, commit, landing.branch, config);
-  if (job.status === "failed") fail(`Pushing ${landing.branch} to ${config.remote} was refused:\n${tail(job.log)}`);
+  if (job.status === "failed") fail(`Pushing ${landing.branch} to ${config.remote} was refused:\n${said(job)}`);
   return job.status === "passed";
 }
 
@@ -645,7 +658,7 @@ async function publish(at, landing, batch) {
   const changes = batch.members.map((member) => get(run, member.id));
   const words = text.pullRequestText(run, changes, config, short(batch.final));
   let { commit } = landing;
-  if (!(await pushLanding(at, landing, batch, commit, words))) return true;
+  if (!(await pushLanding(at, landing, batch, commit, words))) return !out.again;
   if (!landing.pr) {
     landing = await note(at, { pr: openPullRequest(at, landing, words) });
     out.calls.push(text.call("link_pull_request", { url: landing.pr }));
@@ -697,10 +710,11 @@ async function publish(at, landing, batch) {
       // The checked merge contains the base branch. If it is there already, the base moved again.
       if (commit === batch.final) return true;
       commit = batch.final;
-      if (!(await pushLanding(at, landing, batch, commit, words))) return true;
+      if (!(await pushLanding(at, landing, batch, commit, words))) return !out.again;
       await note(at, { commit, onto: base });
       continue;
     }
+    if (!wanted(at, batch)) return true;
     if (config.land === "ask") {
       const number = Number(landing.pr.split("/").at(-1));
       const merging = text.call("pull_request_merge", { repository: config.github, number, expectedHeadSha: commit });
@@ -716,25 +730,27 @@ async function publish(at, landing, batch) {
         `GitHub does not allow merging ${landing.pr} yet, usually because it requires an approving review.`,
       );
     // Merge only onto the base that was checked. If it moved in the last seconds, look again first.
-    if (fetchBase(repo, config) !== base || !wanted(at, batch)) return true;
+    if (fetchBase(repo, config) !== base) return true;
     let merged;
     const methods = mergeMethods(config);
     await note(at, { status: "sent" });
     // A rule on the branch can forbid a method that the repository allows. Then the next one is tried.
     for (const method of methods) {
-      merged = gh(["pr", "merge", landing.pr, "--match-head-commit", commit, method]);
-      if (!merged.code || !/not allowed|merge commits|linear/i.test(merged.err)) break;
+      merged = await mergePull(landing.pr, commit, method, config);
+      if (merged.status !== "failed" || !/not allowed|merge commits|linear/i.test(said(merged))) break;
     }
-    for (let tries = merged.code ? 2 : 10; tries; tries--, await sleep(1500))
+    if (merged.status === "running") return true;
+    const done = merged.status === "passed";
+    for (let tries = done ? 10 : 2; tries; tries--, await sleep(1500))
       if (view(landing).state === "MERGED") return true;
-    if (!merged.code) return leave("ci", `GitHub has not merged ${landing.pr} yet. It can be in a merge queue.`);
-    if (/branch was modified/i.test(merged.err)) return true; // Someone pushed at the same moment.
+    if (done) return leave("ci", `GitHub has not merged ${landing.pr} yet. It can be in a merge queue.`);
+    if (/branch was modified/i.test(said(merged))) return true; // Someone pushed at the same moment.
     out.failed = true;
     const rebased =
       methods.join() === REBASE
         ? " This repository only allows rebase merging, and GitHub cannot rebase a branch in which a merge resolved conflicts. The owner can allow squash merging, or merge it by hand."
         : "";
-    return leave("blocked", `GitHub did not merge ${landing.pr}: ${merged.err}${rebased}`, out.decisions);
+    return leave("blocked", `GitHub did not merge ${landing.pr}: ${said(merged)}${rebased}`, out.decisions);
   }
 }
 

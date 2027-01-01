@@ -11,7 +11,11 @@ import {
   commit,
   direct,
   fixAll,
+  free,
   hand,
+  HELD,
+  hold,
+  hurried,
   jobs,
   launchAll,
   pass,
@@ -395,6 +399,66 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.equal(w.change("a").state, "dropped");
   });
 
+  for (const [when, before] of [
+    ["while a judge is at work", (w) => w.lead.tl(["retry", "a", "Also write b.txt."])],
+    [
+      "before its worker has read the message",
+      async (w, a) => {
+        await a.tl(["ask", a.first[1], "Is F1 real?"]);
+        await w.lead.tl(["retry", "a", "Also write b.txt."]);
+      },
+    ],
+    [
+      "after its worker has begun",
+      async (w, a, judge) => {
+        await submit(judge, fixAll("F1"));
+        await direct(w, "a", "Also write b.txt.");
+      },
+    ],
+  ])
+    test(`what the lead asked for is still done when the owner accepts a finding ${when}`, async (t) => {
+      const w = world(t);
+      const { a } = (await begin(w, [change("a")])).workers;
+      commit(a, { "a.txt": "a\n" });
+      await submit((await hand(a))[0], block());
+      await before(w, a, (await hand(a))[0]);
+      const out = await w.lead.tl(["waive", "a", "F1 is fine"]);
+      assert.match(out, /^The open findings of a are accepted\. It lands after its worker has done what you asked for/);
+      assert.throws(() => w.landed("a.txt"), "it landed without what was asked for");
+      for (const call of calls(out, "t3_thread_send")) {
+        await w.lead.send(call);
+        assert.match(a.brief, /FIX {2}Direction from the lead: Also write b\.txt\.(?![\s\S]*FIX THESE FINDINGS)/);
+      }
+      await pass(a, { "b.txt": "b\n" });
+      assert.match(await w.lead.tl("go"), /FINISHED[\s\S]*Shipped with the owner's OK\n- a F1/);
+      assert.equal(w.landed("b.txt"), "b");
+    });
+
+  for (const how of ["retry a --fresh", "take"])
+    test(`a new worker continues from what was submitted, also when a reviewer has set the branch back (${how})`, async (t) => {
+      const w = world(t);
+      const { a } = (await begin(w, [change("a")])).workers;
+      const start = w.gitIn(a.cwd, "rev-parse", "HEAD");
+      const submitted = commit(a, { "a.txt": "a\n" });
+      await hand(a);
+      w.gitIn(a.dir, "reset", "-q", "--hard", start); // To see how it was. Then the reviewer ends.
+      const lead = how === "take" ? w.agent("lead-two", w.root) : w.lead;
+      const { a: next } = await launchAll(lead, await lead.tl(how));
+      assert.equal(w.gitIn(w.change("a").dir, "rev-parse", "HEAD"), submitted);
+      await pass(next);
+      assert.match(await lead.tl("go"), /FINISHED/);
+    });
+
+  /** The process of a job has ended, whatever is recorded about it. */
+  const ends = ({ pid }) =>
+    until("the job ends", () => {
+      try {
+        return !process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+    });
+
   test("stop also ends what runs in the checkout of a second reviewer", async (t) => {
     const w = world(t, { settings: { setup: 'case "$PWD" in *risk*) sleep 60 ;; esac' } });
     const { a } = (await begin(w, [change("a", { risk: "high" })])).workers;
@@ -402,16 +466,22 @@ describe("leading a run", { concurrency: 6 }, () => {
     const [, call] = calls(await a.tl("finish"), "delegate_task");
     w.env.TEAMLEAD_WAIT = "1";
     await assert.rejects(a.launch(call), /still being prepared/);
-    const { pid } = jobs(w).find((job) => job.status === "running");
+    const job = jobs(w).find(({ status }) => status === "running");
     await w.lead.tl(["stop", "enough"]);
-    await until("the setup ends", () => {
-      try {
-        return !process.kill(pid, 0);
-      } catch {
-        return true;
-      }
-    });
+    await ends(job);
   });
+
+  for (const how of ["retry a --fresh", "take"])
+    test(`replacing a worker ends the check in its checkout (${how})`, async (t) => {
+      const w = world(t, { files: HELD });
+      const { a } = (await begin(w, [change("a")])).workers;
+      commit(a, { "a.txt": "a\n" });
+      hold(w);
+      assert.match(await hurried(a).tl("finish"), /The checks are not done yet/);
+      const job = jobs(w).find(({ dir, status }) => dir === a.dir && status === "running");
+      await (how === "take" ? w.agent("lead-two", w.root) : w.lead).tl(how);
+      await ends(job);
+    });
 
   test("a dropped change that is planned twice again does not continue the rejected work", async (t) => {
     const w = world(t);
@@ -514,9 +584,11 @@ describe("leading a run", { concurrency: 6 }, () => {
   });
 
   test("a base branch whose checks fail after the launch is reported to the lead and not blamed on the worker", async (t) => {
-    // The checks need longer than the owner needs to approve.
-    const w = world(t, { settings: { check: "sleep 3; echo the suite is broken; exit 1" } });
+    const check = "sh check.sh || { echo the suite is broken; exit 1; }";
+    const w = world(t, { files: { ...HELD, broken: "" }, settings: { check } });
+    hold(w); // The checks need longer than the owner needs to approve.
     const { workers } = await begin(w, [change("a")]);
+    free(w);
     await until("the background check failed", () =>
       jobs(w).some((job) => job.status === "failed" && job.failures > 1),
     );
@@ -621,7 +693,8 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.deepEqual(ids(await w.lead.tl(["approve", "yes, those too"])), ["purge.build.1"]);
     await w.lead.tl(["drop", "purge", "another approach"]);
     await w.lead.tl("plan", { changes: [change("purge", risky)] });
-    assert.deepEqual(ids(await w.lead.tl("go")), ["purge.build.2"], "the owner already agreed to this one");
+    assert.deepEqual(ids(await w.lead.tl("go")), [], "the other approach was never agreed to");
+    assert.deepEqual(ids(await w.lead.tl(["approve", "fine"])), ["purge.build.2"]);
   });
 
   test("a plan shows everything that the owner's answer would count for", async (t) => {

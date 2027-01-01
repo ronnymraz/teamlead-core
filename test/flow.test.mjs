@@ -545,7 +545,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
 
   for (const maker of ["T3", "TeamLead"])
     test(`a second reviewer that asks again gets the checkout that is being prepared for it (made by ${maker})`, async (t) => {
-      const setup = "mkdir building && touch building/part && sleep 3 && mv building tool";
+      const setup = `mkdir building && touch building/part && ${HELD["check.sh"].split("\n")[0]} && mv building tool`;
       const w = world(t);
       const repo = maker === "T3" ? w.root : w.secondRepository("site");
       w.gitIn(repo, "config", "teamlead.setup", setup);
@@ -554,9 +554,11 @@ describe("the way of one change", { concurrency: 6 }, () => {
       commit(worker, { "a.txt": "a\n" });
       const call = calls(await worker.tl("finish"), "delegate_task")[1];
       w.env.TEAMLEAD_WAIT = "1";
+      hold(w);
       await assert.rejects(worker.launch(call), /still being prepared/);
       const reviewer = worker.children[`thread:delegated-task:${call.input.clientRequestId}`];
       await reviewer.refuses(reviewer.first, /still being prepared/);
+      free(w);
       delete w.env.TEAMLEAD_WAIT;
       const brief = await reviewer.tl(reviewer.first);
       const dir = brief.match(/WHAT TO REVIEW\n {2}(.*?) {3}commit/)[1];
@@ -568,6 +570,46 @@ describe("the way of one change", { concurrency: 6 }, () => {
         [[dir, 1]],
       );
     });
+
+  const place = (agent) => agent.brief.match(/(?:WHAT TO REVIEW|WHAT IS NEW)\n {2}(.*?) {3}/)[1];
+
+  test("a second reviewer that looks at the same commit again sees what was submitted, not what it tried out", async (t) => {
+    const w = world(t, { settings: { judge: "none" } });
+    const { a: worker } = (await begin(w, [change("a", { risk: "high" })])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    const [general, risk] = await hand(worker);
+    await submit(general, approval());
+    w.write({ "a.txt": "good\n" }, place(risk)); // To prove the cause.
+    await submit(risk, block());
+    await worker.tl("finish");
+    await direct(w, "a", "F1 may not be real. If you do not see it, change nothing.");
+    assert.deepEqual(await hand(worker), [risk]);
+    assert.equal(fs.readFileSync(join(place(risk), "a.txt"), "utf8"), "bad\n");
+    w.write({ "probe.txt": "x\n" }, place(risk));
+    await risk.tl(risk.first);
+    assert.ok(fs.existsSync(join(place(risk), "probe.txt")), "asking again during one look removes what it began");
+  });
+
+  test("a checkout that has lost its link to Git is not taken for a repository around it", async (t) => {
+    const w = world(t);
+    w.gitIn(w.dir, "init", "-q"); // Some people keep their home folder in Git.
+    w.write({ "notes.txt": "old\n" }, w.dir);
+    w.gitIn(w.dir, "add", "notes.txt");
+    w.gitIn(w.dir, "commit", "-qm", "Notes");
+    w.write({ "notes.txt": "not committed yet\n" }, w.dir);
+    const { a: worker } = (await begin(w, [change("a", { risk: "high" })])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const [general, risk] = await hand(worker);
+    await submit(general, approval());
+    await submit(risk, block());
+    await submit((await hand(worker))[0], fixAll("F1"));
+    fs.rmSync(join(place(risk), ".git"));
+    commit(worker, { "a.txt": "b\n" });
+    await worker.tl("finish");
+    const elsewhere = w.agent(risk.thread, w.root, risk.env);
+    await elsewhere.refuses(risk.first, /has lost its \.git file, so it is no checkout any more\. Remove the folder/);
+    assert.equal(fs.readFileSync(join(w.dir, "notes.txt"), "utf8"), "not committed yet\n");
+  });
 
   test("agents for another repository of the project use the checkouts that T3 made for them", async (t) => {
     const w = world(t);
@@ -922,6 +964,19 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await pass(worker, { "b.txt": "b\n" });
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(w.landed("b.txt"), "b");
+  });
+
+  test("what the lead asked for during a review is shown to whoever reviews the next worker's version", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    await hand(worker);
+    await w.lead.tl(["retry", "a", "Also write b.txt."]); // It waits for the review.
+    const { a: next } = await launchAll(w.lead, await w.lead.tl("retry a --fresh"));
+    assert.match(next.brief, /FIX {2}Direction from the lead: Also write b\.txt\./);
+    commit(next, { "b.txt": "b\n" });
+    const [reviewer] = await hand(next);
+    assert.match(reviewer.brief, /- Also write b\.txt\./);
   });
 
   test("direction that waited for a reviewer or judge who never answered comes before a replacement", async (t) => {

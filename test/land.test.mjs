@@ -214,25 +214,30 @@ describe("landing", { concurrency: 6 }, () => {
     const w = world(t);
     w.git("config", "log.showSignature", "true"); // Adds lines to what Git prints about a commit.
     const { workers } = await begin(w, [change("a"), change("b"), change("c")]);
+    /** Each is on top of the one before, so the combination is checked in the landing checkout. */
     const landing = async (name, last) => {
       await pass(workers[name], { [`${name}.txt`]: "x\n" });
       assert.match(await w.lead.tl("go"), last ? /FINISHED/ : new RegExp(`LANDED {2}${name}`));
+      const folder = join(w.env.TEAMLEAD_CACHE, "landing");
+      const dir = fs.readdirSync(folder).find((entry) => /^[0-9a-f]+$/.test(entry));
+      return last || w.gitIn(join(folder, dir), "rev-parse", "--absolute-git-dir");
     };
-    await landing("a");
-    await landing("b"); // On top of a, so the combination is checked in the landing checkout.
-    const folder = join(w.env.TEAMLEAD_CACHE, "landing");
-    const dir = join(
-      folder,
-      fs.readdirSync(folder).find((name) => !name.endsWith(".lock")),
-    );
-    const lock = w.gitIn(dir, "rev-parse", "--path-format=absolute", "--git-path", "index.lock");
-    fs.writeFileSync(lock, ""); // Git was killed here.
-    w.write({ "owner.txt": "mine\n" });
-    w.git("add", "owner.txt");
-    w.git("commit", "-qm", "Owner's own commit");
-    await until("nothing uses the landing checkout", () => jobs(w).every((job) => job.status !== "running"));
-    fs.rmSync(join(lock, ".."), { recursive: true }); // The project was cloned again at the same place.
+    const first = await landing("a");
+    for (const name of ["locked", "index.lock"]) fs.writeFileSync(join(first, name), ""); // Git was killed while it made it.
+    fs.rmSync(await landing("b"), { recursive: true }); // The project was cloned again at the same place.
     await landing("c", true);
+  });
+
+  test("a worktree of the owner on a drive that is not connected still works afterwards", async (t) => {
+    const w = world(t);
+    const drive = join(w.dir, "drive");
+    w.git("worktree", "add", "-q", "-b", "mine", drive);
+    fs.renameSync(drive, drive + "-away");
+    const { a } = (await begin(w, [change("a")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    fs.renameSync(drive + "-away", drive);
+    assert.equal(w.gitIn(drive, "branch", "--show-current"), "mine");
   });
 
   test("a file that the owner keeps outside Git is not overwritten by a landing", async (t) => {
@@ -352,33 +357,48 @@ describe("landing", { concurrency: 6 }, () => {
     assert.match(w.change("a").next, /checks pass in your checkout but fail in a fresh one/);
   });
 
-  for (const [what, leaves, needs] of [
-    ["adds to what setup made", "echo x > tools/more", "test -e tools/more"],
-    ["changes what setup made", "echo two > tools/data", "grep -q two tools/data"],
-    ["leaves in a submodule", "echo x > lib/built.txt", "test -e lib/built.txt"],
-  ])
-    test(`what a check ${what} is gone before the next one`, async (t) => {
-      const check = `if test -e b.txt; then ${needs} || exit 1; fi\nif test -e a.txt; then ${leaves}; fi\n`;
-      const w = world(t, {
-        files: { ".gitignore": "tools/\n", "check.sh": check },
-        settings: { setup: "git submodule update --init; mkdir -p tools; echo one > tools/data" },
-      });
-      w.git("config", "--global", "protocol.file.allow", "always");
-      const library = w.secondRepository("library");
-      w.write({ ".gitignore": "built.txt\n" }, library);
-      w.gitIn(library, "add", "-A");
-      w.gitIn(library, "commit", "-qm", "Ignore what is built");
-      w.git("submodule", "add", "-q", library, "lib");
-      w.git("commit", "-qm", "Add the library");
-      const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
-      await pass(a, { "a.txt": "a\n" });
-      assert.match(await w.lead.tl("go"), /LANDED {2}a/);
-      w.gitIn(b.cwd, "submodule", "-q", "update", "--init");
-      execFileSync("sh", ["-c", leaves], { cwd: b.cwd });
-      await pass(b, { "b.txt": "b\n" });
-      await w.lead.tl("go");
-      assert.match(w.change("b").next, /checks pass on your branch but fail together with the current main/);
+  test("nothing that a check leaves is there for the next one", async (t) => {
+    const leave = "echo x > node_modules/made; echo two > tools/data; echo x > lib/built.txt";
+    const found = "test -e node_modules/made || grep -q two tools/data || test -e lib/built.txt";
+    const check = `if test -e b.txt; then ${found} || exit 1; fi\nif test -e a.txt; then ${leave}; fi\n`;
+    const w = world(t, {
+      files: { ".gitignore": "node_modules/\ntools/\n", "check.sh": check },
+      settings: { setup: "git submodule update --init; mkdir -p node_modules tools; echo one > tools/data" },
     });
+    w.git("config", "--global", "protocol.file.allow", "always");
+    const library = w.secondRepository("library");
+    w.write({ ".gitignore": "built.txt\n" }, library);
+    w.gitIn(library, "add", "-A");
+    w.gitIn(library, "commit", "-qm", "Ignore what is built");
+    w.git("submodule", "add", "-q", library, "lib");
+    w.git("commit", "-qm", "Add the library");
+    const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    w.gitIn(b.cwd, "submodule", "-q", "update", "--init");
+    execFileSync("sh", ["-c", leave], { cwd: b.cwd });
+    await pass(b, { "b.txt": "b\n" });
+    await w.lead.tl("go");
+    assert.match(w.change("b").next, /checks pass on your branch but fail together with the current main/);
+  });
+
+  test("a change lands with what setup makes from its files, and replaced checkouts are removed", async (t) => {
+    const readOnly = "mkdir -p modules && touch modules/x && chmod 500 modules"; // Go leaves its modules like this.
+    const w = world(t, {
+      files: {
+        ".gitignore": "client.txt\nmodules/\n",
+        "schema.txt": "one\n",
+        "check.sh": "cmp schema.txt client.txt\n",
+      },
+      settings: { setup: `cp schema.txt client.txt && ${readOnly}` },
+    });
+    const { a } = (await begin(w, [change("a")])).workers;
+    w.write({ "client.txt": "two\n" }, a.cwd); // The worker has run its generator again.
+    await pass(a, { "schema.txt": "two\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    const landing = join(w.env.TEAMLEAD_CACHE, "landing");
+    await until("only one checkout is left", () => fs.readdirSync(landing).length === 1);
+  });
 
   test("a change that only passes in its own checkout is told apart from those that it was combined with", async (t) => {
     const { w, workers } = await lacking(t);
@@ -506,6 +526,38 @@ describe("landing", { concurrency: 6 }, () => {
     assert.equal(w.git("log", "--oneline", "--full-history", "main", "--", ".env"), "", "also not in its history");
     assert.equal(w.landed("a.txt"), "a");
   });
+
+  for (const land of ["local", "push"])
+    test(`a commit that a worker takes in for the landing does not return when the owner takes it back before finish (${land})`, async (t) => {
+      const w = world(t, { github: land === "push", settings: { land } });
+      const { a } = (await begin(w, [change("a")])).workers;
+      await pass(a, { "base.txt": "a\n" });
+      const before = w.git("rev-parse", "main");
+      const theirs = { "base.txt": "the owner's\n", "secret.txt": "x\n" };
+      if (land === "push") w.pushAsSomeoneElse(theirs);
+      else w.commitAsOwner(theirs);
+      await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+      const [, merge] = a.brief.match(
+        /conflicts with what is now on the base branch in base\.txt\. Run "git (merge \w+)"/,
+      );
+      assert.throws(() => w.gitIn(a.dir, ...merge.split(" ")));
+      commit(a, { "base.txt": "both\n" });
+      if (land === "local") w.git("reset", "-q", "--hard", before);
+      else {
+        w.gitIn(join(w.env.FAKE_GITHUB, "acme/app.git"), "update-ref", "refs/heads/main", before);
+        w.git("fetch", "-q");
+      }
+      await pass(a);
+      await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+      const [, rebase] = a.brief.match(/commits that are not on main any more\. Run "git (rebase --onto \w+ \w+)"/);
+      w.gitIn(a.dir, ...rebase.split(" "));
+      await pass(a);
+      assert.match(await w.lead.tl("go"), /FINISHED/);
+      if (land === "push") w.git("fetch", "-q");
+      const main = land === "push" ? "origin/main" : "main";
+      assert.equal(w.landed("base.txt", main), "a");
+      assert.equal(w.git("log", "--oneline", "--full-history", main, "--", "secret.txt"), "");
+    });
 
   for (const [land, early] of [
     ["local", true],

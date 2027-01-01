@@ -55,6 +55,9 @@ export function exclude(repo, pattern) {
 
 /** Puts a checkout back to exactly one commit. Ignored files such as installed packages stay. */
 export function resetTo(dir, commit) {
+  // Without this file Git would reset a repository further up, and the owner's home folder can be one.
+  if (!fs.existsSync(join(dir, ".git")))
+    fail(`${dir} has lost its .git file, so it is no checkout any more. Remove the folder, then run this again.`);
   git(dir, "reset", "--hard", "--quiet", commit);
   git(dir, "clean", "-ffdq"); // Twice, for a folder that is a repository of its own.
 }

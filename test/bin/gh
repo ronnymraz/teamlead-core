@@ -11,7 +11,12 @@ if (args[0] === "--version") {
 }
 const home = process.env.FAKE_GITHUB;
 const file = join(home, "state.json");
-const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { pulls: [] };
+const load = () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { pulls: [] });
+const [area, action] = args;
+// What a test lets happen while GitHub merges, before anything else is known here.
+const during = area === "pr" && action === "merge" && load().duringMerge;
+if (during) execFileSync("sh", ["-c", during]);
+const state = load();
 const save = () => fs.writeFileSync(file, JSON.stringify(state));
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const git = (...rest) => execFileSync("git", rest, { cwd: join(home, "acme/app.git"), encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "GitHub", GIT_AUTHOR_EMAIL: "gh@example.com", GIT_COMMITTER_NAME: "GitHub", GIT_COMMITTER_EMAIL: "gh@example.com" } }).trim();
@@ -27,7 +32,6 @@ const die = (text) => {
   process.exit(1);
 };
 if (option("--repo") && option("--repo") !== "acme/app") die(`unexpected repository ${option("--repo")}`);
-const [area, action] = args;
 (state.log ??= []).push(`${area} ${action}`);
 const broken = state.failOnce?.[`${area} ${action}`];
 if (broken) delete state.failOnce;

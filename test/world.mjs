@@ -1,6 +1,6 @@
 // A throwaway project with real Git repositories, real TeamLead commands and stand-ins for T3 and GitHub.
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -137,8 +137,14 @@ export class World {
     return this.git("show", `${branch}:${file}`);
   }
   close() {
+    spawnSync("find", [this.dir, "-type", "d", "!", "-perm", "-u+w", "-exec", "chmod", "u+w", "{}", "+"]);
     // Checks in the background can still write here for a moment.
     fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 20 });
+  }
+  /** Lets this shell script run before every push from the project. */
+  beforePush(script) {
+    this.write({ "pre-push": `#!/bin/sh\n${script}\n` }, join(this.root, ".git/hooks"));
+    fs.chmodSync(join(this.root, ".git/hooks/pre-push"), 0o755);
   }
 }
 
@@ -367,8 +373,8 @@ export const checking = (w, dir) =>
     jobs(w).some((job) => job.status === "running" && job.started && (!dir || job.dir === dir)),
   );
 
-/** Waits for something that happens in the background. */
+/** Waits for something that happens in the background. On a busy computer that can take a while. */
 export async function until(what, check) {
-  for (let tries = 0; tries < 150; tries++, await new Promise((done) => setTimeout(done, 100))) if (check()) return;
+  for (let tries = 0; tries < 600; tries++, await new Promise((done) => setTimeout(done, 100))) if (check()) return;
   assert.fail(`never happened: ${what}`);
 }

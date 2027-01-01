@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentName, parseAgent, savedSettings, SETTINGS, settings } from "./config.mjs";
-import { cleanEnv, exclude, git, MOVE_RUN, tryGit } from "./git.mjs";
+import { cleanEnv, contains, exclude, git, MOVE_RUN, tryGit } from "./git.mjs";
 import { landingFolder, stopJobs } from "./jobs.mjs";
 import { combine, land, landingNow, startingPoint, verify } from "./land.mjs";
 import { assign, inOrder, overlaps, parsePlan } from "./plan.mjs";
@@ -23,6 +23,7 @@ import {
   timing,
   to,
   unapproved,
+  undelivered,
   waitingOn,
 } from "./status.mjs";
 import * as store from "./store.mjs";
@@ -197,7 +198,8 @@ export async function plan(input) {
         const index = run.changes.findIndex((entry) => entry.id === change.id);
         const before = run.changes[index];
         // The owner agrees to work on access, money or stored data by name.
-        if (change.risk === "high" && (before?.risk !== "high" || before.asks)) change.asks = true;
+        const known = before?.risk === "high" && before.state !== "dropped" && !before.asks;
+        if (change.risk === "high" && !known) change.asks = true;
         if (!before) run.changes.push(change);
         // Counting on keeps its branch and its agents apart from those of a version that was given up.
         else if (["planned", "dropped"].includes(before.state))
@@ -342,7 +344,10 @@ export async function go({ anyway } = {}) {
   const root = project();
   let run = current(root);
   const { id } = run;
-  if (run.phase === "stopped" && !finished(run)) fail(STOPPED(run));
+  const halted = (now) => now.phase === "stopped" && !finished(now);
+  // What was already on its way when the owner stopped the run is still recorded.
+  const sent = run.landings.some((landing) => landing.state === "open" && landing.status === "sent");
+  if (halted(run) && !sent) fail(STOPPED(run));
   if (run.phase === "draft" && !finished(run))
     fail(`The plan is waiting for the owner's OK. After they give it: ${APPROVE()}`);
   if (anyway) await update(root, id, (fresh) => void (fresh.anyway = true));
@@ -366,18 +371,20 @@ export async function go({ anyway } = {}) {
     const next = repos({ changes: run.changes.filter((change) => change.after.some((id) => landed.includes(id))) });
     queue.push(...next.filter((repo) => !queue.includes(repo)));
   }
-  await attempt(() => verify(root, id, out));
+  if (!halted(loadRun(root, id))) await attempt(() => verify(root, id, out));
   if (leads(loadRun(root, id))) {
     await launch(root, id, out, attempt);
     await deliver(root, id, out);
   }
   run = loadRun(root, id);
-  for (const change of run.changes.filter((entry) => entry.state === "stuck")) out.decisions.push(stuck(change));
-  const waits = leads(run) ? unapproved(run) : [];
-  if (waits.length)
-    out.decisions.push(
-      `${questions(run, waits)} Everything else goes on. Show them the plan that ${text.tl("status")} prints. After their OK: ${APPROVE()}`,
-    );
+  if (leads(run)) {
+    for (const change of run.changes.filter((entry) => entry.state === "stuck")) out.decisions.push(stuck(change));
+    const waits = unapproved(run);
+    if (waits.length)
+      out.decisions.push(
+        `${questions(run, waits)} Everything else goes on. Show them the plan that ${text.tl("status")} prints. After their OK: ${APPROVE()}`,
+      );
+  }
   const over = finished(run) && !run.verify?.length && !run.landings.some((landing) => landing.state === "open");
   return over ? finish(root, id, out) : say(run, out);
 }
@@ -509,14 +516,15 @@ const deliver = (root, id, out) =>
   });
 
 /** Hands a change to a new worker, which continues from the commits that exist. */
-function restart(change, redirected = false) {
-  const tip = change.branch
-    ? tryGit(change.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${change.branch}`).out
-    : change.resume;
-  if (tip && tip !== change.base) change.resume = tip;
+function restart(change) {
+  const { repo, branch, head } = change;
+  const tip = branch ? tryGit(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).out : change.resume;
+  // A reviewer can have set the branch back. What was submitted counts all the same.
+  const last = head && (!tip || contains(repo, head, tip)) ? head : tip;
+  if (last && last !== change.base) change.resume = last;
   // What waited for a review or a judgment still does, unless there is something to do first.
   const stage = change.state === "launched" ? change.stage : change.state;
-  const kept = ["review", "judge"].includes(stage) && tip === change.head && !redirected;
+  const kept = ["review", "judge"].includes(stage) && last === head && !undelivered(change);
   change.stage = kept ? stage : change.head ? "fix" : "building";
   Object.assign(change, { attempt: change.attempt + 1, thread: null, host: null, dir: null, branch: null });
   Object.assign(change, { message: null, offeredAt: null });
@@ -547,7 +555,7 @@ export async function retry(name, direction, { fresh, agent } = {}) {
   const run = current(root);
   const words = direction?.trim();
   const replacement = agent && parseAgent(agent);
-  const later = await update(root, run.id, (next) => {
+  const later = await update(root, run.id, async (next) => {
     if (next.phase === "stopped") fail(STOPPED(next));
     const change = get(next, name);
     if (["planned", "landed", "dropped"].includes(change.state))
@@ -561,7 +569,8 @@ export async function retry(name, direction, { fresh, agent } = {}) {
     }
     if (fresh || replacement || !change.thread) {
       Object.assign(change, { why: null, round: 0 });
-      restart(change, Boolean(words));
+      await stopWork(change);
+      restart(change);
       if (!replacement) return;
       change.build = agent;
       return assign(change, settings(change.repo, next));
@@ -621,7 +630,7 @@ export async function waive(name, words) {
   const root = project();
   const run = current(root);
   if (!words?.trim()) fail("Quote the owner. Only they can accept an open finding.");
-  await update(root, run.id, (next) => {
+  const waits = await update(root, run.id, (next) => {
     if (next.phase === "stopped") fail(STOPPED(next));
     const change = get(next, name);
     const open = openFindings(change);
@@ -632,10 +641,19 @@ export async function waive(name, words) {
         `The newest version of ${name} has not been reviewed yet, so there is more than these findings to accept. Wait for its reviewer. If that one has ended: ${text.tl(`retry ${name} "Get the review that is missing."`)}`,
       );
     for (const finding of open) Object.assign(finding, { status: "waived", reason: words.trim() });
-    Object.assign(change, { why: null, task: null });
-    to(change, "passed", "waived");
+    change.why = null;
+    if (!change.task) return to(change, "passed", "waived");
+    // What the lead asked for besides is still to do. A worker that is launched or at work does it anyway.
+    if (!["launched", "fix"].includes(change.state)) {
+      tell(change, "The owner accepts the open findings. What the lead asked for is still to do.");
+      to(change, "fix", "waived");
+    }
+    return true;
   });
-  return go();
+  const out = await go();
+  return waits
+    ? `The open findings of ${name} are accepted. It lands after its worker has done what you asked for last and that was reviewed. To land the reviewed version without that: ${text.tl(`retry ${name} "Leave it as it was reviewed and run finish."`)}\n\n${out}`
+    : out;
 }
 
 /** Ends what runs in the checkouts of a change. */
@@ -690,12 +708,17 @@ export async function take(id) {
   if (!id && open.length > 1) fail(`Several runs are open here. Take the one that the owner means:\n${offers(open)}`);
   const run = loadRun(root, id ?? open[0]?.id ?? fail("There is no open run here."));
   if (run.phase === "done") fail(`${run.id} is finished.`);
-  await update(root, run.id, (next) => {
+  await update(root, run.id, async (next) => {
     next.lead = me;
     next.leadDir = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
-    for (const change of next.changes)
-      if (inProgress(change) && (change.thread || change.offeredAt)) restart(change);
-      else change.thread = null; // Should it come back, it goes to a new worker.
+    for (const change of next.changes) {
+      if (!inProgress(change) || !(change.thread || change.offeredAt)) {
+        change.thread = null; // Should it come back, it goes to a new worker.
+        continue;
+      }
+      await stopWork(change);
+      restart(change);
+    }
     for (const landing of next.landings) landing.watched = false;
   });
   return `You lead ${run.id} now. Workers of the previous lead stop at their next command, and their commits are kept. New workers continue from them.\n\n${run.phase === "active" ? await go() : overview()}`;

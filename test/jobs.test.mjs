@@ -57,17 +57,16 @@ describe("checks and setup", { concurrency: 6 }, () => {
   });
 
   test("a check that is killed while someone waits is reported, and asking again runs it again", async (t) => {
-    const w = world(t, {
-      files: { "check.sh": 'test -e a.txt || exit 0; test -e "$TEAMLEAD_MAIN/../fast" || sleep 5\n' },
-    });
+    const w = world(t, { files: HELD });
     const { a: worker } = (await begin(w, [change("a")])).workers;
     commit(worker, { "a.txt": "a\n" });
+    hold(w);
     const waiting = worker.refuses("finish", /the process was stopped/);
     const current = () => jobs(w).find((job) => job.status === "running" && job.dir === worker.dir);
     await until("the check starts", current);
     process.kill(current().pid, "SIGKILL");
     await waiting;
-    fs.writeFileSync(join(w.dir, "fast"), "");
+    free(w);
     assert.match(await worker.tl("finish"), /ready for review/);
   });
 
@@ -112,6 +111,49 @@ describe("checks and setup", { concurrency: 6 }, () => {
     commit(worker, { "b.txt": "b\n" });
     await worker.tl("finish");
     assert.equal(count(), 3);
+  });
+
+  test("after a setup that failed, the packages from before are installed again", async (t) => {
+    const files = {
+      ".gitignore": "installed\n",
+      "package.json": '{"uses":"1"}\n',
+      "setup.sh": "rm -f installed\ngrep -q missing package.json && exit 1\ncp package.json installed\n",
+      "check.sh": "cmp package.json installed\n",
+    };
+    const w = world(t, { files, settings: { setup: "sh setup.sh" } });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "package.json": '{"uses":"missing"}\n' });
+    await worker.refuses("finish", /Preparing the checkout failed/);
+    await pass(worker, { "package.json": '{"uses":"1"}\n', "a.txt": "a\n" });
+  });
+
+  test("what a failed setup left behind is gone when it runs again for a landing", async (t) => {
+    const setup =
+      'case "$PWD" in */landing/*) test ! -e half && touch half && test -e "$TEAMLEAD_MAIN/../online" ;; esac';
+    const w = world(t, { files: { ".gitignore": "half\n" }, settings: { setup } });
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    await until("it fails", () => jobs(w).some((job) => job.status === "failed" && job.reported));
+    fs.writeFileSync(join(w.dir, "online"), "");
+    assert.match(await w.lead.tl(["approve", "ok"]), /delegate_task/);
+  });
+
+  test("a check of what lands does not see files of the project that setup changed", async (t) => {
+    const files = { "check.sh": "! grep -q changed base.txt\n" };
+    const w = world(t, { files, settings: { setup: "echo changed >> base.txt" } });
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    w.gitIn(worker.cwd, "checkout", "-q", "base.txt");
+    await pass(worker, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
+
+  test("a check that was corrected does not see what the one before it left", async (t) => {
+    const w = world(t, { files: { ".gitignore": "made\n" }, settings: { check: "touch made" } });
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    await until("the base branch is checked", () => jobs(w).some(passedCheck));
+    w.git("config", "teamlead.check", "test ! -e made");
+    await w.lead.tl(["approve", "ok"]);
+    await until("it is checked again", () => jobs(w).filter(({ status }) => status !== "running").length === 2);
+    assert.ok(jobs(w).every(passedCheck), "it failed on a file from the other check");
   });
 
   test("a change to the script that prepares checkouts is checked with what the new one makes", async (t) => {

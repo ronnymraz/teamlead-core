@@ -1,8 +1,8 @@
-// Runs setup, checks and pushes in a detached process. An agent's tool timeout can end the command that is waiting,
-// never the job, and running the same command again picks the job up where it is.
-import { spawn } from "node:child_process";
+// Runs setup, checks, pushes and merges in a detached process. An agent's tool timeout can end the command that is
+// waiting, never the job, and running the same command again picks the job up where it is.
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setupFor } from "./config.mjs";
 import { cleanEnv, dirty, exclude, git, head, resetTo, treeOf, tryGit } from "./git.mjs";
@@ -17,8 +17,9 @@ const save = (job) => atomic(file(job.key), JSON.stringify(job, null, 1) + "\n")
 const deadline = Date.now() + Number(process.env.TEAMLEAD_WAIT || 90) * 1000;
 const running = (job) => job?.status === "running" && alive(job.pid, Date.parse(job.at));
 
+const landings = join(CACHE, "landing");
 /** The one checkout of a repository in which everything is checked that lands. No agent works there. */
-export const landingFolder = (repo) => join(CACHE, "landing", hash(repo).slice(0, 16));
+export const landingFolder = (repo) => join(landings, hash(repo).slice(0, 16));
 
 /** Files that Git ignores can decide a check, so what passed in one checkout says nothing about another one. */
 const checkKey = (dir, { repo, saved, check }, commit) =>
@@ -62,66 +63,31 @@ export function setupFails(dir, settings, commit) {
 const marker = (dir, name) => join(git(dir, "rev-parse", "--absolute-git-dir"), `teamlead-${name}`);
 
 /**
- * Puts another commit in a checkout that has nothing in it but what its setup installed. Returns false when only a new
- * checkout has that: there is none yet, this one belongs to an earlier clone of the project or to other packages, or
- * something failed, was cut off or changed what was installed. A job that fails can leave anything, also where nobody
- * looks.
+ * What last happened in the landing checkout of a commit: "new" when nothing ran there yet, or the kind of job that
+ * passed. Null when it is at another commit, or when something runs there, failed or was cut off.
  */
-export function reuse(dir, settings, commit) {
-  const lock = tryGit(dir, "rev-parse", "--path-format=absolute", "--git-path", "index.lock");
+export function landingState(settings, commit) {
+  const dir = landingFolder(settings.repo);
   // Without this file Git would take a repository further up for the checkout.
-  if (!fs.existsSync(join(dir, ".git")) || lock.code || fs.existsSync(marker(dir, "unfinished"))) return false;
-  if (read(marker(dir, "setup")) !== (preparation(dir, settings, commit)?.key ?? null)) return false;
-  fs.rmSync(lock.out, { force: true }); // Git was killed here. Only one command at a time uses this folder.
-  for (const part of parts(dir)) resetTo(part, "HEAD");
-  if (dirty(dir).length) return false; // Such as a submodule that is at another commit now.
-  const installed = new Map(JSON.parse(read(marker(dir, "installed")) ?? "[]"));
-  for (const [path, state] of ignored(dir)) {
-    if (!installed.has(path)) fs.rmSync(join(dir, path), { recursive: true, force: true });
-    else if (installed.get(path) !== state) return false;
-    installed.delete(path);
-  }
-  return !installed.size && tryGit(dir, "checkout", "--quiet", "--detach", commit).code === 0;
+  if (!fs.existsSync(join(dir, ".git")) || tryGit(dir, "rev-parse", "HEAD").out !== commit) return null;
+  const setup = read(marker(dir, "setup"));
+  return setup === null || setup === preparation(dir, settings, commit)?.key ? read(marker(dir, "state")) : null;
 }
 
-/** A checkout and the submodules in it. */
-function parts(dir) {
-  if (!fs.existsSync(join(dir, ".gitmodules"))) return [dir];
-  const modules = git(dir, "submodule", "--quiet", "foreach", "--recursive", 'echo "$toplevel/$sm_path"');
-  return [dir, ...modules.split("\n").filter(Boolean)];
+/** Makes the landing checkout of a repository anew. */
+export function renew(repo, commit) {
+  const dir = landingFolder(repo);
+  if (fs.existsSync(dir)) fs.renameSync(dir, `${dir}.old-${Date.now()}`); // Removing a large one takes a minute.
+  // Forced, because Git still knows the old one, and twice, because one that it was killed in the middle of is locked.
+  git(repo, "worktree", "add", "--quiet", "--force", "--force", "--detach", dir, commit);
+  atomic(marker(dir, "state"), "new");
 }
-
-/** Everything in a checkout that Git ignores, with what shows that a file was changed. */
-function ignored(dir) {
-  const found = [];
-  const add = (path) => {
-    const stat = fs.lstatSync(join(dir, path));
-    const folder = stat.isDirectory();
-    found.push([path, folder ? "folder" : `${stat.size} ${stat.mtimeMs}`]);
-    if (folder && !PACKAGES.test(basename(path)))
-      for (const name of fs.readdirSync(join(dir, path))) add(join(path, name));
-  };
-  for (const part of parts(dir)) {
-    const listed = git(part, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory");
-    for (const path of listed.split("\0").filter(Boolean)) add(relative(dir, join(part, path)));
-  }
-  return found;
-}
-/** Folders that package managers fill. They can hold hundreds of thousands of files, so each counts as one thing. */
-const PACKAGES = /^(node_modules|\.?venv|\.tox|\.nox)$/;
 
 /** Installs what a checkout needs, and again only when that changes. Returns null when nothing is needed. */
 export async function prepare(dir, settings) {
   const needed = preparation(dir, settings, head(dir));
   if (!needed || read(marker(dir, "setup")) === needed.key) return null;
   return run({ kind: "setup", ...needed, dir, main: settings.repo, minutes: settings.minutes });
-}
-
-/** Notes that setup has passed in a checkout. Its own process does that, because nobody may be waiting for it. */
-function prepared({ dir, main, key }) {
-  ignoreLinks(dir, main);
-  if (dir === landingFolder(main)) atomic(marker(dir, "installed"), JSON.stringify(ignored(dir)));
-  atomic(marker(dir, "setup"), key);
 }
 
 /**
@@ -150,7 +116,7 @@ async function run(job, { retry, again } = {}) {
     if (running(seen)) return;
     if (seen?.status === "passed" && job.kind === "check" && !again) return;
     if (seen?.status === "failed" && !repeat) return;
-    await stopJobs(job.dir); // What runs there was asked for files or settings that are outdated now.
+    if (job.kind !== "send") await stopJobs(job.dir); // That was asked for files or settings that are outdated now.
     start(job, seen);
   });
   const last = await follow(job.key);
@@ -169,7 +135,7 @@ async function follow(key) {
     let job = load(key);
     if (job.status === "running" && !running(job)) job = await locked(join(jobs, ".lock"), () => stopped(key));
     if (job.status !== "running" || Date.now() >= deadline) return job;
-    if (!announced && (job.started || Date.now() - began > 2000)) {
+    if (!announced && Date.now() - began > 2000) {
       console.log(
         `${job.command}: ${progress(job)}. If this is cut off, run the same command again. The job keeps going.`,
       );
@@ -179,20 +145,29 @@ async function follow(key) {
 }
 
 /**
- * Pushes a commit to a branch of a remote. Without a job nobody could tell what became of it after this command was cut
- * off, and a hook can run a whole test suite. `expected` is the commit that the branch must still be at.
+ * Runs a command that publishes something. Without a job nobody could tell what became of it after the command that
+ * waits was cut off, and a hook can run a whole test suite before a push.
  */
-export function push(dir, commit, branch, { repo: main, remote, to, minutes }, expected) {
-  const ref = `refs/heads/${branch}`;
-  const lease = expected ? [`--force-with-lease=${ref}:${expected}`] : [];
-  const command = ["git push --quiet", ...[...lease, remote, `${commit}:${ref}`].map(quote)].join(" ");
-  const key = hash(["push", main, to, branch, commit].join("\0")).slice(0, 32);
-  return run({ kind: "push", key, dir, command, main, minutes });
+function send(what, dir, command, { repo: main, to, minutes }) {
+  const key = hash(["send", main, to, command].join("\0")).slice(0, 32);
+  return run({ kind: "send", key, what, dir, command, main, minutes });
 }
 
-/** The push from a repository that still runs after this command has waited for it, or null. */
-export async function pushing(repo) {
-  const job = find((entry) => entry.kind === "push" && entry.main === repo);
+/** Pushes a commit to a branch of a remote. */
+export function push(dir, commit, branch, settings) {
+  const words = [settings.remote, `${commit}:refs/heads/${branch}`].map(quote);
+  return send(`A push from ${settings.repo}`, dir, `git push --quiet ${words.join(" ")}`, settings);
+}
+
+/** Lets GitHub merge a pull request that is still at this commit. */
+export function mergePull(url, commit, method, settings) {
+  const command = `gh pr merge ${quote(url)} --match-head-commit ${commit} ${method}`;
+  return send(`The merge of ${url}`, settings.repo, command, settings);
+}
+
+/** What is still being published from a repository after this command has waited for it, or null. */
+export async function sending(repo) {
+  const job = find((entry) => entry.kind === "send" && entry.main === repo);
   const last = job && (await follow(job.key));
   return last?.status === "running" ? last : null;
 }
@@ -234,7 +209,7 @@ function start(job, seen) {
     stdio: ["ignore", output, output],
     cwd: job.dir,
     // Hooks that run with a push do what they do for the owner. Many do less where CI is set.
-    env: cleanEnv({ ...(job.kind === "push" ? {} : { CI: process.env.CI ?? "1" }), TEAMLEAD_MAIN: job.main }),
+    env: cleanEnv({ ...(job.kind === "send" ? {} : { CI: process.env.CI ?? "1" }), TEAMLEAD_MAIN: job.main }),
   });
   fs.closeSync(output);
   child.unref();
@@ -247,8 +222,12 @@ export async function runJob(key) {
   const job = await locked(join(jobs, ".lock"), () => load(key));
   if (job?.pid !== process.pid) fail("This is an internal command.");
   const release = job.kind === "check" ? await slot(job.slots) : () => {};
-  const note = job.dir !== job.main && marker(job.dir, "unfinished"); // Nothing is noted in the owner's own checkout.
-  if (note) atomic(note, "");
+  // What passes in a checkout is noted there. Until then, and after it failed or was cut off, nobody can tell what is
+  // in it.
+  const state = job.dir === landingFolder(job.main) && marker(job.dir, "state");
+  const setup = job.kind === "setup" && marker(job.dir, "setup");
+  for (const note of [state, setup]) if (note) fs.rmSync(note, { force: true });
+  if (state && !setup) resetTo(job.dir, "HEAD"); // Of what setup or a check changed, only ignored files stay.
   const started = Date.now();
   save({ ...job, started: now() });
   const log = fs.openSync(job.log, "a");
@@ -273,14 +252,18 @@ export async function runJob(key) {
     child.on("exit", (code, signal) => done(code ?? signal));
   });
   clearTimeout(timer);
-  if (job.kind !== "push") stop(); // Servers and watchers the command left behind.
+  if (job.kind !== "send") stop(); // Servers and watchers the command left behind.
   release();
   if (late) fs.appendFileSync(job.log, `\nTeamLead: stopped after ${job.minutes} minutes.\n`);
   const seconds = Math.round((Date.now() - started) / 1000);
   const passed = exit === 0;
   const left = job.kind === "check" && dirty(job.dir).map((line) => line.slice(3)); // It began in a clean checkout.
-  if (passed && job.kind === "setup") prepared(job);
-  if (passed && note) fs.rmSync(note, { force: true });
+  // This process notes what passed, because nobody may be waiting for it.
+  if (passed && setup) {
+    ignoreLinks(job.dir, job.main);
+    atomic(setup, job.key);
+  }
+  if (passed && state) atomic(state, job.kind);
   await locked(join(jobs, ".lock"), () => {
     save({
       ...job,
@@ -293,7 +276,7 @@ export async function runJob(key) {
       flaky: passed && job.failures > 0,
       reported: false,
     });
-    if (!passed || job.kind === "push") return;
+    if (!passed || job.kind === "send") return;
     const durations = join(jobs, "durations.json");
     atomic(
       durations,
@@ -311,9 +294,10 @@ const find = (fits) =>
     .find((job) => job && fits(job) && running(job));
 export const jobIn = (dir) => find((job) => job.dir === dir);
 
-/** Ends what runs in a folder, except for a push: nobody could tell whether one that is cut off has arrived. */
+/** Ends what runs in a folder, except what publishes: nobody could tell whether it arrived when it is cut off. */
 export async function stopJobs(dir) {
-  for (let job = jobIn(dir); job && job.kind !== "push"; job = jobIn(dir)) {
+  const next = () => find((job) => job.dir === dir && job.kind !== "send");
+  for (let job = next(); job; job = next()) {
     try {
       process.kill(job.pid, "SIGTERM");
     } catch {
@@ -346,15 +330,26 @@ async function slot(slots) {
   }
 }
 
+/** Removes what nobody needs any more, here where nobody waits for it. */
 function prune() {
-  for (const name of fs.readdirSync(jobs)) {
-    const path = join(jobs, name);
-    const stat = fs.statSync(path, { throwIfNoEntry: false });
-    if (stat?.isFile() && Date.now() - stat.mtimeMs > 14 * 86_400_000) fs.rmSync(path, { force: true });
-  }
+  const files = (folder, fits) =>
+    entries(folder)
+      .filter((name) => fits.test(name))
+      .map((name) => join(folder, name));
+  const unused = (path) => Date.now() - (fs.statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > FORTNIGHT;
+  const old = [...files(jobs, /^[^.]/), ...files(landings, /^[0-9a-f]+$/)].filter(unused);
+  // Some commands make folders read-only, as Go does with the modules that it downloads. Files stay as they are, because
+  // package managers share them between checkouts.
+  const script = 'rm -rf "$1" || { find "$1" -type d -exec chmod u+rwx {} +; rm -rf "$1"; }';
+  for (const path of [...old, ...files(landings, /\.old-/)])
+    spawnSync("sh", ["-c", script, "sh", path], { stdio: "ignore" });
 }
+const FORTNIGHT = 14 * 86_400_000;
 
 export const duration = (seconds) => (seconds < 90 ? `${seconds} s` : `${Math.round(seconds / 60)} min`);
+
+/** What a command printed at its end, without the line that names it. */
+export const said = (job) => tail(job.log).replace(/^\$ .*\n?/, "");
 
 /** The end of a log, where test runners print what failed. Logs can be larger than memory, so only the end is read. */
 export function tail(path, lines = 40) {

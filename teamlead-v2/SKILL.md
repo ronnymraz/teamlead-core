@@ -41,7 +41,7 @@ Send the plan with `tl plan`. Show the owner the table it prints, unchanged, wit
 
 `tl go` ends with a report. Tell the owner what they can do now that they could not before, with links, and what was left for later. Offer the leftovers as a next plan.
 
-Write to the project's `.teamlead/memory/MEMORY.md` only what the next lead must know and cannot find in Git: decisions, preferences, traps. Correct what turned out wrong. Keep it short.
+Write to the project notes, at the path that the report gives, only what the next lead must know and cannot find in Git: decisions, preferences, traps. Correct what turned out wrong. Keep it short.
 
 ## The owner decides how you work
 

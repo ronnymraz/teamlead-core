@@ -21,6 +21,8 @@ export const unapproved = (run) =>
 export const inProgress = (change) => ["launched", "building", "review", "judge", "fix"].includes(change.state);
 export const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
 export const openFindings = (change) => change.findings.filter((finding) => finding.status === "open");
+/** Whether the lead wants something that the worker has not been given to do yet. */
+export const undelivered = (change) => change.told < change.directions.length;
 export const waitingOn = (run, change) =>
   change.after.filter((id) => !["passed", ...INACTIVE].includes(run.changes.find((other) => other.id === id).state));
 export const landingOf = (run, change) =>

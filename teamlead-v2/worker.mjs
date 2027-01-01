@@ -18,7 +18,7 @@ import {
   thisThread,
   update,
 } from "./store.mjs";
-import { flaked, INACTIVE, inProgress, openFindings, squashes, to } from "./status.mjs";
+import { flaked, INACTIVE, inProgress, openFindings, squashes, to, undelivered } from "./status.mjs";
 import * as text from "./text.mjs";
 
 const MAX_ROUNDS = 2; // Then the lead looks at the approach. `retry` continues the change.
@@ -154,8 +154,6 @@ function checkout(run, change) {
 
 /** Whether it is the worker's turn. */
 const due = (change) => ["building", "fix"].includes(change.state);
-/** Whether the lead wants something that the worker has not been given to do yet. */
-const wanted = (change) => change.told < change.directions.length;
 /** Whether the branch has commits that were not submitted. An agent that died can only have set it back. */
 const ahead = ({ repo, branch, head }) => !contains(repo, head, `refs/heads/${branch}`);
 
@@ -168,7 +166,7 @@ export async function finish(ref, slot, { newReviewer } = {}) {
   if (newReviewer) await replaceReviewer(found, slot);
   found = again(found);
   const { change } = found;
-  if (due(change)) return wanted(change) ? start(ref) : submit(found);
+  if (due(change)) return undelivered(change) ? start(ref) : submit(found);
   const untouched =
     change.state === "passed" ||
     (change.state === "review" && !change.reviewers.some(text.reviewing)) ||
@@ -242,7 +240,7 @@ async function submit(found) {
       // finding can say that it is not real after all.
       const doubted = !config.judge?.length && openFindings(fresh).some((finding) => finding.by === reviewer.slot);
       reviewer.pending = reviewer.head !== commit || doubted;
-      reviewer.startedAt = null;
+      Object.assign(reviewer, { startedAt: null, commit: null });
       if (reviewer.pending && reviewer.thread && !text.reachable(reviewer.thread)) reviewer.thread = null;
     }
     if (fresh.reviewers.some((reviewer) => reviewer.pending)) to(fresh, "review");
@@ -306,7 +304,7 @@ function next({ run, change }) {
 const replaceReviewer = (found, slot) =>
   edit(found, (change) => {
     const config = settings(change.repo, found.run);
-    if (["review", "judge"].includes(change.state) && wanted(change)) {
+    if (["review", "judge"].includes(change.state) && undelivered(change)) {
       // This version will change anyway, so nobody has to look at it in the place of the one that ended.
       if (!ahead(change)) restore(change);
       return settle(change, config);
@@ -378,7 +376,8 @@ function restore(
 async function stand(run, change, reviewer) {
   if (reviewer.slot !== "risk") return change.dir;
   const known = fs.existsSync(reviewer.dir ?? "") && reviewer.dir;
-  if (known && head(known) === change.head) return known; // What it has begun there stays, and so does a setup.
+  // What it has begun there stays, and so does a setup.
+  if (known && reviewer.commit === change.head && head(known) === change.head) return known;
   const own = given(run, change.repo);
   const name = `${nameOf(run, change)}.risk${reviewer.tries > 1 ? reviewer.tries : ""}`; // One may still be running.
   const dir = known || (own && !dirty(own).length ? own : join(WORK, name));
@@ -419,12 +418,13 @@ export async function review(ref, slot) {
       fail('Another reviewer has this review. End your turn and reply "duplicate".');
     begin(change, reviewer);
     if (!reviewer.thread) reviewer.dir = null; // It belonged to one that ended.
-    Object.assign(reviewer, { thread: me, startedAt: now(), commit: change.head });
+    Object.assign(reviewer, { thread: me, startedAt: now() });
   });
   const { run, change } = again(found);
   const reviewer = pending(change);
   const dir = await stand(run, change, reviewer);
-  await edit(found, (fresh) => void (pending(fresh).dir = dir)); // Before setup, so that asking again finds it there.
+  // Before setup, so that asking again finds it there.
+  await edit(found, (fresh) => void Object.assign(pending(fresh), { dir, commit: change.head }));
   const job = slot === "risk" ? await prepare(dir, settings(change.repo, run)) : null;
   if (job?.status === "running") fail("Your checkout is still being prepared. Run the same command again.");
   if (job?.status === "failed") fail(`Preparing your checkout failed (${job.command}):\n${tail(job.log)}`);
@@ -588,7 +588,7 @@ export async function ruling(ref, input) {
 /** Moves a change on once every pending verdict or ruling is in. */
 function settle(change, config) {
   // Direction that came meanwhile waited, because two agents in one checkout undo each other's edits.
-  if (wanted(change)) return to(change, "fix");
+  if (undelivered(change)) return to(change, "fix");
   const open = openFindings(change);
   change.task = null;
   if (!open.length) return to(change, "passed");
