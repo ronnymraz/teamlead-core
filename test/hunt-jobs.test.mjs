@@ -18,6 +18,16 @@ const idle = (w) => until("all jobs end", () => jobs(w).every((job) => job.statu
 /** An agent with the same thread and folder whose commands answer after about a second. */
 const hurried = (w, agent) => w.agent(agent.thread, agent.cwd, { ...agent.env, TEAMLEAD_WAIT: "1" });
 
+/** Detects setup and checks for a project made of these files. */
+function detected(t, files) {
+  const w = world(t, { files: { "package.json": "{}", ...files } });
+  if (!files["package.json"]) {
+    w.git("rm", "-q", "package.json");
+    w.git("commit", "-qm", "Not JavaScript");
+  }
+  return detect(w.root);
+}
+
 describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
   test("detected checks do not vanish when the owner switches the main checkout to another branch", async (t) => {
     const w = world(t, {
@@ -128,5 +138,32 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
     await wait(500);
     commit(a, { "a.txt": "better\n" }); // The worker saw something to improve while it waited.
     assert.match(await a.tl("finish"), /ready for review/);
+  });
+
+  test("pytest is not guessed for Python projects that do not use it or that sit in a subfolder", (t) => {
+    const python = {
+      "a backend in a subfolder": {
+        "backend/requirements.txt": "fastapi\n",
+        "backend/app/main.py": "X = 1\n",
+        "backend/tests/test_main.py": "from app.main import X\ndef test_x():\n    assert X == 1\n",
+      },
+      "a uv project tested with unittest": {
+        "pyproject.toml": '[project]\nname = "lib"\nversion = "0.1.0"\n',
+        "uv.lock": 'version = 1\n[[package]]\nname = "lib"\n',
+        "tests/test_a.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n",
+      },
+      "a Django project": {
+        "requirements.txt": "django\n",
+        "manage.py": "",
+        "shop/tests/test_a.py": "from django.test import TestCase\nclass T(TestCase):\n    def test_a(self): pass\n",
+      },
+      "a helper script in another kind of project": {
+        "scripts/test_api.py": "import requests\ndef test_up():\n    assert requests\n",
+      },
+    };
+    const wrong = Object.keys(python).filter((name) => detected(t, python[name]).check);
+    assert.deepEqual(wrong, []);
+    const good = detected(t, { "pyproject.toml": "", "uv.lock": '[[package]]\nname = "pytest"\n' });
+    assert.equal(good.check, "uv run pytest -q");
   });
 });

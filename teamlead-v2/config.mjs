@@ -144,19 +144,20 @@ export function detect(repo, ref = "HEAD") {
     check.push(...chosen.map((name) => at(dir, `${run} run ${name}`)));
   }
   const has = (name) => all.has(name);
-  if (has("uv.lock")) {
+  // pytest is only guessed when the project shows that it uses it, and only where the manifest is.
+  const pytest = (pattern, ...files) => tryGit(repo, "grep", "-qE", pattern, ref, "--", ...files).code === 0;
+  const source = has("requirements.txt")
+    ? "-r requirements.txt"
+    : (has("pyproject.toml") || has("setup.py")) && "-e .";
+  const installed = ["uv.lock", "poetry.lock"].some(has);
+  if (has("uv.lock") && pytest('^name = "pytest"', "uv.lock")) {
     setup.push("uv sync --frozen");
     check.push("uv run pytest -q");
-  } else if (has("poetry.lock")) {
+  } else if (has("poetry.lock") && pytest('^name = "pytest"', "poetry.lock")) {
     setup.push("poetry install");
     check.push("poetry run pytest -q");
-  } else if (tracked.some((file) => /(^|\/)(test_[^/]*|[^/]*_test)\.py$/.test(file))) {
-    const source = has("requirements.txt")
-      ? "-r requirements.txt"
-      : has("pyproject.toml") || has("setup.py")
-        ? "-e ."
-        : "";
-    setup.push(`python3 -m venv .venv && .venv/bin/pip install -q pytest ${source}`.trim());
+  } else if (!installed && source && pytest("pytest|^(async )?def test_", ":(glob)**/test_*.py", ":(glob)**/*_test.py")) {
+    setup.push(`python3 -m venv .venv && .venv/bin/pip install -q pytest ${source}`);
     check.push(".venv/bin/python -m pytest -q");
   }
   if (has("Cargo.toml")) check.push("cargo test");

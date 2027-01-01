@@ -15,7 +15,10 @@ const json = (scripts) => JSON.stringify({ name: "x", scripts });
 /** Detects setup and checks for a project made of these files. */
 function detected(t, files) {
   const w = world(t, { files: { "package.json": "{}", ...files } });
-  if (!files["package.json"]) w.git("rm", "-q", "package.json");
+  if (!files["package.json"]) {
+    w.git("rm", "-q", "package.json");
+    w.git("commit", "-qm", "Not JavaScript");
+  }
   return detect(w.root);
 }
 
@@ -45,9 +48,9 @@ describe("project settings", () => {
       "yarn install --frozen-lockfile",
       "yarn run build",
     ],
-    uv: [{ "uv.lock": "", "pyproject.toml": "" }, "uv sync --frozen", "uv run pytest -q"],
+    uv: [{ "uv.lock": '[[package]]\nname = "pytest"\n', "pyproject.toml": "" }, "uv sync --frozen", "uv run pytest -q"],
     "plain pytest": [
-      { "requirements.txt": "", "tests/test_a.py": "" },
+      { "requirements.txt": "", "tests/test_a.py": "def test_a():\n    pass\n" },
       "python3 -m venv .venv && .venv/bin/pip install -q pytest -r requirements.txt",
       ".venv/bin/python -m pytest -q",
     ],
