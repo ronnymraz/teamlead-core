@@ -440,11 +440,14 @@ function say(run, out) {
 
 /** Removes the worktrees of what has landed, once. T3 makes one again when somebody writes to its agent. */
 async function tidy(root, id) {
-  const run = loadRun(root, id);
-  for (const change of run.changes.filter((entry) => entry.state === "landed" && !entry.stays)) {
-    const stays = await vacate(run, change);
-    await update(root, id, (fresh) => void (get(fresh, change.id).stays = stays));
-  }
+  // Two go commands must not clean the same checkout. Leave the state lock free while agents release files.
+  await store.locked(join(store.runsFolder(root), id + ".tidy"), async () => {
+    const run = loadRun(root, id);
+    for (const change of run.changes.filter((entry) => entry.state === "landed" && !entry.stays)) {
+      const stays = await vacate(run, change);
+      await update(root, id, (fresh) => void (get(fresh, change.id).stays = stays));
+    }
+  });
 }
 
 /** Starts planned changes whose turn it is, and repeats launches until their worker starts: a restart can lose the call. */

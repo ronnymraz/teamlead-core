@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { homedir, uptime } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe } from "./status.mjs";
 
@@ -10,7 +10,7 @@ export const VERSION = 3;
 export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
 /** Where a folder is moved that is no longer needed. Deleting it takes a while, and nobody has to wait for that. */
 export const aside = (dir) => `${dir}.teamlead-old-${Date.now()}`;
-export const ASIDE = /\.teamlead-old-\d{13}(?=\/|$)/;
+export const ASIDE = sep === "\\" ? /\.teamlead-old-\d{13}(?=[\\/]|$)/i : /\.teamlead-old-\d{13}(?=\/|$)/;
 /** The folder that this command works in, or null when it was removed since. */
 export function workingFolder() {
   try {
@@ -31,8 +31,14 @@ export function fail(message) {
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export const now = () => new Date().toISOString();
-/** Whether a path is this folder or lies in it. */
-export const within = (folder, path) => `${path}/`.startsWith(`${folder}/`);
+/** Git Bash spells a drive /c/... in paths that arrive as data instead of command arguments. */
+export const nativePath = (path) => (sep === "\\" ? path.replace(/^\/([a-z])(?:\/|$)/i, "$1:/") : path);
+export const samePath = (a, b) => relative(nativePath(a), nativePath(b)) === "";
+/** Whether a path is this folder or lies in it. A different drive gives an absolute relative path. */
+export function within(folder, path) {
+  const rest = relative(nativePath(folder), nativePath(path));
+  return !isAbsolute(rest) && rest !== ".." && !rest.startsWith(".." + sep);
+}
 /** Text as one word for a shell. */
 export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 
@@ -86,7 +92,17 @@ export async function locked(lock, fn, { wait = 30_000, busy } = {}) {
   const pending = fs.mkdtempSync(lock + "-");
   try {
     fs.writeFileSync(join(pending, marker), "");
-    for (const end = Date.now() + wait; !take(pending, lock);) {
+    const end = Date.now() + wait;
+    let denied = 0;
+    for (;;) {
+      try {
+        if (take(pending, lock)) break;
+        denied = 0;
+      } catch (error) {
+        // Windows can deny a rename while the previous directory is being closed. A real denial must surface.
+        if (!["EPERM", "EACCES", "EBUSY", "ENOENT"].includes(error.code) || ++denied > 2 || Date.now() >= end)
+          throw error;
+      }
       if (Date.now() >= end) fail(busy ?? `Another TeamLead command holds ${lock}. Run this again.`);
       await sleep(20 + Math.random() * 40);
     }
@@ -105,22 +121,38 @@ export async function locked(lock, fn, { wait = 30_000, busy } = {}) {
   }
 }
 
-// A directory can only be renamed over an empty one, so exactly one waiting process wins.
-// A dead holder is cleared by removing its own marker, never a directory another process may have just taken.
+// Publish the directory with its unique marker already inside. Windows cannot rename over even an empty
+// directory. Only rmdir can safely clear one: it fails if a competitor has already published a new marker.
 function take(pending, lock) {
-  for (const holder of entries(lock)) {
-    const [pid, since] = holder.split("@");
-    if (alive(Number(pid), Number(since))) return false;
-    fs.rmSync(join(lock, holder), { force: true });
+  const info = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (info) {
+    if (!info.isDirectory()) fail(`Expected a lock directory at ${lock}.`);
+    for (const holder of entries(lock)) {
+      const [pid, since] = holder.split("@");
+      if (!/^\d+@\d+@.+$/.test(holder)) fail(`Unknown lock entry in ${lock}: ${holder}`);
+      if (alive(Number(pid), Number(since))) return false;
+      fs.rmSync(join(lock, holder), { force: true });
+    }
+    try {
+      fs.rmdirSync(lock);
+    } catch (error) {
+      if (contended(error, lock)) return false;
+      if (error.code !== "ENOENT") throw error;
+    }
   }
   try {
     fs.renameSync(pending, lock);
     return true;
   } catch (error) {
-    if (["ENOTEMPTY", "EEXIST", "ENOENT"].includes(error.code)) return false;
+    if (contended(error, lock)) return false;
     throw error;
   }
 }
+
+// Access denied can also mean another process won the race. Only wait for a holder we can see.
+const contended = (error, lock) =>
+  ["ENOTEMPTY", "EEXIST"].includes(error.code) ||
+  (["EPERM", "EACCES", "EBUSY", "ENOENT"].includes(error.code) && entries(lock).length > 0);
 
 /** What is in a folder, or nothing when it does not exist. */
 export function entries(dir, options) {
@@ -138,25 +170,24 @@ export function entries(dir, options) {
  * Reads Git's own pointer files, so hooks never run Git in an unknown folder.
  */
 export function mainCheckout(cwd) {
-  if (!cwd || !fs.existsSync(cwd)) return null;
-  for (let dir = fs.realpathSync(cwd); ; dir = dirname(dir)) {
+  if (!cwd || !fs.existsSync(nativePath(cwd))) return null;
+  for (let dir = fs.realpathSync.native(nativePath(cwd)); ; dir = dirname(dir)) {
     const pointer = join(dir, ".git");
     const stat = fs.statSync(pointer, { throwIfNoEntry: false });
     if (stat?.isDirectory()) return dir;
     if (stat?.isFile()) {
-      const gitDir = resolve(
-        dir,
-        read(pointer)
-          .replace(/^gitdir:\s*/, "")
-          .trim(),
-      );
+      const target = read(pointer)?.match(/^gitdir:\s*(.+?)\s*$/s)?.[1];
+      if (!target) return null;
+      const gitDir = resolve(dir, nativePath(target));
       const common = read(join(gitDir, "commondir"));
-      const shared = resolve(gitDir, common?.trim() ?? "");
-      if (basename(shared) === ".git") return dirname(shared);
+      const shared = resolve(gitDir, nativePath(common?.trim() ?? ""));
+      if (!fs.existsSync(shared)) return null;
+      if (samePath(shared, join(dirname(shared), ".git"))) return fs.realpathSync.native(dirname(shared));
       // A submodule's Git folder lies elsewhere and names its checkout. A bare repository has none.
       const config = ["config", "config.worktree"].map((name) => read(join(shared, name)) ?? "").join("\n");
       const checkout = config.match(/^\s*worktree\s*=\s*(.+)$/m)?.[1];
-      return checkout ? resolve(shared, checkout.trim()) : null;
+      const path = checkout && resolve(shared, nativePath(checkout.trim()));
+      return path && fs.existsSync(path) ? fs.realpathSync.native(path) : null;
     }
     if (dirname(dir) === dir) return null;
   }
@@ -247,7 +278,7 @@ export const update = (root, id, edit) =>
   exclusively(root, async () => {
     const run = loadRun(root, id);
     const result = await edit(run);
-    save(root, run);
+    await save(root, run);
     return result;
   });
 
@@ -256,10 +287,10 @@ export const createRun = (root, run) =>
     if (openRuns(root).some((entry) => entry.lead === run.lead))
       fail("Another plan from this thread was saved a moment ago. Send the plan again to replace it.");
     if (read(join(runsFolder(root), run.id + ".json"))) fail(`Run ${run.id} already exists.`);
-    save(root, run);
+    return save(root, run);
   });
 
-function save(root, run) {
+async function save(root, run) {
   const dir = runsFolder(root);
   run.updatedAt = now();
   describe(run);
@@ -275,8 +306,14 @@ function save(root, run) {
   atomic(join(dir, run.id + ".json"), text);
   atomic(join(dir, "index.json"), JSON.stringify(rows, null, 1) + "\n");
   if (!open.length) fs.rmSync(join(dir, "active"), { force: true });
-  for (const repo of Object.keys(run.places).filter((repo) => !projectsOf(repo).includes(root)))
-    atomic(links(repo), [...projectsOf(repo).slice(1), root].join("\n") + "\n");
+  // Runs in different projects have different state locks but can add a link to the same repository.
+  for (const repo of Object.keys(run.places)) {
+    if (projectsOf(repo).includes(root)) continue;
+    await locked(links(repo) + ".lock", () => {
+      const known = projectsOf(repo);
+      if (!known.includes(root)) atomic(links(repo), [...known.slice(1), root].join("\n") + "\n");
+    });
+  }
 }
 
 /** Lists the other projects whose runs change a repository. */

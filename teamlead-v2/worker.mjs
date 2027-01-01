@@ -1,6 +1,6 @@
 // The steps of one change, run by its worker, its reviewers and its judge. Each command says what comes next.
 import { agentName, family, host, settings } from "./config.mjs";
-import { checkout, note, remember, stand } from "./folders.mjs";
+import { checkout, note, remember, requireCheckout, stand } from "./folders.mjs";
 import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
 import { addReviewer, assign, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
@@ -76,7 +76,8 @@ export async function start(ref, attempt = 1) {
   found = again(found);
   if (!inProgress(found.change)) return next(found);
   const config = settings(found.change.repo, found.run);
-  if (!found.change.dir) {
+  if (found.change.dir) requireCheckout(found.change.repo, found.change.dir);
+  else {
     const place = checkout(found.run, found.change);
     await edit(found, (change) => {
       Object.assign(change, place);
@@ -133,6 +134,7 @@ function reviewBase(run, { repo, dir, base }, upstream) {
 async function submit(found) {
   const { run, change } = found;
   const { dir, onto } = change;
+  requireCheckout(change.repo, dir);
   const config = settings(change.repo, run);
   const edits = dirty(dir);
   if (edits.length)
@@ -302,6 +304,7 @@ export async function ask(ref, question) {
 
 /** Nobody may have added commits to the one under review, both before and after someone looks at it. */
 function atReviewedCommit(change, advice) {
+  requireCheckout(change.repo, change.dir);
   if (!ahead(change)) return;
   const tip = tryGit(change.repo, "rev-parse", `refs/heads/${change.branch}`).out;
   fail(`${change.branch} is at ${short(tip)}, not at ${short(change.head)}. ${advice}`);
