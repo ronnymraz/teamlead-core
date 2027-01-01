@@ -11,7 +11,7 @@ This is an independent, unofficial project. It is not affiliated with, endorsed 
 3. Each change gets its own agent and its own Git worktree. Independent changes run at the same time.
 4. When a change is complete, the project's checks run on it. Then one reviewer from another provider reads the final diff and tries it out. Only a reproduced defect that matters blocks a change.
 5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. What a fix leaves open is judged again. A clean review skips this step.
-6. Finished changes are combined, checked together in a clean checkout and merged. The lead tells you what landed and what was left for later.
+6. Finished changes are combined, checked together in a clean checkout and merged. The worktrees of a change are removed when it has landed. The lead tells you what landed and what was left for later.
 
 Changes that touch sign-in, payments, migrations or stored data get a second reviewer. When one of them is added to a run in progress, it waits for your OK while the rest goes on. Every reviewer of a change checks each new version of it.
 
@@ -77,6 +77,7 @@ Workers and reviewers are told to follow the repository's own `AGENTS.md` and `C
 
 - `.teamlead/runs/` in the project holds one JSON file per run. It is never committed.
 - `.teamlead/memory/MEMORY.md` holds what the next lead needs to know. It stays out of Git unless the project already tracks it.
+- The worktrees of a change are removed when it has landed, together with the files in them that Git ignores. A worktree with files that were not committed or commits that are on no branch stays, and the lead names it. Branches and chats stay as well. If you write to the agent that built the change, T3 Code makes its worktree again with its commits. Until then its chat shows no branch and no diff. A change that was dropped keeps its worktrees.
 - `~/.cache/teamlead` holds check results, their logs and, for each repository, the checkout in which changes are combined and checked. Results, logs and checkouts that were not used for 14 days are removed. The folder can be deleted when no run is active.
 
 Boards from earlier versions in `.teamlead/v2` stay on disk and are no longer used.

@@ -999,23 +999,30 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.equal(fs.readFileSync(join(workers.a.cwd, "notes.txt"), "utf8"), "not committed\n");
   });
 
-  test("a worktree stays when a repository in it has work that is nowhere else", async (t) => {
-    const w = world(t, { files: { ".gitignore": "inner/\nclones/\n" } });
+  test("a worktree stays when a repository of the project in it has work that is nowhere else", async (t) => {
+    const w = world(t, { files: { ".gitignore": "inner/\ndata/\n" } });
     const inner = w.secondRepository("app/inner", { tracked: true });
+    const library = w.secondRepository("library");
+    w.gitIn(w.home, "config", "--global", "protocol.file.allow", "always");
+    w.git("submodule", "--quiet", "add", library, "lib");
+    w.git("commit", "-qm", "Use the library");
     const { a, b, c } = (await begin(w, [change("a"), change("b"), change("c")])).workers;
     w.write({ "notes.txt": "not committed\n" }, join(a.cwd, "inner"));
-    for (const { cwd } of [b, c]) w.gitIn(cwd, "clone", "-q", inner, "clones/inner");
-    w.gitIn(join(b.cwd, "clones/inner"), "commit", "-q", "--allow-empty", "-m", "Not pushed");
+    w.gitIn(b.cwd, "submodule", "--quiet", "update", "--init");
+    w.gitIn(join(b.cwd, "lib"), "commit", "-q", "--allow-empty", "-m", "Not pushed");
+    w.gitIn(c.cwd, "submodule", "--quiet", "update", "--init");
+    w.gitIn(c.cwd, "init", "-q", "data/repository"); // Test data, for example. Git ignores it.
+    w.gitIn(join(c.cwd, "data/repository"), "commit", "-q", "--allow-empty", "-m", "Data");
     for (const [name, worker] of Object.entries({ a, b, c })) await pass(worker, { [`${name}.txt`]: "x\n" });
     const out = await w.lead.tl("go");
     assert.match(out, /FINISHED/);
     assert.ok(out.includes(`${a.cwd}/inner stays, because it has files that were not committed.`), out);
-    assert.ok(out.includes(`${b.cwd}/clones/inner stays, because it has commits that were not pushed.`), out);
+    assert.ok(out.includes(`${b.cwd} stays, because a submodule in it has commits that were not pushed.`), out);
     assert.equal(fs.readFileSync(join(a.cwd, "inner/notes.txt"), "utf8"), "not committed\n");
-    assert.match(w.gitIn(join(b.cwd, "clones/inner"), "log", "-1", "--format=%s"), /Not pushed/);
-    assert.equal(fs.existsSync(join(b.cwd, "inner")), false, "the worktree beside it had nothing to keep");
+    assert.match(w.gitIn(join(b.cwd, "lib"), "log", "-1", "--format=%s"), /Not pushed/);
+    assert.equal(fs.existsSync(join(b.cwd, "inner")), false, "the worktree in it had nothing to keep");
     assert.equal(fs.existsSync(c.cwd), false);
-    assert.equal(w.gitIn(inner, "worktree", "list").split("\n").length, 2, "its own checkout and the one that stays");
+    assert.equal(w.gitIn(inner, "worktree", "list").split("\n").length, 2, "the owner's and the one that stays");
   });
 
   test("a worker that was put in a worktree beside the project leaves both alone", async (t) => {

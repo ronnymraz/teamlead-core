@@ -92,15 +92,15 @@ export function renew(repo, commit) {
 const DELETE = 'for path; do rm -rf "$path" || { find "$path" -type d -exec chmod u+rwx {} +; rm -rf "$path"; }; done';
 const outOfTheWay = () => entries(landings).flatMap((name) => (/\.old-/.test(name) ? [join(landings, name)] : []));
 
-/** Removes a worktree. `shared` is the Git folder of its repository. Its files are only moved away, see sweep. */
-export function discard(shared, dir) {
+/** Removes a worktree of a repository. Its files are only moved away, see sweep. */
+export function discard(repo, dir) {
   fs.mkdirSync(landings, { recursive: true, mode: 0o700 });
   try {
     fs.renameSync(dir, join(landings, `${hash(dir).slice(0, 16)}.old-${Date.now()}`));
   } catch {
     spawnSync("sh", ["-c", DELETE, "sh", dir], { stdio: "ignore" }); // It is on another disk.
   }
-  tryGit(shared, "worktree", "remove", "--force", dir); // What Git knows of it.
+  tryGit(repo, "worktree", "remove", "--force", dir); // What Git knows of it.
 }
 
 /** Deletes in the background what was moved away. A large worktree takes a minute, and nobody has to wait for it. */

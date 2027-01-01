@@ -12,8 +12,8 @@ const WORK = join(CACHE, "work");
  */
 const nameOf = (run, { id, attempt }) => `${run.id}_${id}${attempt > 1 ? `.${attempt}` : ""}`;
 
-/** The checkouts in which the lead and the workers of these changes are. */
-const taken = (run, changes = run.changes) => [run.leadDir, ...changes.map((change) => change.dir)].filter(Boolean);
+/** The checkouts in which the lead and the workers are. */
+const taken = (run) => [run.leadDir, ...run.changes.map((change) => change.dir)].filter(Boolean);
 
 /** The checkout in which T3 started this agent, or null when the agent sits in someone else's. */
 function home(run) {
@@ -36,14 +36,15 @@ function given(run, repo) {
 /**
  * Remembers the folder that T3 made for this agent, so that it can be removed when the change has landed. Its name ends
  * with a hash, and for a project with several repositories it holds a checkout of each. What someone made by hand has
- * another name and stays. Nothing in a `scratch` folder is worth keeping.
+ * another name and stays. `of` is the folder that it is a copy of. Nothing in a `scratch` folder is worth keeping.
  */
 export function remember(run, change, scratch = false) {
   const here = home(run);
   const dir = here?.match(/^.*-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
-  if (!dir || !mainCheckout(here)?.endsWith(here.slice(dir.length))) return;
-  change.folders ??= [];
-  if (!change.folders.some((folder) => folder.dir === dir)) change.folders.push({ dir, scratch });
+  const main = mainCheckout(here);
+  const place = dir && here.slice(dir.length);
+  if (!dir || !main?.endsWith(place) || change.folders?.some((folder) => folder.dir === dir)) return;
+  (change.folders ??= []).push({ dir, of: main.slice(0, main.length - place.length), scratch });
 }
 
 /** Uses the checkout T3 made for this worker, or makes one. */
@@ -90,31 +91,40 @@ const foldersOf = (run, change) => [
   ...(change.folders ?? []),
   ...entries(WORK)
     .filter((name) => name.split(".")[0] === nameOf(run, { id: change.id }))
-    .map((name) => ({ dir: join(WORK, name), scratch: /\.risk\d*$/.test(name) })),
+    .map((name) => ({ dir: join(WORK, name), of: change.repo, scratch: /\.risk\d*$/.test(name) })),
 ];
 
-/** Every repository in a folder, the innermost first. Installed packages are left out, because nobody works there. */
-function repositoriesIn(folder) {
+/**
+ * The worktrees in a folder, the innermost first. Each lies where its repository lies in the project. What else is a
+ * repository, such as test data or a package, is a file that Git ignores.
+ */
+function worktreesIn({ dir: folder, of }) {
   const found = tryRun("find", [folder, "-name", "node_modules", "-prune", "-o", "-name", ".git", "-print0", "-prune"]);
   if (found.code > 1) fail(`${folder} could not be searched, so it stays for now. ${found.err}`); // 1: a part of it.
-  const inner = (a, b) => b.length - a.length;
-  return found.out.split("\0").filter(Boolean).map(dirname).sort(inner);
+  return found.out
+    .split("\0")
+    .filter(Boolean)
+    .map(dirname)
+    .filter((dir) => mainCheckout(dir) === of + dir.slice(folder.length))
+    .sort((a, b) => b.length - a.length);
 }
 
-const UNREADABLE = "Git cannot read it";
-/** Why a repository cannot be deleted, or null. What Git ignores in it does not count. */
-function kept(dir, { own, linked, scratch }) {
-  if (!own) return UNREADABLE;
-  if (fs.existsSync(join(own, "locked"))) return "it is locked";
+/** Why a worktree cannot be deleted, or null. What Git ignores in it does not count. */
+function kept(dir, scratch) {
+  const own = tryGit(dir, "rev-parse", "--absolute-git-dir");
+  if (own.code) return "Git cannot read it";
+  if (fs.existsSync(join(own.out, "locked"))) return "it is locked";
   if (scratch) return null;
   // Spelled out, because the owner can have told Git to leave some of these out.
   const files = tryGit(dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none");
-  if (files.code) return UNREADABLE;
-  if (files.out) return "it has files that were not committed";
-  // The commits of a worktree stay in its repository. Those of a clone or a submodule are only safe where it came from.
-  const safe = ["--not", "--tags", "--remotes", ...(linked ? ["--branches"] : [])];
-  const lost = tryGit(dir, "rev-list", "-1", linked ? "HEAD" : "--all", ...safe);
-  return lost.code || lost.out ? `it has commits that ${linked ? "are on no branch" : "were not pushed"}` : null;
+  if (files.code || files.out) return "it has files that were not committed";
+  const commits = tryGit(dir, "rev-list", "-1", "HEAD", "--not", "--branches", "--tags", "--remotes");
+  if (commits.code || commits.out) return "it has commits that are on no branch";
+  if (!fs.existsSync(join(dir, ".gitmodules"))) return null;
+  // The commits of a submodule go with the worktree, so they have to be where it came from.
+  const pushed = "git rev-list -1 --all --not --tags --remotes";
+  const modules = tryGit(dir, "submodule", "--quiet", "foreach", "--recursive", pushed);
+  return modules.code || modules.out ? "a submodule in it has commits that were not pushed" : null;
 }
 
 /** Removes the worktrees of a change that has landed. Returns a note about each one that stays. */
@@ -123,28 +133,20 @@ export async function vacate(run, change) {
   // T3 can know the worker by the branch that it made, and then makes the worktree again on that one.
   const behind = t3Branch && contains(repo, head, `refs/heads/${t3Branch}`);
   if (behind) tryGit(repo, "branch", "--force", t3Branch, head);
-  const used = taken(
-    run,
-    run.changes.filter((other) => other.state !== "landed"),
-  );
+  const landed = (entry) => entry.state === "landed";
+  const stay = taken({ ...run, changes: run.changes.filter((entry) => !landed(entry)) });
   const notes = [];
-  for (const { dir: folder, scratch } of foldersOf(run, change)) {
-    const stay = [...used];
-    for (const dir of repositoriesIn(folder)) {
+  for (const folder of foldersOf(run, change)) {
+    for (const dir of worktreesIn(folder)) {
       if (stay.some((path) => path === dir || path.startsWith(dir + "/"))) continue;
-      const places = tryGit(dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir");
-      const [own, shared] = places.out.split("\n");
-      const linked = own !== shared;
-      const why = kept(dir, { own, linked, scratch });
-      if (!fs.existsSync(dir)) continue; // Another go has just removed it.
-      if (why) {
-        stay.push(dir);
-        notes.push(`${dir} stays, because ${why}.`);
-      } else if (linked) {
+      const why = kept(dir, folder.scratch);
+      if (!why) {
         await stopJobs(dir);
-        discard(shared, dir);
-        if (fs.existsSync(dir)) notes.push(`${dir} could not be removed.`);
+        discard(mainCheckout(dir), dir);
       }
+      if (!fs.existsSync(dir)) continue;
+      stay.push(dir);
+      notes.push(why ? `${dir} stays, because ${why}.` : `${dir} could not be removed.`);
     }
   }
   return notes;
