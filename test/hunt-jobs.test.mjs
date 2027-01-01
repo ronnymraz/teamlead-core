@@ -116,4 +116,17 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
     const out = await w.lead.tl("go");
     assert.match(out, /1 of 1 changes landed/);
   });
+
+  test("a new check does not run beside an outdated one in the same checkout", async (t) => {
+    // Tests that need a port for themselves, as many server projects have.
+    const port = 20_000 + (process.pid % 20_000);
+    const server = `require("net").createServer().listen(${port}, "127.0.0.1", () => setTimeout(() => process.exit(0), 5000))`;
+    const w = world(t, { files: { "check.sh": "test -e a.txt || exit 0\nexec node server.cjs\n", "server.cjs": server } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    assert.match(await hurried(w, a).tl("finish"), /still running/);
+    await wait(500);
+    commit(a, { "a.txt": "better\n" }); // The worker saw something to improve while it waited.
+    assert.match(await a.tl("finish"), /ready for review/);
+  });
 });

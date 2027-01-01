@@ -57,12 +57,13 @@ const MANIFEST =
  * A known failure runs again when `again` is set, or up to `retry` times, or else once it was reported.
  */
 async function run(job, { retry, again } = {}) {
-  await locked(join(jobs, ".lock"), () => {
+  await locked(join(jobs, ".lock"), async () => {
     const seen = load(job.key);
     const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
     if (running(seen)) return;
     if (seen?.status === "passed" && !(job.always && seen.reported)) return;
     if (seen?.status === "failed" && !repeat) return;
+    await stopJobs(job.dir); // What runs there was asked for files or settings that are outdated now.
     start(job, seen);
   });
   for (let announced = false; ; await sleep(200)) {
