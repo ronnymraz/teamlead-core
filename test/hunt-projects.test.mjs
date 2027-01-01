@@ -125,3 +125,36 @@ test("a package.json that is missing from the owner's checkout does not crash ev
   fs.rmSync(join(w.root, "package.json"));
   assert.match(await w.lead.tl([]), /Plan with/);
 });
+
+/** A fork whose work happens on a branch that only the fork has, next to a remote for the original project. */
+function forked(t) {
+  const w = world(t, { github: true });
+  const github = w.env.FAKE_GITHUB;
+  fs.cpSync(join(github, "acme"), join(github, "official"), { recursive: true });
+  w.git("checkout", "-q", "-b", "ours");
+  w.write({ "ours.txt": "only in the fork\n" });
+  w.git("add", "-A");
+  w.git("commit", "-qm", "Work of the fork");
+  w.git("remote", "rename", "origin", "fork");
+  w.git("push", "-q", "-u", "fork", "ours:teamlead/v2");
+  w.git("remote", "add", "origin", "git@github.com:official/app.git");
+  w.git("remote", "set-head", "fork", "-d");
+  return w;
+}
+
+test("changes land on the remote that the owner's branch follows, not on the original project", async (t) => {
+  const w = forked(t);
+  w.git("fetch", "-q", "origin");
+  const plan = await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+  assert.match(plan, /into fork\//);
+  assert.doesNotMatch(plan, /into origin\//);
+});
+
+test("a branch with another name on the remote can be landed on", async (t) => {
+  const w = forked(t);
+  w.git("config", "remote.fork.fetch", "+refs/heads/teamlead/v2:refs/remotes/fork/teamlead/v2");
+  w.git("update-ref", "-d", "refs/remotes/fork/main");
+  const { workers } = await begin(w, [change("a")]);
+  assert.ok(workers.a, "the change was launched");
+  assert.equal(w.gitIn(workers.a.cwd, "show", `${w.change("a").base}:ours.txt`), "only in the fork");
+});
