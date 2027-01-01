@@ -264,6 +264,8 @@ export async function ask(ref, question) {
   const found = find(ref);
   await edit(found, (change) => {
     mine(change);
+    if (INACTIVE.includes(change.state))
+      fail(`${change.id} is ${change.label.toLowerCase()}. Put your question in your reply instead and end your turn.`);
     change.why = question.trim();
     to(change, "stuck");
   });

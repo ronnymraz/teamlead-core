@@ -189,4 +189,16 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     assert.match(await w.lead.tl("go"), /FINISHED/);
     assert.equal(fs.existsSync(folder(risk)), false);
   });
+
+  test("a question about a change that landed does not reopen it", async (t) => {
+    const w = world(t);
+    const { a: worker, b } = (await begin(w, [change("a"), change("b")])).workers;
+    await pass(worker, { "a.txt": "a\n" });
+    await w.lead.tl("go");
+    assert.equal(w.change("a").state, "landed");
+    await worker.try(["ask", worker.first[1], "Should c.txt exist as well?"]);
+    assert.equal(w.change("a").state, "landed");
+    await pass(b, { "b.txt": "b\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
 });
