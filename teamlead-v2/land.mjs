@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { settings } from "./config.mjs";
 import { contains, fetchBase, git, head, merge, resetTo, short, tryGit, tryRun } from "./git.mjs";
-import { checkTree, duration, jobIn, knownCheck, prepare, tail } from "./jobs.mjs";
+import { checkTree, duration, jobIn, knownCheck, prepare, setupFails, tail } from "./jobs.mjs";
 import { inOrder } from "./plan.mjs";
 import { to } from "./status.mjs";
 import { CACHE, fail, hash, loadRun, locked, now, sleep, update } from "./store.mjs";
@@ -254,7 +254,9 @@ async function place(repo, config, commit) {
   }
   const ready = await prepare(dir, config, repo);
   if (ready?.status === "failed")
-    fail(`Preparing the landing checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
+    fail(
+      `Preparing a fresh checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log, 15)}\n\nCorrect it with ${text.tl('config setup "..."')}, or repair this machine. Then run ${text.tl("go")}.`,
+    );
   if (ready?.status !== "running") resetTo(dir, commit);
   return ready;
 }
@@ -299,7 +301,8 @@ export async function startingPoint(root, id, repo, out) {
   if (!config.check || run.anyway) return base;
   const known = knownCheck(repo, base, config);
   // Work may begin while the branch is checked for the first time, but not while a known failure is looked at again.
-  if (known?.status !== "failed" && !(known?.status === "running" && run.shown)) return base;
+  const broken = known ? known.status === "failed" : setupFails(landingFolder(repo), config);
+  if (!broken && !(known?.status === "running" && run.shown)) return base;
   const result = await inFolder(repo, () => baseCheck({ root, id, repo, config }, base));
   if (result.status === "passed") return base;
   if (result.status === "running") out.again = `Checking ${config.base} again.`;

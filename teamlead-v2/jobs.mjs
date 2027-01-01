@@ -35,13 +35,21 @@ export function knownCheck(dir, commit, settings) {
   return job?.status === "running" && !running(job) ? null : job;
 }
 
-/** Installs what a checkout needs, and again only when its manifests change. Returns null when nothing is needed. */
-export async function prepare(dir, settings, main) {
-  if (!settings.setup) return null;
+function setupKey(dir, settings) {
   const manifests = git(dir, "ls-files", "-s")
     .split("\n")
     .filter((line) => MANIFEST.test(basename(line)));
-  const key = hash(["setup", dir, settings.setup, ...manifests].join("\0")).slice(0, 32);
+  return hash(["setup", dir, settings.setup, ...manifests].join("\0")).slice(0, 32);
+}
+
+/** Whether preparing this checkout is known to fail. */
+export const setupFails = (dir, settings) =>
+  Boolean(settings.setup) && fs.existsSync(join(dir, ".git")) && load(setupKey(dir, settings))?.status === "failed";
+
+/** Installs what a checkout needs, and again only when its manifests change. Returns null when nothing is needed. */
+export async function prepare(dir, settings, main) {
+  if (!settings.setup) return null;
+  const key = setupKey(dir, settings);
   // Kept in the worktree's own Git folder, so it disappears with the worktree.
   const marker = join(git(dir, "rev-parse", "--absolute-git-dir"), "teamlead-setup");
   if (read(marker) === key) return null;

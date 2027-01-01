@@ -41,3 +41,29 @@ test("a folder that setup links from the main checkout does not stop finish or l
   await pass(worker, { "b.txt": "b\n" });
   assert.match(await w.lead.tl("go"), /FINISHED/);
 });
+
+const ended = (w, status) => () => jobs(w).some((job) => job.status === status && job.reported);
+
+test("nobody is launched while setup is known to fail", async (t) => {
+  const w = world(t, { settings: { setup: "echo needs Python 3.11; exit 1" } });
+  await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a"), change("b")] });
+  await until("the background check tried the setup", ended(w, "failed"));
+  const out = await w.lead.tl(["approve", "yes"]);
+  assert.deepEqual(calls(out, "delegate_task"), []);
+  assert.match(out, /NEEDS YOU[^]*needs Python 3\.11[^]*config setup/);
+  await w.lead.tl(["config", "setup", "true"]);
+  assert.equal(calls(await w.lead.tl("go"), "delegate_task").length, 2);
+});
+
+test("a base branch whose checks fail after the launch is reported to the lead and not blamed on the worker", async (t) => {
+  // The checks need longer than the owner needs to approve.
+  const w = world(t, { settings: { check: "sleep 3; echo the suite is broken; exit 1" } });
+  const { workers } = await begin(w, [change("a")]);
+  await until("the background check failed", () =>
+    jobs(w).some((job) => job.status === "failed" && job.failures > 1 && job.reported),
+  );
+  const out = await w.lead.tl("go");
+  assert.match(out, /NEEDS YOU[^]*fail on main[^]*the suite is broken/);
+  commit(workers.a, { "a.txt": "a\n" });
+  await workers.a.refuses("finish", /also fails? on [0-9a-f]{8}, .*without your change[^]* ask /);
+});
