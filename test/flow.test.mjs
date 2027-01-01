@@ -232,6 +232,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
       commit(worker, { "a.txt": `${round}\n` });
       await hand(worker);
       await submit(reviewer, block({ id: "F1", observed: `still bad ${round}` }));
+      await submit((await hand(worker))[0], fixAll("F1"));
     }
     assert.match(await worker.tl("finish"), /The lead has a now/);
     const out = await w.lead.tl("go");
@@ -578,8 +579,25 @@ describe("the way of one change", { concurrency: 6 }, () => {
     commit(worker, { "a.txt": "good\n" });
     await hand(worker);
     assert.match(reviewer.brief, /F2[^\n]*Odd name/);
-    await submit(reviewer, block({ id: "F1", observed: "still bad" }, finding({ title: "Missing dot" })));
-    assert.equal(w.change("a").next, "A judge decides whether 1 finding must be fixed", "F1 has been decided");
+    await submit(reviewer, block(finding({ title: "Missing dot" })));
+    assert.equal(w.change("a").next, "A judge decides whether 1 finding must be fixed", "the other two are decided");
+  });
+
+  test("what a fix left of a finding is fixed only if the judge wants another round for it", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    const [reviewer] = await hand(worker);
+    await submit(reviewer, block());
+    await submit((await hand(worker))[0], fixAll("F1"));
+    commit(worker, { "a.txt": "good\n" });
+    await hand(worker);
+    await submit(reviewer, block({ id: "F1", observed: "bad when the clock shows 13" }));
+    const [judge] = await hand(worker);
+    assert.match(judge.brief, /F1 {2}Wrong text[\s\S]*still open after the last fix: bad when the clock shows 13/);
+    await submit(judge, { rulings: [{ id: "F1", decision: "defer", reason: "no clock shows that" }] });
+    assert.match(await worker.tl("finish"), /is done/);
+    assert.match(await w.lead.tl("go"), /Left for later by the judge\n- a F1: Wrong text .*no clock shows that/);
   });
 
   test("a fix made on a side branch is shown to the reviewer, and other people's commits are not", async (t) => {

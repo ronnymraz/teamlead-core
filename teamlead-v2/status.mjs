@@ -25,6 +25,7 @@ export const landingOf = (run, change) =>
 export const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const LANDING = {
   checking: ["Landing", "Checking it together with the current base branch"],
+  sent: ["Landing", "On its way to the base branch"],
   ci: ["Landing", "The pull request's checks are running"],
   ask: ["Waiting for you", "Merge the pull request or tell the lead to"],
   blocked: ["Needs the lead", "The pull request cannot merge yet"],

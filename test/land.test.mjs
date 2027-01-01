@@ -312,20 +312,47 @@ describe("landing", { concurrency: 6 }, () => {
       assert.equal(calls(out, "t3_thread_send").length, 1);
     });
 
-  test("a check that passed in the worker's checkout only after a failure is repeated in a clean one", async (t) => {
-    const check = "test ! -e a.txt || test -e made || { echo x > made; exit 1; }\n";
-    const w = world(t, { files: { "check.sh": check, ".gitignore": "made\n" } });
-    const { workers } = await begin(w, [change("a")]);
+  const ELSEWHERE = /FIX {2}The checks pass in your checkout but fail in a fresh one .*Correct that and commit/;
+  for (const next of [null, { "a.txt": "another version\n" }])
+    test(`${next ? "a later version" : "a version"} that passes in the worker's checkout only after a failure is checked in a clean one`, async (t) => {
+      const check = "test ! -e a.txt || test -e made || { echo x > made; exit 1; }\n";
+      const w = world(t, { files: { "check.sh": check, ".gitignore": "made\n" } });
+      const { workers } = await begin(w, [change("a")]);
+      commit(workers.a, { "a.txt": "a\n" });
+      await workers.a.refuses("finish", /The checks failed/);
+      await pass(workers.a, next);
+      const out = await w.lead.tl("go");
+      assert.throws(() => w.landed("a.txt"), "a fresh checkout fails");
+      await w.lead.send(calls(out, "t3_thread_send")[0]);
+      assert.match(workers.a.brief, ELSEWHERE);
+    });
+
+  /** Two changes, of which a passes only where its worker made an ignored file by hand. */
+  async function lacking(t) {
+    const w = world(t, { files: { "check.sh": "test ! -e a.txt || test -e made\n", ".gitignore": "made\n" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
     commit(workers.a, { "a.txt": "a\n" });
-    await workers.a.refuses("finish", /The checks failed/);
+    w.write({ made: "by hand\n" }, workers.a.dir);
     await pass(workers.a);
+    return { w, workers };
+  }
+
+  test("a change that only passes in its own checkout is told apart from those that it was combined with", async (t) => {
+    const { w, workers } = await lacking(t);
+    await pass(workers.b, { "b.txt": "b\n" });
     const out = await w.lead.tl("go");
-    assert.throws(() => w.landed("a.txt"), "a fresh checkout fails");
+    assert.match(out, /LANDED {2}b\n/);
     await w.lead.send(calls(out, "t3_thread_send")[0]);
-    assert.match(
-      workers.a.brief,
-      /FIX {2}The checks pass in your checkout but fail in a fresh one .*Correct that and commit/,
-    );
+    assert.match(workers.a.brief, ELSEWHERE);
+  });
+
+  test("a base branch that only passed in a worker's checkout is not blamed on the next change", async (t) => {
+    const { w, workers } = await lacking(t);
+    assert.match(await w.lead.tl("go"), /LANDED {2}a\n/);
+    await pass(workers.b, { "b.txt": "b\n" });
+    const out = await w.lead.tl("go");
+    assert.match(out, /NEEDS YOU\n- The checks fail on main itself/);
+    assert.deepEqual(calls(out), []);
   });
 
   test("a check that changes files returns the change that causes it, but not for what it always changes", async (t) => {

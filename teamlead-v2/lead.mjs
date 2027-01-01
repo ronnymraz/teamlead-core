@@ -237,12 +237,12 @@ export async function plan(input) {
         `${pair}. They run at the same time, so expect a merge conflict. Order them with "after" or move the shared part into one change.`,
     ),
   ];
-  const added =
-    started && parsed.changes.length
-      ? { ...run, changes: run.changes.filter((change) => parsed.changes.some((entry) => entry.id === change.id)) }
-      : left(run);
-  const table = text.planTable(added, configOf);
-  const guarded = parsed.changes.filter((change) => change.asks).map((change) => change.id);
+  // The owner's answer counts for everything that waits for it, so an earlier addition is shown again.
+  const waits = unapproved(run);
+  const added = (change) => parsed.changes.some((entry) => entry.id === change.id);
+  const changes = run.changes.filter((change) => waits.includes(change) || added(change));
+  const table = text.planTable(changes.length ? { ...run, changes } : left(run), configOf);
+  const guarded = waits.filter((change) => change.asks).map((change) => change.id);
   const then = afterPlan(run, guarded, auto);
   return [table, "", ...hints.map((hint) => `For you: ${hint}`), ...(hints.length ? [""] : []), then].join("\n");
 }
@@ -258,10 +258,12 @@ function afterPlan(run, guarded, auto) {
     lines.push(
       "This changes where or how changes land, so nothing else starts or lands before the owner agrees. Work in progress goes on.",
     );
-  if (guarded.length)
+  if (guarded.length > 1)
     lines.push(
-      `${guarded.join(", ")} ${guarded.length > 1 ? "need the owner's OK before they start" : "needs the owner's OK before it starts"}. The risk is high, and they have not approved it.`,
+      `${guarded.join(", ")} need the owner's OK before they start. The risk is high, and nobody has approved them. The OK counts for all of them, so first drop any that the owner does not want.`,
     );
+  else if (guarded.length)
+    lines.push(`${guarded[0]} needs the owner's OK before it starts. The risk is high, and nobody has approved it.`);
   lines.push(lines.length ? ask : "Added to the run.");
   if (run.phase === "stopped") lines.push(STOPPED());
   else if (!run.asks)
@@ -578,7 +580,7 @@ export async function drop(name, why) {
   });
   return [
     `Dropped ${name}.`,
-    ...(state === "passed" && (await landingNow(repo)) ? [underWay([repo])] : []),
+    ...(state === "passed" && (await landingNow(root, run.id, repo)) ? [underWay([repo])] : []),
     ...(calls.length ? [`Make this call now:\n\n${calls[0]}\n`] : []),
     ...(freed.length
       ? [
@@ -611,7 +613,7 @@ export async function waive(name, words) {
 
 /** What the owner has to know when a command that lands things could not be held back any more. */
 const underWay = (places) =>
-  `A landing was already under way in ${places.join(" and ")} and may still land what it had. The go that runs there tells how it ended.`;
+  `A landing was already under way in ${places.join(" and ")} and may still land what it had. Its go tells how it ended, or the next go if that one was cut off.`;
 
 export async function stop(why) {
   const root = project();
@@ -627,7 +629,7 @@ export async function stop(why) {
   const late = [];
   for (const repo of repos(run)) {
     await stopJobs(landingFolder(repo));
-    if (await landingNow(repo)) late.push(repo);
+    if (await landingNow(root, run.id, repo)) late.push(repo);
   }
   return [
     "Stopped. Nothing starts or lands until the owner continues it.",

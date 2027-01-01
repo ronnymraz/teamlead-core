@@ -165,6 +165,7 @@ export async function runJob(key) {
   if (job?.pid !== process.pid) fail("This is an internal command.");
   const release = job.queued ? await slot(job.slots) : () => {};
   const note = marker(job.dir, "unfinished");
+  const clean = !fs.existsSync(note); // Otherwise this can pass because of what an earlier job left.
   atomic(note, "");
   const started = Date.now();
   save({ ...job, started: now() });
@@ -196,7 +197,7 @@ export async function runJob(key) {
   const seconds = Math.round((Date.now() - started) / 1000);
   const passed = exit === 0;
   const left = dirty(job.dir).map((line) => line.slice(3)); // A check starts in a clean checkout, so it changed these.
-  if (passed) fs.rmSync(note, { force: true });
+  if (passed && clean) fs.rmSync(note, { force: true });
   await locked(join(jobs, ".lock"), () => {
     save({
       ...job,
@@ -204,6 +205,7 @@ export async function runJob(key) {
       exit,
       late,
       left,
+      clean,
       seconds,
       failures: job.failures + (passed ? 0 : 1),
       flaky: passed && job.failures > 0,

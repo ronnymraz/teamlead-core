@@ -10,7 +10,7 @@ This is an independent, unofficial project. It is not affiliated with, endorsed 
 2. The lead shows a table of changes: what each one does, when it counts as done, which model builds it and which one reviews it. Nothing starts before your OK.
 3. Each change gets its own agent and its own Git worktree. Independent changes run at the same time.
 4. When a change is complete, the project's checks run on it. Then one reviewer from another provider reads the final diff and tries it out. Only a reproduced defect that matters blocks a change.
-5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. A clean review skips this step.
+5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. What a fix leaves open is judged again. A clean review skips this step.
 6. Finished changes are combined, checked once more together and merged. The lead tells you what landed and what was left for later.
 
 Changes that touch sign-in, payments, migrations or stored data get a second reviewer. One that is added while a run is in progress waits for your OK. Every reviewer of a change checks each new version of it.

@@ -575,6 +575,22 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.deepEqual(ids(await w.lead.tl("go")), ["purge.build.2"], "the owner already agreed to this one");
   });
 
+  test("a plan shows everything that the owner's answer would count for", async (t) => {
+    const w = world(t);
+    const site = w.secondRepository("site");
+    await begin(w, [change("a")]);
+    const add = (...changes) => w.lead.tl("plan", { changes });
+    await add(change("purge", { title: "Delete old customers", risk: "high" }));
+    const second = await add(change("wipe", { title: "Delete old invoices", risk: "high" }));
+    assert.match(second, /\| purge \| Delete old customers \|[\s\S]*\| wipe \| Delete old invoices \|/);
+    assert.match(second, /purge, wipe need the owner's OK before they start/);
+    assert.doesNotMatch(second, /\| a \|/);
+    await w.lead.tl(["drop", "purge", "the owner only wants the invoices gone"]);
+    assert.deepEqual(ids(await w.lead.tl(["approve", "only the invoices"])), ["wipe.build.1"]);
+    await add(change("page", { repo: site }));
+    assert.match(await add(change("b")), /\| page \|[\s\S]*\| b \|/, "nobody agreed to the other repository yet");
+  });
+
   test("the report names only who took part", async (t) => {
     const w = world(t);
     const { workers } = await begin(w, [change("a"), change("b")]);

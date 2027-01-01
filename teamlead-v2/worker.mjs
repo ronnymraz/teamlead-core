@@ -478,7 +478,8 @@ export async function verdict(ref, slot, input) {
     if (slot !== "risk") restore(change);
     for (const finding of open) {
       const still = findings.find((entry) => entry.id === finding.id);
-      if (still) Object.assign(finding, { still: still.observed, commit: change.head });
+      // The judge decides again, this time whether what the fix left is worth another round.
+      if (still) Object.assign(finding, { still: still.observed, commit: change.head, decision: null });
       // On the code that it was found in, leaving it out is another opinion and not a fix.
       else if (finding.commit !== change.head) Object.assign(finding, { status: "fixed", fixedIn: change.head });
     }

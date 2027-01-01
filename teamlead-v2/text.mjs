@@ -247,6 +247,9 @@ Nobody reads this whole change again after you. Later rounds look only at the fi
 7. Go through the diff once more, hunk by hunk, and ask what input or state breaks it. Where you found a defect, look for the same mistake in its siblings.
 `;
 
+const BLOCKS = `WHAT BLOCKS
+Block only for a defect you reproduced on this commit, that ordinary use or a realistic failure reaches, and that matters: wrong results, lost or damaged data, something that used to work, a security hole, or a "done when" line that is not met.`;
+
 const MAY_EDIT =
   "You may edit, add probes and break things in this checkout. It is put back to this commit when you submit. Do not commit or push.";
 
@@ -290,8 +293,7 @@ ${section(
     same.length && `${details(same)}\nThese stay open whatever you answer, so leave them out.`,
   )}${decided(change)}
 ${reviewer.slot === "risk" ? RISK_FOCUS : HOW_TO_REVIEW}
-WHAT BLOCKS
-Block only for a defect you reproduced on this commit, that ordinary use or a realistic failure reaches, and that matters: wrong results, lost or damaged data, something that used to work, a security hole, or a "done when" line that is not met. Name who reaches it. State the broken rule once for its whole class instead of one finding per example.
+${BLOCKS} Name who reaches it. State the broken rule once for its whole class instead of one finding per example.
 Everything else is a note: style, unlikely combinations, code nothing calls, ideas. Notes do not block. If nothing blocks, approve.
 
 ${submit(run, change, reviewer)}`;
@@ -309,9 +311,9 @@ ${section("FINDINGS TO CONFIRM", findings.map(findingText).join("\n\n"))}${decid
 CHECK
 1. For each finding, run its steps again and some other cases of the same rule. Is it closed for the whole class?
 2. What worked before this fix that no longer does? Run the neighboring cases against ${short(from)} where you are unsure.
-Anything else you notice about the original change is a note, unless it is a serious defect that ordinary use reaches.
 
-Findings: list only what is still wrong. Use "id" for one from the list above and say in "observed" what still happens. Leave "id" out for a problem the new commits introduced, and fill in every field.
+${BLOCKS} That also goes for what a fix left of a finding. If only rarer cases than the reported one remain, the finding is closed and they are a note.
+Everything else you notice is a note. Findings list only what still blocks. Use "id" for one from the list above and say in "observed" what still happens. Leave "id" out for a new one, and fill in every field.
 
 ${submit(run, change, reviewer)}`;
 
@@ -337,6 +339,7 @@ Run its steps on this commit. Look at who reaches it and what it costs them, the
 - defer: real, but rare, minor, or older than this change. The owner sees it as follow-up work.
 - dismiss: it does not happen, or it is not a defect.
 When two findings have one cause, rule fix on one and dismiss the other, naming the first. For fix, state the outcome the fix must reach. Leave the design to the worker.
+A finding that is "still open after the last fix" was confirmed before and has been worked on. Judge only what is left of it: is that worth another round of fixing and review?
 
 SUBMIT ONCE
   ${tlFor(run, change, "ruling")} <<'JSON'

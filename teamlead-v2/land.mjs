@@ -4,7 +4,19 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { settings } from "./config.mjs";
-import { contains, fetchBase, git, head, merge, MOVE_RUN, resetTo, short, tryGit, tryRun } from "./git.mjs";
+import {
+  contains,
+  destinationOf,
+  fetchBase,
+  git,
+  head,
+  merge,
+  MOVE_RUN,
+  resetTo,
+  short,
+  tryGit,
+  tryRun,
+} from "./git.mjs";
 import { checkTree, jobIn, knownCheck, prepare, progress, setupFails, stopJobs, tail, unfinished } from "./jobs.mjs";
 import { inOrder } from "./plan.mjs";
 import { flaked, going, INACTIVE, to } from "./status.mjs";
@@ -19,21 +31,29 @@ const inFolder = (repo, fn, wait = 15_000) =>
     busy: `Another landing is running in ${repo}. Run this again in a minute.`,
   });
 
-/** Whether a landing is under way, after giving it a moment to notice that it should end. */
-export const landingNow = (repo) =>
-  inFolder(repo, () => false, 5000).catch((error) => (error instanceof Problem ? true : Promise.reject(error)));
+/** Whether something may still land, after giving a go a moment to notice that it should end. A push can outlive it. */
+export const landingNow = (root, id, repo) =>
+  inFolder(repo, () => openLanding(loadRun(root, id), repo)?.status === "sent", 5000).catch((error) =>
+    error instanceof Problem ? true : Promise.reject(error),
+  );
 
 const get = (run, id) => run.changes.find((change) => change.id === id);
 const names = (members) => members.map((member) => member.id).join(", ");
 const openLanding = (run, repo) => run.landings.find((landing) => landing.repo === repo && landing.state === "open");
 
-/** What applies to a repository in a run. Its remote has to lead where the owner approved, whatever it is called. */
+/** What applies to a repository in a run. */
 function approved(repo, run) {
   const config = settings(repo, run);
-  const { remote, to } = run.places[repo];
-  if (config.to !== to)
-    fail(`${remote} is ${config.to} now, and the owner approved ${to}. If that is a mistake, set it back. ${MOVE_RUN}`);
+  // Where nothing can land any more, only what is left of a landing has to be put away.
+  if (run.changes.some((change) => change.repo === repo && !INACTIVE.includes(change.state)))
+    leadsTo(config.to, run.places[repo]);
   return config;
+}
+
+/** A remote has to lead where the owner approved, whatever it is called. */
+function leadsTo(now, { remote, to }) {
+  if (now !== to)
+    fail(`${remote} is ${now} now, and the owner approved ${to}. If that is a mistake, set it back. ${MOVE_RUN}`);
 }
 
 /** Lands what has passed in one repository. Puts calls, decisions and notes for the lead into out. */
@@ -86,11 +106,13 @@ async function landAll(given) {
     const saved = await note(at, batch);
     if (contains(repo, base, batch.final)) continue; // Someone already merged it.
     if (config.land === "local" || config.land === "push") {
-      const problem =
-        config.land === "push" ? await pushBase(config, batch.final) : moveLocal(config, base, batch.final);
-      if (problem === "moved") continue;
+      const from = config.land === "push" && (await pushFrom(config, batch.final));
+      if (!wanted(at, batch)) continue;
+      await note(at, { status: "sent" });
+      const problem = from ? pushBase(config, batch.final, from) : moveLocal(config, base, batch.final);
       if (problem) {
-        await note(at, { status: "blocked" });
+        await note(at, { status: problem === "moved" ? "checking" : "blocked" });
+        if (problem === "moved") continue;
         out.decisions.push(problem);
         return;
       }
@@ -138,7 +160,7 @@ async function conclude(at, run, base, landing) {
   if (!pull || pull.state === "OPEN") {
     const dropped = members.filter((member) => get(run, member.id).state === "dropped");
     if (!dropped.length && !(moved && going(run))) return false;
-    await withdraw(at, landing, moved ? "Changes land somewhere else now." : `Dropped: ${names(dropped)}.`);
+    await withdraw(at, landing, dropped.length ? `Dropped: ${names(dropped)}.` : "Changes land somewhere else now.");
     return true;
   }
   const how =
@@ -236,7 +258,7 @@ function leftovers(config, base, job) {
 /** Finds the change that makes a combination fail and returns it to its worker. False means that this has to wait. */
 async function blame(at, run, base, batch) {
   const { repo, config, out } = at;
-  const own = await baseCheck(at, base);
+  const own = await baseCheck(at, base, { sure: true });
   const searching = `${names(batch.members)} did not pass the checks together. Finding out which change causes it.`;
   if (own.status === "running") return void (out.again = searching);
   if (own.status === "failed") {
@@ -254,7 +276,7 @@ async function blame(at, run, base, batch) {
     // A failure from before the base branch was checked can have had another cause, which is repaired by now.
     const known = knownCheck(commit, config);
     const again = known?.status === "failed" && known.at < own.at;
-    const result = await check(config, commit, { again });
+    const result = await check(config, commit, { again, sure: true });
     if (result.status === "running") return void (out.again = searching);
     const left = leftovers(config, base, result);
     if (result.status === "failed" || left.length) {
@@ -342,13 +364,16 @@ async function place(config, commit) {
   return null;
 }
 
-/** Checks one commit in the landing checkout. A failure is repeated once, so an unstable test does not reject a change. */
-async function check(config, commit, { again } = {}) {
+/**
+ * Checks one commit in the landing checkout. A failure is repeated once, so an unstable test does not reject a change.
+ * A pass from a worker's checkout counts as well, unless something failed in that one before, or the caller has to be
+ * `sure` because something fails here: files that Git ignores can be why it passed there.
+ */
+async function check(config, commit, { again, sure } = {}) {
   if (!config.check) return { status: "passed" };
   const dir = landingFolder(config.repo);
   const known = knownCheck(commit, config);
-  // What failed first in a worker's checkout can have passed there because of an ignored file that the failure left.
-  const doubtful = known?.status === "passed" && known.flaky && known.dir !== dir;
+  const doubtful = known?.status === "passed" && known.dir !== dir && (sure || !known.clean);
   if (known?.status === "passed" && !doubtful) return known;
   if (known?.status === "failed" && known.failures > 1 && !again) return known;
   const attempt = async (options) =>
@@ -364,10 +389,10 @@ const shown = new Set(); // Failures of a base branch that this command reports.
  * The checks of the base branch alone. A failure is reported once. When the lead asks again, something was
  * probably repaired outside Git, so the checks run again.
  */
-async function baseCheck({ root, id, config }, base) {
+async function baseCheck({ root, id, config }, base, options) {
   const known = knownCheck(base, config);
   const again = known?.status === "failed" && known.at === loadRun(root, id).shown && !shown.has(known.at);
-  const result = await check(config, base, { again });
+  const result = await check(config, base, { again, ...options });
   if (result.status === "failed") {
     shown.add(result.at);
     await update(root, id, (run) => void (run.shown = result.at));
@@ -426,22 +451,29 @@ export async function verify(root, id, out) {
 // Publishing without a pull request
 
 /**
- * Adds a commit to a branch of the remote. Git refuses when the branch has commits that this one does not contain.
- * A pre-push hook looks at the files around it, so it runs in the landing checkout at that commit.
+ * The folder to push a commit from. A pre-push hook looks at the files around it, so it gets the landing checkout at
+ * that commit.
  */
-async function push(config, commit, branch) {
-  const { repo, remote, minutes } = config; // Such a hook can run a whole test suite.
+async function pushFrom(config, commit) {
+  const { repo, remote } = config;
   const hooked = fs.existsSync(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"));
   if (hooked && (await place(config, commit)))
     fail("The landing checkout is still being prepared. Run this again in a minute.");
-  const cwd = hooked ? landingFolder(repo) : repo;
-  return tryRun("git", ["push", "--quiet", remote, `${commit}:refs/heads/${branch}`], { cwd, minutes });
+  leadsTo(destinationOf(repo, remote).to, config); // The check before this can have taken long.
+  return hooked ? landingFolder(repo) : repo;
 }
 
+/**
+ * Adds a commit to a branch of the remote. Git refuses when the branch has commits that this one does not contain.
+ * A hook can run a whole test suite, so this may take as long as a check.
+ */
+const push = ({ remote, minutes }, commit, branch, cwd) =>
+  tryRun("git", ["push", "--quiet", remote, `${commit}:refs/heads/${branch}`], { cwd, minutes });
+
 /** Returns null when a commit is on the base branch of the remote, "moved" when the branch changed, or what is wrong. */
-async function pushBase(config, commit) {
+function pushBase(config, commit, from) {
   const { repo, remote, base } = config;
-  const result = await push(config, commit, base);
+  const result = push(config, commit, base, from);
   if (result.code)
     return /non-fast-forward|fetch first/i.test(result.err)
       ? "moved"
@@ -487,8 +519,9 @@ async function pushLanding(at, landing, members, commit, words) {
     fail(
       `${landing.branch} on ${config.remote} has commits that TeamLead did not push (${short(remote)}). "Update branch" on GitHub adds one too. If they belong there, merge ${landing.pr ?? "the branch"} yourself and run ${text.tl("go")}. If not, close it and run that, and TeamLead opens a new one when its changes are sent again.`,
     );
+  const from = await pushFrom(config, commit);
   await note(at, { published: { commit, members } }); // Before the push, because its reply can be lost.
-  const result = await push(config, commit, landing.branch);
+  const result = push(config, commit, landing.branch, from);
   if (result.code) fail(`Pushing ${landing.branch} to ${config.remote} was refused:\n${result.err || result.out}`);
   if (landing.pr) gh(["pr", "edit", landing.pr, "--title", words.title, "--body-file", "-"], words.body);
 }
@@ -595,8 +628,10 @@ async function publish(at, landing, batch) {
     // Merge only onto the base that was checked. If it moved in the last seconds, look again first.
     if (!contains(repo, batch.final, fetchBase(repo, config)) || !wanted(at, batch)) return true;
     let merged;
+    const methods = mergeMethods(config);
+    await note(at, { status: "sent" });
     // A rule on the branch can forbid a method that the repository allows. Then the next one is tried.
-    for (const method of mergeMethods(config)) {
+    for (const method of methods) {
       merged = gh(["pr", "merge", landing.pr, "--match-head-commit", commit, method]);
       if (!merged.code || !/not allowed|merge commits|linear/i.test(merged.err)) break;
     }
