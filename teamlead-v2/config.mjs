@@ -164,8 +164,8 @@ export function detect(repo, ref = "HEAD") {
     const usable = (name) => scripts[name] && !/no test specified/.test(scripts[name]);
     const chosen = ["typecheck", "type-check", "lint", "test"].filter(usable);
     if (!usable("test") && usable("build")) chosen.push("build");
-    const others = Object.keys(scripts).filter((name) => /^(test|check)[:-]/.test(name));
-    if (!usable("test") && others.length) hints.push(`${file} also has: ${others.join(", ")}.`);
+    const others = Object.keys(scripts).filter((name) => /^(check$|(test|check)[:-])/.test(name));
+    if (others.length) hints.push(`${file} also has: ${others.join(", ")}.`);
     if (install) setup.push(at(dir, install));
     check.push(...chosen.map((name) => at(dir, `${run} run ${name}`)));
   }

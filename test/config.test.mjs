@@ -75,7 +75,7 @@ describe("project settings", () => {
     assert.deepEqual(pick(settings(local.root)), { remote: null, base: "main", land: "local" });
     const github = world(t, { github: true });
     assert.deepEqual(pick(settings(github.root)), { remote: "origin", base: "main", land: "pr" });
-    assert.equal(settings(github.root, "ask").land, "ask");
+    assert.equal(settings(github.root, { land: "ask" }).land, "ask");
     const deploys = world(t, { github: true, files: { "wrangler.toml": "" } });
     const found = settings(deploys.root);
     assert.equal(found.land, "ask");
