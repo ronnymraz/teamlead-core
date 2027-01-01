@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { detect, settings } from "../teamlead-v2/config.mjs";
-import { begin, calls, change, commit, jobs, pass, until, world } from "./world.mjs";
+import { approval, begin, calls, change, commit, jobs, pass, submit, until, world } from "./world.mjs";
 
 /** The owner keeps installed packages in an ignored folder, and setup links it into fresh checkouts. */
 function linked(t, settings = {}) {
@@ -157,4 +157,15 @@ test("a branch with another name on the remote can be landed on", async (t) => {
   const { workers } = await begin(w, [change("a")]);
   assert.ok(workers.a, "the change was launched");
   assert.equal(w.gitIn(workers.a.cwd, "show", `${w.change("a").base}:ours.txt`), "only in the fork");
+});
+
+test("waking up while a pull request waits for the owner does not take 20 seconds each time", async (t) => {
+  const workflow = "on:\n  push:\n    branches: [main]\n    paths: [STACK.md]\n";
+  const w = world(t, { github: true, settings: { land: "ask" }, files: { ".github/workflows/wiki.yml": workflow } });
+  const { workers } = await begin(w, [change("a")]);
+  await pass(workers.a, { "a.txt": "a\n" });
+  assert.match(await w.lead.tl("go"), /Ready for the owner/);
+  const started = Date.now();
+  assert.match(await w.lead.tl("go"), /Ready for the owner/);
+  assert.ok(Date.now() - started < 12_000, `took ${Date.now() - started} ms`);
 });

@@ -220,7 +220,7 @@ const sendBack = ({ root, id }, { id: name }, earlier, onto, reason, how = `merg
   });
 
 /** Creates or updates the landing record before anything leaves this machine. */
-const note = ({ root, id, repo }, { members, commit, status, pushed, pr, watched }) =>
+const note = ({ root, id, repo }, { members, commit, status, pushed, pr, watched, seen }) =>
   update(root, id, (run) => {
     let landing = openLanding(run, repo);
     if (!landing) {
@@ -234,6 +234,7 @@ const note = ({ root, id, repo }, { members, commit, status, pushed, pr, watched
     if (pushed) landing.tries = [...new Set([...landing.tries, pushed])];
     if (pr) landing.pr = pr;
     if (watched) landing.watched = true;
+    if (seen) landing.seen = seen;
     return structuredClone(landing);
   });
 
@@ -443,7 +444,7 @@ async function publish(at, landing, batch) {
   }
   /** Leaves the pull request with a reason. T3 wakes the lead when something happens on it, if the lead watches it. */
   const leave = async (status, message) => {
-    await note(at, { status, watched: true });
+    await note(at, { status, watched: true, seen: commit });
     out.notes.push(message);
     const until = config.land === "ask" ? "checks" : "merged"; // How long T3 shows this thread as working.
     const watch = text.call("watch_pull_request", { url: landing.pr, until });
@@ -452,6 +453,7 @@ async function publish(at, landing, batch) {
     return false;
   };
 
+  // Only the first look at a commit waits for its checks to appear. Many projects have none for pull requests.
   const automated = tryGit(repo, "grep", "-lE", "pull_request|push", commit, "--", ".github/workflows").out.length > 0;
   for (const started = Date.now(); ; await sleep(2000)) {
     const pull = view(config, landing);
@@ -469,7 +471,7 @@ async function publish(at, landing, batch) {
     const settling =
       pull.headRefOid !== commit ||
       pull.mergeStateStatus === "UNKNOWN" ||
-      (automated && !pull.statusCheckRollup?.length && waited < 20_000);
+      (automated && landing.seen !== commit && !pull.statusCheckRollup?.length && waited < 20_000);
     if (settling && !running.length && waited < 45_000) continue;
     if (running.length || settling) return leave("ci", `The checks are running on ${landing.pr}.`);
     if (["BEHIND", "DIRTY"].includes(pull.mergeStateStatus)) {
