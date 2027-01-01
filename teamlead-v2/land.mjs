@@ -480,7 +480,7 @@ async function publish(at, landing, batch) {
       pull.mergeStateStatus === "UNKNOWN" ||
       (automated && landing.seen !== commit && !pull.statusCheckRollup?.length && waited < 20_000);
     if (settling && !running.length && waited < 45_000) continue;
-    if (running.length) return leave("ci", `The checks are running on ${landing.pr}.`);
+    if (running.length) return leave("ci", `Waiting for checks on ${landing.pr}: ${running.join(", ")}.`);
     if (settling) return leave("ci", `GitHub is still working out whether ${landing.pr} can merge.`);
     if (["BEHIND", "DIRTY"].includes(pull.mergeStateStatus)) {
       // The checked merge contains the base branch. If it is there already, the base moved again.

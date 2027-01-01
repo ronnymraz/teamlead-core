@@ -141,7 +141,7 @@ describe("landing", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "a\n" });
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
     const waiting = await w.lead.tl("go");
-    assert.match(waiting, /The checks are running on/);
+    assert.match(waiting, /Waiting for checks on .*pull\/1: ci\./);
     w.pushAsSomeoneElse({ "other.txt": "other\n" });
     w.github((state) => (state.checks = [{ name: "ci", conclusion: "SUCCESS" }]));
     assert.match(await w.lead.tl("go"), /FINISHED/);
@@ -472,7 +472,7 @@ describe("landing", { concurrency: 6 }, () => {
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
     assert.equal(calls(await w.lead.tl("go"), "watch_pull_request").length, 1); // T3 stops before this call is made.
     const again = await w.lead.tl("go");
-    assert.match(again, /The checks are running on/);
+    assert.match(again, /Waiting for checks on .*pull\/1: ci\./);
     assert.match(again, /watch_pull_request \{/, "nothing else wakes the lead");
   });
 
