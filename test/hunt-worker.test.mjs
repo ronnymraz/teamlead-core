@@ -104,4 +104,42 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     await hand(worker, "finish --new-reviewer");
     assert.equal(w.gitIn(worker.dir, "status", "--porcelain"), "");
   });
+
+  test("after a stop and a continue the reviewer and the judge are really asked again", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    const used = new Set();
+    // T3 ignores a request id that it has seen, so a call only does something with a new one.
+    const fresh = async (args) => {
+      const [call] = calls(await worker.tl(args));
+      assert.ok(!used.has(call.input.clientRequestId), `T3 ignores ${call.input.clientRequestId}, it was used before`);
+      used.add(call.input.clientRequestId);
+      return call.tool === "delegate_task" ? worker.launch(call) : worker.send(call);
+    };
+    const pause = async () => {
+      await w.lead.tl(["stop", "lunch"]);
+      await w.lead.send(calls(await w.lead.tl(["approve", "go on"]), "t3_thread_send")[0]);
+    };
+    commit(worker, { "a.txt": "a\n" });
+    await submit(await fresh("finish"), block());
+    await fresh("finish");
+    await pause();
+    await submit(await fresh("finish"), fixAll("F1"));
+    commit(worker, { "a.txt": "b\n" });
+    await fresh("finish");
+    await pause();
+    await submit(await fresh("finish"), approval());
+    assert.match(await worker.tl("finish"), /is done/);
+  });
+
+  test("a reviewer that left because of a late commit is really launched again", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "a\n" });
+    const [first] = calls(await worker.tl("finish"));
+    commit(worker, { "a.txt": "b\n" }, "Late");
+    await assert.rejects(worker.launch(first), /branch moved/); // It ends, and that wakes the worker.
+    const [second] = calls(await worker.tl("finish"));
+    assert.notEqual(second.input.clientRequestId, first.input.clientRequestId, "T3 answers with the one that ended");
+  });
 });

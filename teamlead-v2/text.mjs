@@ -47,7 +47,7 @@ const launchReviewer = (run, change, reviewer) =>
     // A second reviewer works at the same time, so it needs its own checkout.
     ...(reviewer.slot === "risk" ? { isolation: "worktree" } : {}),
     target: delegateTarget(reviewer.agent),
-    clientRequestId: requestId(run, change, reviewer.slot, change.attempt, reviewer.tries),
+    clientRequestId: requestId(run, change, reviewer.slot, change.attempt, change.submitted, reviewer.tries),
     task: `You independently review one change that another agent built: ${change.title}. First run ${tlFor(run, change, "review", risk(reviewer))} and follow what it prints. Do the review yourself. Launch no agents.`,
   });
 

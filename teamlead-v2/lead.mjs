@@ -196,9 +196,10 @@ export async function approve(words) {
     fresh.approvals.push({ at: now(), words: words.trim(), phase: fresh.phase });
     if (fresh.phase === "stopped")
       for (const change of fresh.changes.filter((entry) => inProgress(entry) && entry.thread)) {
-        // Stopping ended whoever was reviewing as well, so they are asked again.
-        for (const reviewer of change.reviewers) reviewer.startedAt = null;
-        if (change.judge) change.judge.startedAt = null;
+        // Stopping ended whoever was reviewing as well. T3 ignores a call it has seen, so new ones take over.
+        for (const reviewer of change.reviewers.filter((entry) => entry.pending))
+          Object.assign(reviewer, { thread: null, startedAt: null, tries: reviewer.tries + 1 });
+        if (change.judge) change.judge = { agent: change.judge.agent, tries: change.judge.tries + 1 };
         tell(change, "The run continues.");
       }
     fresh.phase = "active";
