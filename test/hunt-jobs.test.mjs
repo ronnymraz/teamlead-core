@@ -140,6 +140,13 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
     assert.match(await a.tl("finish"), /ready for review/);
   });
 
+  test("a check that printed more than fits in memory is still reported", async (t) => {
+    const w = world(t, { files: { "check.sh": "test -e a.txt || exit 0; yes | head -c 600000000; echo the end; exit 1\n" } });
+    const { a } = (await begin(w, [change("a")])).workers;
+    commit(a, { "a.txt": "a\n" });
+    await a.refuses("finish", /The checks failed[\s\S]*the end/);
+  });
+
   test("pytest is not guessed for Python projects that do not use it or that sit in a subfolder", (t) => {
     const python = {
       "a backend in a subfolder": {

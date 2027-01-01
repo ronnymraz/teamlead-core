@@ -218,6 +218,12 @@ function prune() {
 
 export const duration = (seconds) => (seconds < 90 ? `${seconds} s` : `${Math.round(seconds / 60)} min`);
 
-/** The end of a log, where test runners print what failed. */
-export const tail = (path, lines = 40) =>
-  (read(path) ?? "").trimEnd().split("\n").slice(-lines).join("\n").slice(-4000);
+/** The end of a log, where test runners print what failed. Logs can be larger than memory, so only the end is read. */
+export function tail(path, lines = 40) {
+  const log = fs.openSync(path, "r");
+  const size = fs.fstatSync(log).size;
+  const end = Buffer.alloc(Math.min(size, 65_536));
+  fs.readSync(log, end, 0, end.length, size - end.length);
+  fs.closeSync(log);
+  return end.toString().trimEnd().split("\n").slice(-lines).join("\n").slice(-4000);
+}
