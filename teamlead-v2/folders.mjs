@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { detach, dirty, git, head, resetTo, tryGit } from "./git.mjs";
 import { discard, stopJobs, sweep } from "./jobs.mjs";
-import { aside, CACHE, entries, fail, mainCheckout, openRuns, startedIn, thisThread, within } from "./store.mjs";
+import { aside, CACHE, entries, fail, openRuns, startedIn, thisThread, within } from "./store.mjs";
 
 const WORK = join(CACHE, "work");
 /**
@@ -87,20 +87,23 @@ export async function stand(run, change, reviewer) {
   return dir;
 }
 
+/** Where the repository of a checkout is. It does not always have a main checkout, or a folder that is named ".git". */
+const repositoryOf = (dir) => git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+
 /**
- * The worktrees in a folder, the innermost first, also one that an agent made itself. A repository that is in the folder
- * as a whole, such as test data or a package, is a file that Git ignores.
+ * The checkouts in a folder whose repository is somewhere else, the innermost first, also one that an agent made itself.
+ * A repository that is in the folder as a whole, such as test data or a package, is a file that Git ignores.
  */
-function worktreesIn(folder, dir = folder) {
+function checkoutsIn(folder, dir = folder) {
   const below = entries(dir, { withFileTypes: true }).filter(
     (entry) => entry.isDirectory() && ![".git", "node_modules"].includes(entry.name),
   );
-  const found = below.flatMap(({ name }) => worktreesIn(folder, join(dir, name)));
-  const main = fs.existsSync(join(dir, ".git")) && mainCheckout(dir);
-  return main && !within(fs.realpathSync(folder), main) ? [...found, dir] : found;
+  const found = below.flatMap(({ name }) => checkoutsIn(folder, join(dir, name)));
+  const elsewhere = fs.existsSync(join(dir, ".git")) && !within(fs.realpathSync(folder), repositoryOf(dir));
+  return elsewhere ? [...found, dir] : found;
 }
 
-/** Why a worktree cannot be removed, or null. What Git ignores in it does not count. */
+/** Why a checkout cannot be removed, or null. What Git ignores in it does not count. */
 function kept(dir, scratch) {
   const admin = git(dir, "rev-parse", "--absolute-git-dir");
   if (fs.existsSync(join(admin, "locked"))) return "is locked";
@@ -132,14 +135,14 @@ function catchUp({ repo, head }, branch) {
 
 /** Removes a folder that was made for an agent of a landed change, as a whole or not at all. Says why it stays. */
 async function clear(change, { dir: folder, branch, scratch }) {
-  const found = worktreesIn(folder);
+  const found = checkoutsIn(folder);
   for (const dir of found) {
     const why = kept(dir, scratch);
     if (why) return `${relative(folder, dir) || "it"} ${why}`;
   }
   for (const dir of found) {
     await stopJobs(dir);
-    discard(mainCheckout(dir), dir, aside(folder));
+    discard(repositoryOf(dir), dir, aside(folder));
   }
   if (found.some((dir) => fs.existsSync(dir))) return "it could not be removed";
   if (branch) catchUp(change, branch);

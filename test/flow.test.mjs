@@ -1021,7 +1021,18 @@ describe("the way of one change", { concurrency: 6 }, () => {
   test("a worktree stays when another one in it has work that is nowhere else", async (t) => {
     const w = world(t, { files: { ".gitignore": "inner/\ndata/\n" } });
     const inner = w.secondRepository("app/inner", { tracked: true });
-    const { a, b, c } = (await begin(w, [change("a"), change("b"), change("c")])).workers;
+    const bare = join(w.dir, "bare.git");
+    w.gitIn(w.dir, "clone", "-q", "--bare", inner, bare);
+    const names = ["a", "b", "c", "d", "e"];
+    const { workers } = await begin(
+      w,
+      names.map((name) => change(name)),
+    );
+    const { a, b, c, d, e } = workers;
+    w.gitIn(bare, "worktree", "add", "-qb", "d", join(d.cwd, "data/other"));
+    w.write({ "notes.txt": "not committed\n" }, join(d.cwd, "data/other"));
+    w.gitIn(e.cwd, "clone", "-q", "--separate-git-dir", join(w.dir, "separate"), inner, "data/clone");
+    w.write({ "notes.txt": "not committed\n" }, join(e.cwd, "data/clone"));
     w.write({ "notes.txt": "not committed\n" }, join(a.cwd, "inner"));
     for (const [name, { cwd }] of Object.entries({ b, c }))
       w.gitIn(cwd, "worktree", "add", "-qb", name, "data/compare");
@@ -1030,19 +1041,21 @@ describe("the way of one change", { concurrency: 6 }, () => {
     w.gitIn(join(c.cwd, "data/repository"), "commit", "-q", "--allow-empty", "-m", "Data");
     w.write({ "notes.txt": "not committed\n" }, join(c.cwd, "data/repository"));
     w.gitIn(join(c.cwd, "data/repository"), "worktree", "add", "-qb", "test", "../test");
-    for (const [name, worker] of Object.entries({ a, b, c })) await pass(worker, { [`${name}.txt`]: "x\n" });
+    for (const name of names) await pass(workers[name], { [`${name}.txt`]: "x\n" });
     const out = await w.lead.tl("go");
     assert.match(out, /FINISHED/);
     for (const [name, { cwd }, place] of [
       ["a", a, "inner"],
       ["b", b, "data/compare"],
+      ["d", d, "data/other"],
+      ["e", e, "data/clone"],
     ]) {
       assert.ok(out.includes(`\n- ${name}: ${cwd}, because ${place} has files that were not committed\n`), out);
       assert.equal(fs.readFileSync(join(cwd, place, "notes.txt"), "utf8"), "not committed\n");
       assert.ok(fs.existsSync(join(cwd, `${name}.txt`)), "a folder stays as a whole");
     }
     assert.equal(fs.existsSync(c.cwd), false);
-    assert.equal(w.gitIn(inner, "worktree", "list").split("\n").length, 3, "the owner's and the two that stay");
+    assert.equal(w.gitIn(inner, "worktree", "list").split("\n").length, 5, "the owner's and the four that stay");
     w.git("switch", "-q", "c"); // Git does not take the branch for one that is still in use.
   });
 
