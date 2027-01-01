@@ -201,4 +201,21 @@ describe("the steps of worker, reviewer and judge", { concurrency: 4 }, () => {
     await pass(b, { "b.txt": "b\n" });
     assert.match(await w.lead.tl("go"), /FINISHED/);
   });
+
+  test("a reviewer learns what the judge already decided", async (t) => {
+    const w = world(t);
+    const { a: worker } = (await begin(w, [change("a")])).workers;
+    commit(worker, { "a.txt": "bad\n" });
+    const [reviewer] = await hand(worker);
+    await submit(reviewer, block(finding(), finding({ title: "Odd name" })));
+    await submit((await hand(worker))[0], {
+      rulings: [
+        { id: "F1", decision: "fix", reason: "seen", outcome: "text is good" },
+        { id: "F2", decision: "dismiss", reason: "nobody reaches it" },
+      ],
+    });
+    commit(worker, { "a.txt": "good\n" });
+    await hand(worker);
+    assert.match(reviewer.brief, /F2[^\n]*Odd name/);
+  });
 });

@@ -246,6 +246,17 @@ DONE WHEN
 ${list(change.accept)}
 ${section("DIRECTION THE LEAD GAVE LATER", list(change.directions.map((entry) => entry.text)))}`;
 
+/** Without this a reviewer that still sees a dismissed finding reports it again, and it is judged again. */
+const decided = (change) =>
+  section(
+    "ALREADY DECIDED, do not report these again",
+    list(
+      change.findings
+        .filter((finding) => ["deferred", "dismissed", "waived"].includes(finding.status))
+        .map(({ id, title, where, status, reason }) => `${id}  ${title} (${where}): ${status}. ${reason}`),
+    ),
+  );
+
 export function reviewBrief(run, change, reviewer, settings, { dir }, findings) {
   const open = `${findings.map(findingText).join("\n\n")}
 Run their steps again. To keep one open, list it with its "id" and say in "observed" what still happens. One you leave out counts as fixed.`;
@@ -259,7 +270,7 @@ WHAT TO REVIEW
   git diff ${change.reviewBase} ${change.head}   (${change.size})
 ${settings.check ? `The project checks passed on exactly this commit: ${settings.check}\nTheir log: ${change.checkLog}\nDo not run the whole suite again. Run what proves or disproves a specific doubt.` : "This project has no automatic checks, so try the change by hand."}
 ${MAY_EDIT}
-${section("STILL OPEN FROM AN EARLIER REVIEW", findings.length ? open : "")}
+${section("STILL OPEN FROM AN EARLIER REVIEW", findings.length ? open : "")}${decided(change)}
 ${reviewer.slot === "risk" ? RISK_FOCUS : LOOK_FOR}
 WHAT BLOCKS
 Block only for a defect you reproduced on this commit, that ordinary use or a realistic failure reaches, and that matters: wrong results, lost or damaged data, something that used to work, a security hole, or a "done when" line that is not met. Name who reaches it. State the broken rule once for its whole class instead of one finding per example.
@@ -276,7 +287,7 @@ WHAT IS NEW
   git log --first-parent -p --remerge-diff ${from}..${change.head}
 This shows the new commits, and for merges only how conflicts were resolved.${change.task ? `\nReason: ${change.task}` : ""}
 ${settings.check ? `The project checks passed on exactly this commit. Their log: ${change.checkLog}\nDo not run the whole suite again.\n` : ""}${MAY_EDIT}
-${section("FINDINGS TO CONFIRM", findings.map(findingText).join("\n\n"))}
+${section("FINDINGS TO CONFIRM", findings.map(findingText).join("\n\n"))}${decided(change)}
 CHECK
 1. For each finding, run its steps again and some other cases of the same rule. Is it closed for the whole class?
 2. What worked before this fix that no longer does? Run the neighboring cases against ${short(from)} where you are unsure.
