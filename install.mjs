@@ -61,31 +61,58 @@ function apply(wanted, record) {
   };
 }
 
-/** Adds or removes the two hook entries in a provider's settings. Everything else in the file stays as it is. */
-function hooks(path, provider, wanted) {
-  const script = quote(join(root, "hook.mjs"));
-  const before = read(path);
+const EVENTS = ["SessionStart", "UserPromptSubmit"];
+const script = quote(join(root, "hook.mjs"));
+const own = (hook) => typeof hook?.command === "string" && hook.command.includes(script);
+
+/** Where a provider's settings are. Owners link that file to their dotfiles, and the link has to stay. */
+function settingsFile(path) {
+  if (!fs.lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return path;
+  return fs.existsSync(path)
+    ? fs.realpathSync(path)
+    : fail(`${path} is a link that leads nowhere. Repair or remove it first.`);
+}
+
+/** TeamLead's hook commands as they are in a provider's settings, by event. */
+function hooksIn(path) {
+  const { hooks } = JSON.parse(read(settingsFile(path)) ?? "{}");
+  const found = (event) => [hooks?.[event] ?? []].flat().flatMap((item) => item?.hooks ?? []);
+  return Object.fromEntries(EVENTS.map((event) => [event, found(event).find(own)?.command]));
+}
+
+/**
+ * Puts hook commands where TeamLead's are now, or else after the others. An event without a command loses its hook.
+ * Everything else in the file stays as it is.
+ */
+function hooks(path, commands) {
+  const file = settingsFile(path);
+  const before = read(file);
   const settings = JSON.parse(before ?? "{}");
-  const own = (hook) => typeof hook?.command === "string" && hook.command.includes(script);
   settings.hooks ??= {};
-  for (const event of ["SessionStart", "UserPromptSubmit"]) {
+  for (const event of EVENTS) {
     const entries = settings.hooks[event] ?? [];
     if (!Array.isArray(entries)) fail(`The hooks in ${path} have a form that this installer does not know.`);
-    const command = `${quote(process.execPath)} ${script} ${provider}`;
-    const entry = { hooks: [{ type: "command", command, timeout: 5 }] };
-    const kept = entries
-      .map((item) => (item?.hooks?.some?.(own) ? { ...item, hooks: item.hooks.filter((hook) => !own(hook)) } : item))
-      .filter((item) => item?.hooks?.length !== 0);
-    if (wanted) kept.push(entry);
-    if (kept.length) settings.hooks[event] = kept;
+    let command = commands[event];
+    const wanted = entries.flatMap((item) => {
+      if (!item?.hooks?.some?.(own)) return [item];
+      const kept = item.hooks.flatMap((hook) => {
+        if (!own(hook)) return [hook];
+        const replaced = command ? [{ ...hook, command }] : [];
+        command = null;
+        return replaced;
+      });
+      return kept.length ? [{ ...item, hooks: kept }] : [];
+    });
+    if (command) wanted.push({ hooks: [{ type: "command", command, timeout: 5 }] });
+    if (wanted.length) settings.hooks[event] = wanted;
     else delete settings.hooks[event];
   }
   if (!Object.keys(settings.hooks).length) delete settings.hooks;
   if (JSON.stringify(settings) === JSON.stringify(JSON.parse(before ?? "{}"))) return () => {};
-  const mode = before === null ? 0o600 : fs.statSync(path).mode & 0o777;
+  const mode = before === null ? 0o600 : fs.statSync(file).mode & 0o777;
   return () => {
-    atomic(path, JSON.stringify(settings, null, 2) + "\n");
-    fs.chmodSync(path, mode);
+    atomic(file, JSON.stringify(settings, null, 2) + "\n");
+    fs.chmodSync(file, mode);
   };
 }
 
@@ -93,6 +120,9 @@ const providers = [
   [join(codex, "hooks.json"), "codex"],
   [join(claude, "settings.json"), "claude"],
 ];
+/** The hook commands of this release for one provider. */
+const current = (provider) =>
+  Object.fromEntries(EVENTS.map((event) => [event, `${quote(process.execPath)} ${script} ${provider}`]));
 
 function install(record) {
   const wanted = release();
@@ -100,18 +130,19 @@ function install(record) {
   if (record && JSON.stringify(record.layout) !== JSON.stringify(layout))
     fail("The provider folders are not where they were at the last install. Restore CODEX_HOME and CLAUDE_CONFIG_DIR.");
   const old = record?.files ?? {};
-  const steps = [apply(wanted, old), ...providers.map(([path, name]) => hooks(path, name, true))];
+  const steps = [apply(wanted, old), ...providers.map(([path, name]) => hooks(path, current(name)))];
   const files = Object.fromEntries(Object.entries(wanted).map(([path, text]) => [path, hash(text)]));
-  const current = record && JSON.stringify(record.files) === JSON.stringify(files);
+  const same = record && JSON.stringify(record.files) === JSON.stringify(files);
   // A complete older version is kept for `rollback`. After an interrupted update the saved one is still the right one.
-  if (record && !current && Object.entries(old).every(([path, sum]) => hash(read(path) ?? "") === sum)) {
+  if (record && !same && Object.entries(old).every(([path, sum]) => hash(read(path) ?? "") === sum)) {
     const texts = Object.fromEntries(Object.keys(old).map((path) => [path, read(path)]));
-    atomic(previousFile, JSON.stringify({ record, texts }) + "\n");
+    const commands = Object.fromEntries(providers.map(([path]) => [path, hooksIn(path)]));
+    atomic(previousFile, JSON.stringify({ record, texts, hooks: commands }) + "\n");
   }
   for (const step of steps) step();
   atomic(recordFile, JSON.stringify({ layout, files }, null, 2) + "\n");
   if (record)
-    return current ? "TeamLead was already up to date." : "TeamLead is updated. Undo with: node install.mjs rollback";
+    return same ? "TeamLead was already up to date." : "TeamLead is updated. Undo with: node install.mjs rollback";
   const server = { command: process.execPath, args: [join(root, "stock.mjs")], enabled: true, eager: true };
   return `TeamLead is installed for Codex, Claude Code, Gemini and Grok.
 
@@ -126,7 +157,8 @@ Agent sessions that are already open see the skill after a restart.`;
 function rollback(record) {
   const previous = JSON.parse(read(previousFile) ?? "null");
   if (!record || !previous) fail("There is no earlier version to go back to.");
-  apply(previous.texts, record.files)();
+  const steps = [apply(previous.texts, record.files), ...providers.map(([path]) => hooks(path, previous.hooks[path]))];
+  for (const step of steps) step();
   atomic(recordFile, JSON.stringify(previous.record, null, 2) + "\n");
   fs.rmSync(previousFile);
   return "The version from before the last update is back. Restart open agent sessions.";
@@ -134,7 +166,7 @@ function rollback(record) {
 
 function remove(record) {
   if (!record) fail("TeamLead is not installed.");
-  const steps = [apply({}, record.files), ...providers.map(([path, name]) => hooks(path, name, false))];
+  const steps = [apply({}, record.files), ...providers.map(([path]) => hooks(path, {}))];
   for (const step of steps) step();
   for (const file of [recordFile, previousFile]) fs.rmSync(file, { force: true });
   return 'TeamLead is removed. Also remove the "teamlead" tool in T3 Code under Settings, Tools.';

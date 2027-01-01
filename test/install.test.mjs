@@ -144,4 +144,48 @@ describe("installing", { concurrency: 6 }, () => {
   test("a wrong command explains itself", (t) => {
     person(t).refuses(/Use: node install\.mjs \[status\|rollback\|remove\]/, "upgrade");
   });
+
+  const SETTINGS = [".claude/settings.json", ".codex/hooks.json"];
+
+  test("rollback also brings back the hook commands of the old version", (t) => {
+    const me = person(t);
+    me.run();
+    for (const path of SETTINGS) me.write(path, me.read(path).replaceAll(process.execPath, "/old/node"));
+    const old = older(me);
+    me.run();
+    for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /\/old\/node/);
+    me.run("rollback");
+    assert.deepEqual(me.all(), old);
+  });
+
+  test("settings behind a link stay behind it, and hooks keep their order", (t) => {
+    const me = person(t);
+    fs.rmSync(me.at(".claude/settings.json"));
+    me.write("dotfiles/claude.json", '{"model":"x"}\n');
+    fs.symlinkSync("../dotfiles/claude.json", me.at(".claude/settings.json"));
+    me.run();
+    const settings = JSON.parse(me.read("dotfiles/claude.json"));
+    assert.match(settings.hooks.SessionStart[0].hooks[0].command, /hook\.mjs' claude/);
+    settings.hooks.SessionStart.push({ hooks: [{ type: "command", command: "mine" }] });
+    me.write("dotfiles/claude.json", JSON.stringify(settings, null, 2) + "\n");
+    const before = me.read("dotfiles/claude.json");
+    older(me);
+    me.run();
+    assert.equal(me.read("dotfiles/claude.json"), before, "an update with the same hooks changes nothing");
+    me.run("remove");
+    assert.ok(fs.lstatSync(me.at(".claude/settings.json")).isSymbolicLink());
+    assert.deepEqual(JSON.parse(me.read("dotfiles/claude.json")), {
+      model: "x",
+      hooks: { SessionStart: [{ hooks: [{ type: "command", command: "mine" }] }] },
+    });
+  });
+
+  test("settings behind a link that leads nowhere are left alone", (t) => {
+    const me = person(t);
+    fs.rmSync(me.at(".claude/settings.json"));
+    fs.symlinkSync("../gone.json", me.at(".claude/settings.json"));
+    const before = me.all();
+    me.refuses(/settings\.json.*link/);
+    assert.deepEqual(me.all(), before);
+  });
 });
