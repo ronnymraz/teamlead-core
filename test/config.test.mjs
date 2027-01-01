@@ -54,7 +54,7 @@ describe("project settings", () => {
       'python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest -r requirements.txt',
       ".venv/bin/python -m pytest -q",
     ],
-    "cargo and go": [{ "Cargo.toml": "", "go.mod": "" }, null, "cargo test && go test ./..."],
+    "cargo and go": [{ "Cargo.toml": "", "go.mod": "" }, null, "cargo test --workspace && go test ./..."],
     make: [{ Makefile: "build:\n\ttrue\ntest:\n\ttrue\n" }, null, "make test"],
     nothing: [{}, null, null],
   };

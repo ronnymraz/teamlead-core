@@ -165,13 +165,23 @@ export function detect(repo, ref = "HEAD") {
     setup.push(`python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest ${source}`);
     check.push(".venv/bin/python -m pytest -q");
   }
-  if (has("Cargo.toml")) check.push("cargo test");
+  if (has("Cargo.toml")) check.push("cargo test --workspace");
   if (has("go.mod")) check.push("go test ./...");
   if (has("Package.swift")) check.push("swift test");
   if (!check.length && has("Makefile")) {
     const target = text("Makefile").match(/^(check|test):/m)?.[1];
     if (target) check.push(`make ${target}`);
   }
+  const python = check.some((command) => command.includes("pytest"));
+  const covered = { "Cargo.toml": has("Cargo.toml"), "pyproject.toml": python, "requirements.txt": python };
+  const rest = tracked.filter((file) => {
+    const name = basename(file);
+    return name in covered ? !covered[name] : ["go.mod", "Package.swift"].includes(name) && file !== name;
+  });
+  if (check.length && rest.length)
+    hints.push(
+      `The detected check does not cover the projects in ${rest.slice(0, 5).join(", ")}${rest.length > 5 ? " and others" : ""}. If changes can touch them, set a check and a setup that include them.`,
+    );
   const local = fs.readdirSync(repo).filter((name) => /^\.env(\.|$)|^\.venv$/.test(name) && !all.has(name));
   if (local.length)
     hints.push(

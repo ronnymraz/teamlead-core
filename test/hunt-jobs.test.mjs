@@ -200,4 +200,22 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
     assert.equal(w.gitIn(a.dir, "ls-files", ".venv"), "");
     assert.match(await a.tl("finish"), /ready for review/);
   });
+
+  test("the detected checks cover the whole project or say what they leave out", (t) => {
+    const member = '[package]\nname = "core"\nversion = "0.1.0"\n';
+    const workspace = detected(t, {
+      "Cargo.toml": '[package]\nname = "top"\nversion = "0.1.0"\n[workspace]\nmembers = ["crates/*"]\n',
+      "src/lib.rs": "",
+      "crates/core/Cargo.toml": member,
+      "crates/core/src/lib.rs": "#[test]\nfn broken() { panic!() }\n",
+    });
+    assert.equal(workspace.check, "cargo test --workspace");
+    const app = detected(t, {
+      "package.json": JSON.stringify({ scripts: { test: "vitest" } }),
+      "package-lock.json": "{}",
+      "src-tauri/Cargo.toml": member,
+      "backend/pyproject.toml": "",
+    });
+    assert.match(app.hints.join(), /does not cover[^.]*backend\/pyproject\.toml, src-tauri\/Cargo\.toml/);
+  });
 });
