@@ -69,7 +69,7 @@ async function landAll(at) {
     if (contains(repo, base, batch.final)) continue; // Someone already merged it.
     if (config.land === "local" || config.land === "push") {
       const problem =
-        config.land === "push" ? pushBase(repo, config, batch.final) : moveLocal(repo, config.base, base, batch.final);
+        config.land === "push" ? await pushBase(repo, config, batch.final) : moveLocal(repo, config.base, base, batch.final);
       if (problem === "moved") continue;
       if (problem) {
         await note(at, { status: "blocked" });
@@ -236,6 +236,24 @@ const note = ({ root, id, repo }, { members, commit, status, pushed, pr, watched
 
 // Checks
 
+/** Puts a commit in the landing checkout with everything installed. Returns the preparation, which may still be running. */
+async function place(repo, config, commit) {
+  const dir = landingFolder(repo);
+  if (!fs.existsSync(join(dir, ".git"))) {
+    tryGit(repo, "worktree", "prune");
+    git(repo, "worktree", "add", "--quiet", "--force", "--detach", dir, commit);
+  } else if (head(dir) !== commit) {
+    await stopJobs(dir);
+    resetTo(dir, "HEAD");
+    git(dir, "checkout", "--quiet", "--detach", commit);
+  }
+  const ready = await prepare(dir, config, repo);
+  if (ready?.status === "failed")
+    fail(`Preparing the landing checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
+  if (ready?.status !== "running") resetTo(dir, commit);
+  return ready;
+}
+
 /** Checks one commit in the landing checkout. A failure is repeated once, so an unstable test does not reject a change. */
 async function check(repo, config, commit, { again } = {}) {
   if (!config.check) return { status: "passed" };
@@ -244,19 +262,8 @@ async function check(repo, config, commit, { again } = {}) {
   if (known?.status === "passed") return known;
   // A check that is already running, here or in a worker's checkout, is joined without touching any files.
   if (known?.status !== "running") {
-    if (!fs.existsSync(join(dir, ".git"))) {
-      tryGit(repo, "worktree", "prune");
-      git(repo, "worktree", "add", "--quiet", "--force", "--detach", dir, commit);
-    } else if (head(dir) !== commit) {
-      await stopJobs(dir);
-      resetTo(dir, "HEAD");
-      git(dir, "checkout", "--quiet", "--detach", commit);
-    }
-    const ready = await prepare(dir, config, repo);
+    const ready = await place(repo, config, commit);
     if (ready?.status === "running") return ready;
-    if (ready?.status === "failed")
-      fail(`Preparing the landing checkout failed (${ready.command}). Log: ${ready.log}\n\n${tail(ready.log)}`);
-    resetTo(dir, commit);
   }
   const job = await checkTree(dir, commit, config, repo, { retry: 2, again });
   return job.status === "failed" && job.failures < 2 ? checkTree(dir, commit, config, repo, { retry: 2 }) : job;
@@ -329,8 +336,18 @@ export async function verify(root, id, out) {
 
 // Publishing without a pull request
 
-function pushBase(repo, { remote, base }, commit) {
-  const result = tryGit(repo, "push", "--quiet", remote, `${commit}:refs/heads/${base}`);
+/** Pushes a commit. A pre-push hook looks at the files around it, so it runs in the landing checkout at that commit. */
+async function push(repo, config, commit, ...args) {
+  const hook = git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push");
+  if (!fs.existsSync(hook)) return tryGit(repo, "push", "--quiet", ...args);
+  const ready = await place(repo, config, commit);
+  if (ready?.status === "running") fail("The landing checkout is still being prepared. Run this again in a minute.");
+  return tryGit(landingFolder(repo), "push", "--quiet", ...args);
+}
+
+async function pushBase(repo, config, commit) {
+  const { remote, base } = config;
+  const result = await push(repo, config, commit, remote, `${commit}:refs/heads/${base}`);
   if (!result.code) return null;
   if (/non-fast-forward|fetch first|stale info/i.test(result.err)) return "moved";
   return `Pushing to ${remote}/${base} was refused:\n${result.err}`;
@@ -374,7 +391,9 @@ async function pushLanding(at, landing, commit, words) {
     );
   // Recorded first, so a push whose reply is lost is still recognized as ours.
   landing.tries = (await note(at, { pushed: commit })).tries;
-  git(repo, "push", "--quiet", `--force-with-lease=${ref}:${remote}`, config.remote, `${commit}:${ref}`);
+  const lease = `--force-with-lease=${ref}:${remote}`;
+  const result = await push(repo, config, commit, lease, config.remote, `${commit}:${ref}`);
+  if (result.code) fail(`Pushing ${landing.branch} to ${config.remote} was refused:\n${result.err || result.out}`);
   if (landing.pr)
     gh(["pr", "edit", landing.pr, "--repo", config.github, "--title", words.title, "--body-file", "-"], words.body);
 }

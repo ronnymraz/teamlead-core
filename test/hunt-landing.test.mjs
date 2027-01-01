@@ -143,4 +143,14 @@ describe("hunt landing", { concurrency: 4 }, () => {
     assert.doesNotMatch(out, /keeps moving/);
     assert.match(out, /Ready for the owner/);
   });
+
+  test("a pre-push hook sees the commit that lands and not the owner's unfinished edits", async (t) => {
+    const w = world(t, { github: true });
+    const { workers } = await begin(w, [change("a")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    fs.mkdirSync(join(w.root, ".git/hooks"), { recursive: true });
+    fs.writeFileSync(join(w.root, ".git/hooks/pre-push"), "#!/bin/sh\nexec sh check.sh\n", { mode: 0o755 });
+    w.write({ broken: "the owner is in the middle of something\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+  });
 });
