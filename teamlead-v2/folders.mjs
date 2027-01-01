@@ -1,57 +1,58 @@
 // Where the agents of a change work, and what becomes of these folders when it has landed.
 import fs from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { detach, dirty, git, head, resetTo, tryGit } from "./git.mjs";
 import { discard, stopJobs, sweep } from "./jobs.mjs";
-import { aside, ASIDE, CACHE, entries, fail, mainCheckout, startedIn, thisThread, within } from "./store.mjs";
+import { aside, CACHE, entries, fail, mainCheckout, openRuns, startedIn, thisThread, within } from "./store.mjs";
 
 const WORK = join(CACHE, "work");
 /**
- * Names the folders and the branch of one attempt at a change. Ids hold neither of the separators, so no two can be
- * the same.
+ * Names the folder and the branch of one attempt at a change. Ids hold neither of the separators, so no two can be the
+ * same.
  */
 const nameOf = (run, { id, attempt }) => `${run.id}_${id}${attempt > 1 ? `.${attempt}` : ""}`;
 
-/** The checkouts in which the lead and the workers are. */
-const taken = (run) => [run.leadDir, ...run.changes.map((change) => change.dir)].filter(Boolean);
-
 /**
- * The folder that T3 made for this agent, with the checkout in it where the agent was started and the original of that.
- * Null for the lead, and for an agent that sits in someone else's. T3 ends the folder's name with a hash. For a project
- * with several repositories the folder holds a checkout of each, placed like the originals.
+ * The folder that T3 made for this agent. In a project with several repositories it holds a checkout of each. Null for
+ * a chat that TeamLead did not launch for this change, and for an agent that was put in someone else's folder.
  */
-function home(run) {
-  const here = run.lead !== thisThread() && startedIn && tryGit(startedIn, "rev-parse", "--show-toplevel").out;
-  const folder = here && here.match(/^.*-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
-  const main = folder && mainCheckout(here);
-  const own = main && main !== here && main.endsWith(here.slice(folder.length));
-  return own && !taken(run).some((dir) => within(folder, dir)) ? { folder, here, main } : null;
+function home(run, change) {
+  // T3 names a thread after the request that launched it. Only Cursor does not tell its agents what theirs is.
+  const launched = [`${run.id}.${change.id}.`, "cursor:"].some((part) => thisThread().includes(part));
+  const folder = launched && startedIn?.match(/^.*\/t3-[0-9a-f]{8}-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
+  const taken = [run.leadDir, ...run.changes.map(({ dir }) => dir)].filter(Boolean);
+  return folder && !taken.some((dir) => within(folder, dir)) ? folder : null;
 }
 
-/** The checkout of a repository that T3 made for this agent, or null. */
-function given(run, repo) {
-  const own = home(run);
-  const dir = own && resolve(own.here, relative(own.main, repo));
-  return dir && within(own.folder, dir) && mainCheckout(dir) === repo ? dir : null;
+/** The checkout of the change's repository that T3 made for this agent, or null. */
+function given(run, change) {
+  const folder = home(run, change);
+  const known = folder ? git(change.repo, "worktree", "list", "--porcelain").match(/(?<=^worktree ).*$/gm) : [];
+  return known.find((dir) => within(folder, dir)) ?? null;
+}
+
+/** Notes a folder that was made for a change, so that it is removed when that has landed. */
+export function note(change, entry) {
+  change.folders ??= [];
+  if (!change.folders.some(({ dir }) => within(dir, entry.dir))) change.folders.push(entry);
 }
 
 /**
- * Remembers the folder that T3 made for an agent that got work, and the branch that it made in each repository, so that
- * they can be tidied up when the change has landed. Nothing that a reviewer leaves in it is worth keeping, unless there
- * was something before the review, as in a chat that the owner asked to do it.
+ * Notes the folder that T3 made for an agent that got work, and the branch that it made there in the change's
+ * repository. What a reviewer leaves in its own folder is scratch.
  */
-export function remember(run, change, reviews = false) {
-  const own = home(run);
-  if (!own || change.folders?.some(({ dir }) => dir === own.folder)) return;
-  const branch = tryGit(own.here, "branch", "--show-current").out;
-  const scratch = reviews && worktreesIn(own.folder).every((dir) => !kept(run, dir));
-  (change.folders ??= []).push({ dir: own.folder, branch, scratch });
+export function remember(run, change, scratch) {
+  const dir = home(run, change);
+  if (!dir) return;
+  const place = given(run, change);
+  const branch = place && tryGit(place, "branch", "--show-current").out;
+  note(change, { dir, thread: thisThread(), branch, scratch });
 }
 
 /** Uses the checkout T3 made for this worker, or makes one. */
 export function checkout(run, change) {
   const { repo } = change;
-  const own = given(run, repo);
+  const own = given(run, change);
   const name = nameOf(run, change);
   const branch = `teamlead/${name}`;
   const dir = own ?? join(WORK, name);
@@ -76,7 +77,7 @@ export async function stand(run, change, reviewer) {
   const known = fs.existsSync(reviewer.dir ?? "") && reviewer.dir;
   // What it has begun there stays, and so does a setup.
   if (known && reviewer.commit === change.head && head(known) === change.head) return known;
-  const own = given(run, change.repo);
+  const own = given(run, change);
   const name = `${nameOf(run, change)}.risk${reviewer.tries > 1 ? reviewer.tries : ""}`; // One may still be running.
   const dir = known || (own && !dirty(own).length ? own : join(WORK, name));
   await stopJobs(dir);
@@ -85,82 +86,37 @@ export async function stand(run, change, reviewer) {
   return dir;
 }
 
-/** The folders that were made for the agents of a change, by T3 or by TeamLead itself, in all its attempts. */
-const foldersOf = (run, change) => [
-  ...(change.folders ?? []),
-  ...entries(WORK)
-    .filter((name) => name.split(".")[0] === nameOf(run, { id: change.id }) && !ASIDE.test(name))
-    .map((name) => ({ dir: join(WORK, name), scratch: /\.risk\d*$/.test(name) })),
-];
-
-/** The folders in a folder. One that is gone or that nobody may read has none. */
-function inside(dir) {
-  try {
-    const all = fs.readdirSync(dir, { withFileTypes: true });
-    return all.filter((entry) => entry.isDirectory()).map((entry) => join(dir, entry.name));
-  } catch {
-    return [];
-  }
-}
-
 /**
  * The worktrees in a folder, the innermost first, also one that an agent made itself. A repository that is in the folder
  * as a whole, such as test data or a package, is a file that Git ignores.
  */
 function worktreesIn(folder, dir = folder) {
-  const below = inside(dir).filter((path) => ![".git", "node_modules"].includes(basename(path)));
-  const found = below.flatMap((path) => worktreesIn(folder, path));
+  const below = entries(dir, { withFileTypes: true }).filter(
+    (entry) => entry.isDirectory() && ![".git", "node_modules"].includes(entry.name),
+  );
+  const found = below.flatMap(({ name }) => worktreesIn(folder, join(dir, name)));
   const main = fs.existsSync(join(dir, ".git")) && mainCheckout(dir);
   return main && !within(fs.realpathSync(folder), main) ? [...found, dir] : found;
 }
 
-/**
- * The places in a checkout where Git records only a commit of another repository, also those further in: submodules, and
- * repositories that were added like a file.
- */
-const linksIn = (dir) =>
-  tryGit(dir, "ls-files", "--stage", "-z")
-    .out.split("\0")
-    .filter((line) => line.startsWith("160000 "))
-    .map((line) => join(dir, line.slice(line.indexOf("\t") + 1)))
-    .flatMap((path) => (fs.existsSync(join(path, ".git")) ? [path, ...linksIn(path)] : [path]));
-
-/** The Git folders of submodules. A name can have slashes in it, and a submodule can have some of its own. */
-const modulesIn = (dir) =>
-  inside(dir).flatMap((path) =>
-    fs.existsSync(join(path, "HEAD")) ? [path, ...modulesIn(join(path, "modules"))] : modulesIn(path),
-  );
-
-/** Why a worktree of this run cannot be deleted, or null. What Git ignores in it does not count. */
-function kept(run, dir, scratch) {
-  const admin = tryGit(dir, "rev-parse", "--absolute-git-dir");
-  if (admin.code) return "Git cannot read it";
-  if (fs.existsSync(join(admin.out, "locked"))) return "it is locked";
+/** Why a worktree cannot be removed, or null. What Git ignores in it does not count. */
+function kept(dir, scratch) {
+  const admin = git(dir, "rev-parse", "--absolute-git-dir");
+  if (fs.existsSync(join(admin, "locked"))) return "is locked";
   if (scratch) return null;
-  const links = linksIn(dir);
-  for (const path of [dir, ...links]) {
-    // Git shows nothing of a submodule that is not set up, and the owner can have told it to leave out new files.
-    const isSetUp = fs.existsSync(join(path, ".git"));
-    const files = isSetUp
-      ? tryGit(path, "status", "--porcelain", "--untracked-files=normal")
-      : { out: entries(path).join() };
-    if (files.code || files.err) return `Git could not look through it (${files.err.split("\n")[0]})`;
-    if (files.out) return "it has files that were not committed";
-  }
-  const commits = tryGit(dir, "rev-list", "-1", "HEAD", "--not", "--branches", "--tags", "--remotes");
-  if (commits.code || commits.out) return "it has commits that are on no branch";
-  // The other repositories go with the worktree, also a submodule that is not set up any more. Everything in them that
-  // is older than the run came from somewhere else, such as the commit of a tag that is on no branch. T3 adds its
-  // snapshots of each turn.
-  const own = [`--max-age=${Math.floor(Date.parse(run.createdAt) / 1000)}`, "--exclude=refs/t3/*", "--all"];
-  const pushed = (store) => {
-    const found = tryGit(dir, "--git-dir", store, "--work-tree", dir, "rev-list", "-1", ...own, "--not", "--remotes");
-    return !found.code && !found.out;
-  };
-  const whole = links.map((path) => join(path, ".git")).filter((path) => fs.existsSync(join(path, "HEAD")));
-  return [...whole, ...modulesIn(join(admin.out, "modules"))].every(pushed)
-    ? null
-    : "a repository in it has commits that are on no remote branch";
+  const files = tryGit(dir, "status", "--porcelain", "--untracked-files=normal");
+  if (files.code || files.err) return `cannot be read completely (${files.err.split("\n")[0]})`;
+  if (files.out) return "has files that were not committed";
+  if (git(dir, "rev-list", "-1", "HEAD", "--not", "--branches", "--tags", "--remotes"))
+    return "has commits that are on no branch";
+  // Git records one commit of a repository in it, such as a submodule. Its other commits are kept with the worktree,
+  // and nobody can tell whether they are anywhere else.
+  const links = git(dir, "ls-files", "--stage", "-z")
+    .split("\0")
+    .filter((line) => line.startsWith("160000 "))
+    .map((line) => join(dir, line.slice(line.indexOf("\t") + 1)));
+  const holds = fs.existsSync(join(admin, "modules")) || links.some((path) => entries(path).length);
+  return holds ? "has another repository in it, such as a submodule" : null;
 }
 
 /**
@@ -173,24 +129,35 @@ function catchUp({ repo, head }, branch) {
   if (!lost.code && !lost.out) tryGit(repo, "branch", "--force", branch, head);
 }
 
-/** Removes the worktrees of a change that has landed. Returns those that stay, each with the reason. */
+/** Removes a folder that was made for an agent of a landed change, as a whole or not at all. Says why it stays. */
+async function clear(change, { dir: folder, branch, scratch }) {
+  const found = worktreesIn(folder);
+  for (const dir of found) {
+    const why = kept(dir, scratch);
+    if (why) return `${relative(folder, dir) || "it"} ${why}`;
+  }
+  for (const dir of found) {
+    await stopJobs(dir);
+    discard(mainCheckout(dir), dir, aside(folder));
+  }
+  if (found.some((dir) => fs.existsSync(dir))) return "it could not be removed";
+  if (branch) catchUp(change, branch);
+  return null;
+}
+
+/** Removes the folders that were made for the agents of a landed change. Returns what stays, with the reason. */
 export async function vacate(run, change) {
-  const inUse = taken({ ...run, changes: run.changes.filter((entry) => entry.state !== "landed") });
-  const folders = foldersOf(run, change).filter(({ dir }) => !inUse.some((path) => within(dir, path)));
+  const folders = change.folders ?? [];
+  const leads = openRuns(run.root).map(({ lead }) => lead);
   const stays = [];
-  for (const { dir: folder, branch, scratch } of folders) {
-    // All of them are looked at before one is removed, because Git can have recorded one in another.
-    const found = worktreesIn(folder).map((dir) => [dir, kept(run, dir, scratch)]);
-    for (const [dir, why] of found) {
-      if (stays.some(([path]) => within(dir, path))) continue;
-      if (!why) {
-        await stopJobs(dir);
-        discard(mainCheckout(dir), dir, aside(folder));
-      }
-      if (fs.existsSync(dir)) stays.push([dir, why ?? "it could not be removed"]);
-    }
-    if (branch) catchUp(change, branch);
+  for (const entry of folders) {
+    const why = leads.includes(entry.thread)
+      ? "its chat leads a run"
+      : await clear(change, entry).catch(
+          ({ message }) => `it cannot be read completely (${message.replaceAll("\n", " ")})`,
+        );
+    if (why) stays.push(`${entry.dir}, because ${why}`);
   }
   sweep(folders.map(({ dir }) => dirname(dir)));
-  return stays.map(([dir, why]) => `${dir}, because ${why}`);
+  return stays;
 }

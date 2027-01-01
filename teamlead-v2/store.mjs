@@ -9,8 +9,8 @@ import { describe } from "./status.mjs";
 export const VERSION = 3;
 export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
 /** Where a folder is moved that is no longer needed. Deleting it takes a while, and nobody has to wait for that. */
-export const aside = (dir) => `${dir}.old-${Date.now()}`;
-export const ASIDE = /\.old-\d{13}(?=\/|$)/;
+export const aside = (dir) => `${dir}.teamlead-old-${Date.now()}`;
+export const ASIDE = /\.teamlead-old-\d{13}(?=\/|$)/;
 /** The folder that this command works in, or null when it was removed since. */
 export function workingFolder() {
   try {
@@ -122,10 +122,10 @@ function take(pending, lock) {
   }
 }
 
-/** The names in a folder, or none when it does not exist. */
-export function entries(dir) {
+/** What is in a folder, or nothing when it does not exist. */
+export function entries(dir, options) {
   try {
-    return fs.readdirSync(dir);
+    return fs.readdirSync(dir, options);
   } catch (error) {
     if (["ENOENT", "ENOTDIR"].includes(error.code)) return [];
     throw error;

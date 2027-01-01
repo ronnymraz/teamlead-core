@@ -221,21 +221,25 @@ export class Agent {
     this.once(call);
     const { task, isolation, clientRequestId, target } = call.input;
     const thread = `thread:delegated-task:${clientRequestId}`;
+    const id = createHash("sha256").update(clientRequestId).digest("hex");
     let cwd = this.cwd;
     let branch;
     if (isolation === "worktree") {
-      const name = clientRequestId.replaceAll("/", "-");
       const { tracked, root } = this.world;
-      branch = `t3/${name}`;
+      branch = `t3/${id.slice(0, 8)}`;
       const add = (from, dir) => this.world.gitIn(from, "worktree", "add", "-q", "-b", branch, dir, "HEAD");
       // A project with several folders gets a checkout of each, placed like the originals.
       const places = tracked.map((repo) => relative(root, repo));
-      const folder = `${name}-${createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
+      const folder = `t3-${id.slice(0, 8)}-${id.slice(-16)}`;
       cwd = join(this.world.dir, "t3", folder, places.some((place) => place.startsWith("..")) ? "app" : "");
       add(this.cwd, cwd);
       for (const place of places) add(join(root, place), join(cwd, place));
     }
-    const child = this.world.agent(thread, cwd, PROVIDERS[target.providerInstanceId]);
+    const shell = PROVIDERS[target.providerInstanceId];
+    // Cursor does not tell its agents their thread, only its own name for the conversation.
+    const child = shell.CURSOR_AGENT
+      ? this.world.agent(null, cwd, { ...shell, CURSOR_CONVERSATION_ID: id })
+      : this.world.agent(thread, cwd, shell);
     Object.assign(child, { target, branch, parent: this });
     child.first = command(task);
     this.children[thread] = child;

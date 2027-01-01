@@ -221,7 +221,6 @@ export async function plan(input) {
     const taken = new Set(listRuns(root).map((row) => row.id));
     do id = `${today()}-${slug(parsed.goal)}-${randomBytes(2).toString("hex")}`;
     while (taken.has(id));
-    const leadDir = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
     const run = {
       version: store.VERSION,
       id,
@@ -230,7 +229,7 @@ export async function plan(input) {
       places,
       agreed: {},
       lead: me,
-      leadDir,
+      leadDir: store.startedIn,
       root,
       phase: "draft",
       createdAt: now(),
@@ -740,7 +739,7 @@ export async function take(id) {
   if (run.phase === "done") fail(`${run.id} is finished.`);
   await update(root, run.id, async (next) => {
     next.lead = me;
-    next.leadDir = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
+    next.leadDir = store.startedIn;
     for (const change of next.changes) {
       if (!inProgress(change) || !(change.thread || change.offeredAt)) {
         change.thread = null; // Should it come back, it goes to a new worker.
