@@ -131,10 +131,15 @@ export function detect(repo, ref = "HEAD") {
   const packages = tracked.filter((file) => basename(file) === "package.json" && !file.includes("node_modules/"));
   for (const file of packages) {
     const dir = dirname(file);
-    const lock = Object.keys(LOCKFILES).find((name) => all.has(join(dir, name)));
-    if (!lock && dir !== ".") continue; // Part of a workspace that the root installs and checks.
-    const { run, install } = LOCKFILES[lock] ?? { run: "npm" };
-    const { scripts = {} } = JSON.parse(text(file));
+    const locks = Object.keys(LOCKFILES).filter((name) => all.has(join(dir, name)));
+    if (!locks.length && dir !== ".") continue; // Part of a workspace that the root installs and checks.
+    const { scripts = {}, packageManager, dependencies, devDependencies } = JSON.parse(text(file));
+    // A project that changed its package manager can still carry the old lockfile.
+    const named = locks.find((name) => packageManager?.startsWith(LOCKFILES[name].run + "@"));
+    const { run, install } = LOCKFILES[named ?? locks[0]] ?? {
+      run: "npm",
+      install: (dependencies || devDependencies) && "npm install --no-package-lock",
+    };
     const usable = (name) => scripts[name] && !/no test specified/.test(scripts[name]);
     const chosen = ["typecheck", "type-check", "lint", "test"].filter(usable);
     if (!usable("test") && usable("build")) chosen.push("build");

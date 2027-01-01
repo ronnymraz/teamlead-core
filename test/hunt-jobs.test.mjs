@@ -166,4 +166,17 @@ describe("found while hunting in checks and setup", { concurrency: 4 }, () => {
     const good = detected(t, { "pyproject.toml": "", "uv.lock": '[[package]]\nname = "pytest"\n' });
     assert.equal(good.check, "uv run pytest -q");
   });
+
+  test("JavaScript packages are installed without a lockfile, and by the manager the project names", (t) => {
+    const scripts = { test: "node test.js" };
+    const devDependencies = { "is-odd": "3.0.1" };
+    const none = detected(t, { "package.json": JSON.stringify({ scripts, devDependencies }) });
+    assert.deepEqual([none.setup, none.check], ["npm install --no-package-lock", "npm run test"]);
+    const two = detected(t, {
+      "package.json": JSON.stringify({ scripts, devDependencies, packageManager: "pnpm@9.15.4" }),
+      "package-lock.json": "{}", // Left over from before the project moved to pnpm.
+      "pnpm-lock.yaml": "",
+    });
+    assert.deepEqual([two.setup, two.check], ["pnpm install --frozen-lockfile", "pnpm run test"]);
+  });
 });
