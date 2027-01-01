@@ -217,7 +217,7 @@ describe("landing", { concurrency: 6 }, () => {
     await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
     assert.match(await workers.b.tl("finish"), /FIX {2}It conflicts with/, "nothing was done yet");
     commit(workers.b, { "base.txt": "from b again\n" });
-    await workers.b.refuses("finish", /has to contain what it lands with\. Run "git merge \w+"/);
+    await workers.b.refuses("finish", /has to build on what it lands with\. Run "git merge \w+"/);
   });
 
   test("commits that someone else pushed to the landing branch are never overwritten", async (t) => {

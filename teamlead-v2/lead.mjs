@@ -116,9 +116,9 @@ export async function plan(input) {
         const index = run.changes.findIndex((entry) => entry.id === change.id);
         const before = run.changes[index];
         if (!before) run.changes.push(change);
-        else if (before.state === "planned") run.changes[index] = change;
-        // Counting on keeps its branch and its agents apart from those of the version that was given up.
-        else if (before.state === "dropped") run.changes[index] = { ...change, attempt: before.attempt + 1 };
+        // Counting on keeps its branch and its agents apart from those of a version that was given up.
+        else if (["planned", "dropped"].includes(before.state))
+          run.changes[index] = { ...change, attempt: before.attempt + (before.state === "dropped" ? 1 : 0) };
         else
           fail(
             `${change.id} is already in progress. Give its worker new direction with: ${text.tl(`retry ${change.id} "..."`)}`,
@@ -194,12 +194,12 @@ export async function approve(words) {
   await update(root, run.id, (fresh) => {
     fresh.approvals.push({ at: now(), words: words.trim(), phase: fresh.phase });
     if (fresh.phase === "stopped")
-      for (const change of fresh.changes.filter((entry) => inProgress(entry) && entry.thread)) {
-        // Stopping ended whoever was reviewing as well. T3 ignores a call it has seen, so new ones take over.
-        for (const reviewer of change.reviewers.filter((entry) => entry.pending))
-          Object.assign(reviewer, { thread: null, startedAt: null, tries: reviewer.tries + 1 });
-        if (change.judge) change.judge = { agent: change.judge.agent, tries: change.judge.tries + 1 };
-        tell(change, "The run continues.");
+      for (const change of fresh.changes.filter(inProgress)) {
+        // Stopping ended everyone. T3 answers a request id it knows with the agent that ended, so each gets a new one.
+        for (const entry of [...change.reviewers.filter((reviewer) => reviewer.pending), change.judge].filter(Boolean))
+          Object.assign(entry, { thread: null, startedAt: null, tries: entry.tries + 1 });
+        if (change.thread) tell(change, "The run continues.");
+        else if (change.offeredAt) restart(change);
       }
     fresh.phase = "active";
   });
@@ -241,7 +241,14 @@ export async function go({ anyway } = {}) {
       return null;
     }
   };
-  for (const repo of repos(run)) await attempt(() => land(root, id, repo, out));
+  for (const queue = repos(run); queue.length;) {
+    const before = out.landed.length;
+    await attempt(() => land(root, id, queue.shift(), out));
+    // What landed here may have been the last thing that a change in another repository waited for.
+    const landed = out.landed.slice(before);
+    const next = repos({ changes: run.changes.filter((change) => change.after.some((id) => landed.includes(id))) });
+    queue.push(...next.filter((repo) => !queue.includes(repo)));
+  }
   await attempt(() => verify(root, id, out));
   await launch(root, id, out, attempt);
   await deliver(root, id, out);
@@ -261,6 +268,8 @@ function say(run, out) {
   if (out.calls.length) parts.push(`MAKE THESE CALLS NOW, all in one message\n\n${out.calls.join("\n\n")}`);
   if (out.decisions.length) parts.push(`NEEDS YOU\n${out.decisions.map((entry) => `- ${entry}`).join("\n")}`);
   if (out.notes.length) parts.push(out.notes.join("\n"));
+  for (const change of run.changes.filter((entry) => inProgress(entry) && entry.thread === run.lead))
+    parts.push(`You build ${change.id} yourself. Continue it: ${text.tlFor(run, change, "start")}`);
   parts.push(`STATUS  ${summary(run)}`);
   const working = run.changes.filter((change) => inProgress(change) && change.thread && change.thread !== run.lead);
   const quiet = working.filter((change) => since(lastSign(change)) > QUIET);
@@ -311,14 +320,16 @@ async function launch(root, id, out, attempt) {
   }
   await update(root, id, (fresh) => {
     for (const change of fresh.changes.filter((entry) => entry.state === "launched" && !entry.thread)) {
-      if (change.offeredAt)
-        out.notes.push(
-          `${change.id} was launched ${age(change.offeredAt)} and no worker has started. Its call is repeated, in case it was never made. T3 starts it only once.`,
-        );
-      change.offeredAt = now();
       if (change.build === "lead")
         out.notes.push(`Build ${change.id} yourself: ${text.tlFor(fresh, change, "start", ` ${change.attempt}`)}`);
-      else out.calls.push(text.launchWorker(fresh, change));
+      else {
+        out.calls.push(text.launchWorker(fresh, change));
+        if (change.offeredAt)
+          out.notes.push(
+            `${change.id} was launched ${age(change.offeredAt)} and no worker has started. Its call is repeated in case it was never made. T3 starts it only once, so if T3 says that its task ended, launch another: ${text.tl(`retry ${change.id}`)}`,
+          );
+      }
+      change.offeredAt ??= now();
     }
   });
 }
@@ -329,18 +340,19 @@ const deliver = (root, id, out) =>
     for (const change of run.changes.filter((entry) => entry.message && inProgress(entry))) {
       const { message } = change;
       if (message.at && change.seenAt > message.at) message.text = null; // It ran a command since, so it was told.
-      if (!message.text) continue;
-      message.at = now();
-      if (change.thread === run.lead)
-        out.notes.push(
-          `${change.id}: ${message.text} Continue it yourself: ${text.tlFor(run, change, "start", ` ${change.attempt}`)}`,
-        );
-      else if (text.reachable(change.thread)) out.calls.push(text.messageWorker(run, change));
-      else {
+      if (!message.text || change.thread === run.lead) continue;
+      if (!text.reachable(change.thread)) {
         restart(change);
         change.offeredAt = now();
         out.calls.push(text.launchWorker(run, change));
+        continue;
       }
+      out.calls.push(text.messageWorker(run, change));
+      if (message.at)
+        out.notes.push(
+          `${change.id} has not answered the message from ${age(message.at)}. It is repeated in case it was never sent. If T3 says that its task ended since, send another: ${text.tl(`retry ${change.id}`)}`,
+        );
+      message.at ??= now();
     }
   });
 
@@ -357,12 +369,15 @@ function restart(change) {
   to(change, "launched");
 }
 
+/** Whether everyone who reviews a change has answered on its current version. */
+const reviewed = (change) => change.head && !change.reviewers.some((reviewer) => reviewer.pending);
+
 function stuck(change) {
   const open = openFindings(change);
   const options = [
     `answer or redirect its worker: ${text.tl(`retry ${change.id} "..."`)} (add --fresh for a new worker)`,
   ];
-  if (open.length && change.head)
+  if (open.length && reviewed(change))
     options.push(`ship with the open findings if the owner agrees: ${text.tl(`waive ${change.id} "their words"`)}`);
   options.push(`give it up: ${text.tl(`drop ${change.id} "why"`)}, or split it with plan`);
   return `${change.id}: ${change.why}\n  You can ${options.join(";\n  ")}`;
@@ -414,7 +429,8 @@ export async function drop(name, why) {
     change.why = why?.trim() || null;
     to(change, "dropped");
     for (const other of next.changes.filter((entry) => entry.state === "planned" && entry.after.includes(name))) {
-      other.after = other.after.filter((id) => id !== name);
+      // What the dropped change built on, this one built on as well.
+      other.after = [...new Set(other.after.flatMap((id) => (id === name ? change.after : id)))];
       freed.push(other.id);
     }
   });
@@ -423,7 +439,7 @@ export async function drop(name, why) {
     ...(calls.length ? [`Make this call now:\n\n${calls[0]}\n`] : []),
     ...(freed.length
       ? [
-          `${freed.join(", ")} waited for it and can now start without it. Drop or plan ${freed.length > 1 ? "them" : "it"} again if that is wrong.`,
+          `${freed.join(", ")} waited for it and will now start without it. Drop or plan ${freed.length > 1 ? "them" : "it"} again if that is wrong.`,
         ]
       : []),
     `Then: ${text.tl("go")}`,
@@ -438,6 +454,10 @@ export async function waive(name, words) {
     const change = get(next, name);
     const open = openFindings(change);
     if (!open.length || !change.head) fail(`${name} has no reviewed version with open findings.`);
+    if (!reviewed(change))
+      fail(
+        `The newest version of ${name} has not been reviewed yet, so there is more than these findings to accept. Get its review first: ${text.tl(`retry ${name} "Get the review that is missing."`)}`,
+      );
     for (const finding of open) Object.assign(finding, { status: "waived", reason: words.trim() });
     Object.assign(change, { why: null, task: null });
     to(change, "passed", "waived");
@@ -475,10 +495,14 @@ export async function take(id) {
   const run = loadRun(root, id ?? openRuns(root)[0]?.id ?? fail("There is no open run here."));
   if (run.phase === "done") fail(`${run.id} is finished.`);
   if (run.lead === me) return `You already lead ${run.id}. Continue with: ${text.tl("go")}`;
+  const own = openRuns(root).find((entry) => entry.lead === me);
+  if (own) fail(`You already lead ${own.id}, and a thread leads one run. Take ${run.id} from another T3 thread.`);
   await update(root, run.id, (next) => {
     next.lead = me;
     next.leadDir = tryGit(process.cwd(), "rev-parse", "--show-toplevel").out;
-    for (const change of next.changes.filter(inProgress)) if (change.thread || change.offeredAt) restart(change);
+    for (const change of next.changes)
+      if (inProgress(change) && (change.thread || change.offeredAt)) restart(change);
+      else change.thread = null; // Should it come back, it goes to a new worker.
     for (const landing of next.landings) landing.watched = false;
   });
   return `You lead ${run.id} now. Workers of the previous lead stop at their next command, and their commits are kept. New workers continue from them.\n\n${run.phase === "active" ? await go() : overview()}`;

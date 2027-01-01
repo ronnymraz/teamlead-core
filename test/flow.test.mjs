@@ -295,7 +295,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const again = calls(await worker.tl(["finish", ref]));
     assert.deepEqual(
       again.map((call) => [call.tool, call.input.clientRequestId]),
-      [["delegate_task", `${ref.replace("/", ".")}.reviewer.1.2.2`]],
+      [["delegate_task", `${ref.replace("/", ".")}.reviewer.1.2.1`]],
     );
     const fresh = cursor("three", worker.dir);
     assert.match(await fresh.tl(["review", ref]), /Check only what is new[\s\S]*F1 {2}Wrong text/);

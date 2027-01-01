@@ -122,7 +122,7 @@ async function conclude(at, run, base, landing) {
  * unless one of them changed or the owner has not been asked about a newer one yet.
  */
 async function choose(at, run, base, landing) {
-  const { root, id, repo, config } = at;
+  const { repo, config } = at;
   const passed = inOrder(run.changes).filter((change) => change.repo === repo && change.state === "passed");
   if (landing) {
     const same = landing.members.every(({ id, head }) =>
@@ -137,22 +137,21 @@ async function choose(at, run, base, landing) {
   const members = [];
   for (const change of passed) {
     const needed = change.after.map((other) => get(run, other));
-    const gone = needed.find((other) => {
-      const version = change.built?.[other.id];
-      if (!version || !contains(repo, change.head, version)) return false;
-      return other.state === "dropped" || (other.head && !contains(repo, other.head, version));
-    });
-    if (gone) {
-      await update(root, id, (fresh) => {
-        const stuck = get(fresh, change.id);
-        stuck.why = `It was built on a version of ${gone.id} that will not land. To keep it, tell its worker to take that version out: git rebase --onto ${base} ${change.built[gone.id]}`;
-        to(stuck, "stuck");
-      });
-      return null;
-    }
     const ready = (other) =>
       ["landed", "dropped"].includes(other.state) || members.some((member) => member.id === other.id);
     if (!needed.every(ready)) continue;
+    const gone = needed.find((other) => {
+      const version = change.built?.[other.id];
+      if (!version || !contains(repo, change.head, version) || contains(repo, base, version)) return false;
+      return other.state === "dropped" || !contains(repo, other.head, version);
+    });
+    if (gone) {
+      const version = change.built[gone.id];
+      const from = contains(repo, change.base, version) ? change.base : version;
+      const reason = `It contains commits of ${gone.id} that will not land.`;
+      await sendBack(at, change, members, commit, reason, `rebase --onto ${commit} ${from}`);
+      return null;
+    }
     const result = merge(repo, commit, change.head, text.mergeMessage(run, change), change.base);
     if (result.conflicts) {
       const others = members.length ? "changes that landed or are about to land" : "what is now on the base branch";
@@ -204,13 +203,14 @@ async function blame(at, base, batch) {
 }
 
 /** Returns a change to its worker, to be made to work on top of everything it has to land with. */
-const sendBack = ({ root, id }, { id: name }, earlier, onto, reason) =>
+const sendBack = ({ root, id }, { id: name }, earlier, onto, reason, how = `merge ${onto}`) =>
   update(root, id, (run) => {
     const change = get(run, name);
     change.after = [...new Set([...change.after, ...earlier.map((member) => member.id)])];
     change.built = { ...change.built, ...Object.fromEntries(earlier.map((member) => [member.id, member.head])) };
-    change.task = `${reason} Run "git merge ${onto}", make both sides work together and commit.`;
-    change.onto = onto;
+    change.task = `${reason} Run "git ${how}", make it work on top of that and commit.`;
+    change.onto = { commit: onto, how };
+    if (how.startsWith("rebase")) change.base = onto;
     change.message = {
       number: (change.message?.number ?? 0) + 1,
       text: `${change.title} passed its review but cannot land yet.`,

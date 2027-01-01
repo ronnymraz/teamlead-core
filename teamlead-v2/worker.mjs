@@ -55,6 +55,7 @@ const edit = ({ root, run, change }, fn) =>
   });
 
 const mine = (change) => {
+  if (change.state === "planned") fail(`${change.id} has not been launched yet. End your turn.`);
   if (change.thread !== thread())
     fail(`Another worker has ${change.id}. Stop here, change nothing and reply "duplicate".`);
 };
@@ -69,7 +70,9 @@ export async function start(ref, attempt = 1) {
     // The launch names its attempt, so a worker from an earlier one cannot claim a change that was handed on.
     if (change.state === "launched" && !change.thread && Number(attempt) === change.attempt) {
       Object.assign(change, { thread: thread(), host: host() });
-      to(change, "building", "started");
+      // A new worker may take over in the middle of a fix.
+      const fixing = change.task || openFindings(change).some((finding) => finding.decision === "fix");
+      to(change, fixing ? "fix" : "building", "started");
     }
     mine(change);
     change.seenAt = now();
@@ -155,10 +158,12 @@ async function submit(found) {
   if (git(dir, "branch", "--show-current") !== change.branch)
     fail(`The checkout is not on ${change.branch}. Put your commits on that branch, then run this again.`);
   const commit = head(dir);
-  const unfinished = openFindings(change).length || (onto && !contains(dir, commit, onto));
-  if (["building", "fix"].includes(change.state) && commit === change.head && unfinished) return next(found);
-  if (onto && !contains(dir, commit, onto))
-    fail(`This has to contain what it lands with. Run "git merge ${onto}", resolve it, commit and run this again.`);
+  const apart = onto && !contains(dir, commit, onto.commit);
+  // Findings on a version that nobody has looked at again may be fixed already.
+  const judged = openFindings(change).length && !change.reviewers.some((reviewer) => reviewer.pending);
+  if (["building", "fix"].includes(change.state) && commit === change.head && (judged || apart)) return next(found);
+  if (apart)
+    fail(`This has to build on what it lands with. Run "git ${onto.how}", resolve it, commit and run this again.`);
   const base = reviewBase(change, config);
   const files = git(dir, "diff", "--name-only", base, commit).split("\n").filter(Boolean);
   if (!files.length)
@@ -189,7 +194,7 @@ async function submit(found) {
       reviewer.pending = !reviewer.head || wanted;
       reviewer.startedAt = null;
       if (reviewer.pending && reviewer.thread && !text.reachable(reviewer.thread))
-        Object.assign(reviewer, { thread: null, tries: reviewer.tries + 1 });
+        reviewer.thread = null;
     }
     if (fresh.reviewers.some((reviewer) => reviewer.pending)) to(fresh, "review");
     else settle(fresh);

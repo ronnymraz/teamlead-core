@@ -124,7 +124,7 @@ describe("leading a run", { concurrency: 6 }, () => {
       calls(out.replace("Make this call: ", ""), "task_cancel")[0].input.taskId,
       workers.a.thread.replace("thread:", "node:"),
     );
-    assert.match(out, /b waited for it and can now start without it/);
+    assert.match(out, /b waited for it and will now start without it/);
     await workers.a
       .refuses(["finish", w.run().id + "/a"], /lead has a now|nothing to do|Dropped/i)
       .catch(async () =>
