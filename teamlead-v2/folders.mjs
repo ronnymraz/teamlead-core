@@ -29,19 +29,19 @@ function given(run, repo) {
   const here = home(run);
   const main = here && mainCheckout(here);
   const dir = main && resolve(here, relative(main, repo));
-  return dir && !taken(run).includes(dir) && fs.existsSync(dir) && mainCheckout(dir) === repo ? dir : null;
+  const free = dir && dir !== repo && !taken(run).includes(dir);
+  return free && fs.existsSync(dir) && mainCheckout(dir) === repo ? dir : null;
 }
 
 /**
- * Remembers the folder that T3 made for this agent, so that it can be removed when the change has landed. For a project
- * with several repositories T3 makes a folder that holds a checkout of each, and its name ends with a hash. Nothing in a
- * folder that is `scratch` is worth keeping.
+ * Remembers the folder that T3 made for this agent, so that it can be removed when the change has landed. Its name ends
+ * with a hash, and for a project with several repositories it holds a checkout of each. What someone made by hand has
+ * another name and stays. Nothing in a `scratch` folder is worth keeping.
  */
 export function remember(run, change, scratch = false) {
   const here = home(run);
-  if (!here) return;
-  const around = here.match(/^.*-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
-  const dir = around && mainCheckout(here)?.endsWith(here.slice(around.length)) ? around : here;
+  const dir = here?.match(/^.*-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
+  if (!dir || !mainCheckout(here)?.endsWith(here.slice(dir.length))) return;
   change.folders ??= [];
   if (!change.folders.some((folder) => folder.dir === dir)) change.folders.push({ dir, scratch });
 }
@@ -95,7 +95,7 @@ const foldersOf = (run, change) => [
 
 /** Every repository in a folder, the innermost first. Installed packages are left out, because nobody works there. */
 function repositoriesIn(folder) {
-  const found = tryRun("find", [folder, "-name", "node_modules", "-prune", "-o", "-name", ".git", "-print0"]);
+  const found = tryRun("find", [folder, "-name", "node_modules", "-prune", "-o", "-name", ".git", "-print0", "-prune"]);
   if (found.code > 1) fail(`${folder} could not be searched, so it stays for now. ${found.err}`); // 1: a part of it.
   const inner = (a, b) => b.length - a.length;
   return found.out.split("\0").filter(Boolean).map(dirname).sort(inner);
@@ -143,6 +143,7 @@ export async function vacate(run, change) {
       } else if (linked) {
         await stopJobs(dir);
         discard(shared, dir);
+        if (fs.existsSync(dir)) notes.push(`${dir} could not be removed.`);
       }
     }
   }

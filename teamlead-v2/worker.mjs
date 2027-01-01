@@ -4,7 +4,18 @@ import { checkout, remember, stand } from "./folders.mjs";
 import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
 import { addReviewer, assign, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
-import { fail, loadRun, mainCheckout, now, openRuns, quote, thisThread, update, workingFolder } from "./store.mjs";
+import {
+  CACHE,
+  fail,
+  loadRun,
+  mainCheckout,
+  now,
+  openRuns,
+  quote,
+  thisThread,
+  update,
+  workingFolder,
+} from "./store.mjs";
 import { flaked, INACTIVE, inProgress, openFindings, squashes, to, undelivered } from "./status.mjs";
 import * as text from "./text.mjs";
 
@@ -15,7 +26,9 @@ export const thread = () =>
 
 /** Finds a change from RUN/CHANGE, or from the thread that already works on it. */
 function find(ref) {
-  const root = mainCheckout(workingFolder()) ?? fail(text.NO_REPOSITORY);
+  const here = workingFolder();
+  const removed = !here || here.startsWith(CACHE); // What is removed is moved there first.
+  const root = mainCheckout(here) ?? fail(removed ? text.REMOVED : "This is not a Git repository.");
   if (ref) {
     const [id, name] = ref.split("/");
     const run = loadRun(root, id);

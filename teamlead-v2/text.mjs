@@ -19,8 +19,8 @@ export const tlFrom = (run, away, rest) => tl(`${away ? `-C ${quote(run.root)} `
 export const tlFor = (run, change, command, rest = "", away = false) =>
   tlFrom(run, away || change.repo !== run.root, `${command} ${ref(run, change)}${rest}`);
 
-export const NO_REPOSITORY =
-  "This is not a Git repository. When a change has landed, its worktrees are removed. If this was one of them, there is nothing left to do here, so end your turn.";
+export const REMOVED =
+  "This folder was removed. TeamLead removes the worktrees of a change when it has landed, so there is nothing left to do here. End your turn.";
 
 /** Whether T3 can deliver a message to this agent. See thread() in worker.mjs. */
 export const reachable = (thread) => Boolean(thread) && !thread.startsWith("cursor:");

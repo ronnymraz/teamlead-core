@@ -404,7 +404,7 @@ function prune() {
       .map((name) => join(folder, name));
   const unused = (path) => Date.now() - (fs.statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > FORTNIGHT;
   const old = [...files(jobs, /^[^.]/), ...files(landings, /^[0-9a-f]+$/)].filter(unused);
-  spawnSync("sh", ["-c", DELETE, "sh", ...old, ...outOfTheWay()], { stdio: "ignore" });
+  for (const path of [...old, ...outOfTheWay()]) spawnSync("sh", ["-c", DELETE, "sh", path], { stdio: "ignore" });
 }
 const FORTNIGHT = 14 * 86_400_000;
 

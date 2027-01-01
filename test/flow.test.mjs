@@ -1018,6 +1018,21 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.equal(w.gitIn(inner, "worktree", "list").split("\n").length, 2, "its own checkout and the one that stays");
   });
 
+  test("a worker that was put in a worktree beside the project leaves both alone", async (t) => {
+    const w = world(t);
+    const site = w.secondRepository("site");
+    const tree = join(w.dir, "tree"); // From here ../site is the owner's own checkout.
+    w.git("worktree", "add", "-q", tree);
+    await w.lead.tl("plan", { goal: "Improve the site", changes: [change("a", { repo: site })] });
+    const [{ tool, input }] = calls(await w.lead.tl(["approve", "yes, go"]), "delegate_task");
+    const worker = await w.agent("lead-thread", tree).launch({ tool, input: { ...input, isolation: undefined } });
+    assert.equal(w.change("a").dir, join(w.env.TEAMLEAD_CACHE, "work", `${w.run().id}_a`));
+    await pass(worker, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.ok(fs.existsSync(tree), "nobody made it for this worker");
+    assert.equal(w.gitIn(site, "branch", "--show-current"), "main");
+  });
+
   test("a go that was cut off after the landing leaves the worktree to the next one", async (t) => {
     const w = world(t);
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
@@ -1046,7 +1061,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.tl("go");
     shell.stdin.end("go\n");
     await once(shell, "close");
-    assert.match(said, /This is not a Git repository\. When a change has landed, its worktrees are removed\./);
+    assert.match(said, /^This folder was removed\. .* End your turn\.\n/);
     assert.match(said, /No TeamLead role in this thread/);
     assert.doesNotMatch(said, /at .*\.mjs/);
   });
