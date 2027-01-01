@@ -18,6 +18,8 @@ export const question = (run, change) => {
 /** The changes that the owner has not agreed to yet. In a draft that is all of them. */
 export const unapproved = (run) =>
   run.changes.filter((change) => !INACTIVE.includes(change.state) && question(run, change));
+/** Names the plan that waits for an OK. The number grows whenever there is more or something else to agree to. */
+export const planCode = (run) => `${run.id.slice(-4)}-${run.revision ?? 1}`;
 export const inProgress = (change) => ["launched", "building", "review", "judge", "fix"].includes(change.state);
 export const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
 export const openFindings = (change) => change.findings.filter((finding) => finding.status === "open");

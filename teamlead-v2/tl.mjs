@@ -6,6 +6,11 @@ const HELP = `Lead
   tl                          where the run stands, or how this project is set up
   tl plan <<'JSON'            propose changes, or add some to a run in progress
   tl approve "their words"    the owner's OK to a plan
+                              [--plan CODE --via "agent"] passed on by another agent
+                              [--plan CODE --by "agent"] decided by an agent that the owner let decide
+  tl allow "agent" --plan CODE "their words"
+                              the owner lets another agent decide on this plan   [--via "agent"]
+  tl progress [RUN]           how a run stands, for somebody who asks. Changes nothing
   tl go                       run on every wake: lands what passed, launches what is next
   tl retry ID "direction"     new direction for a change, or without text wake its worker
                               [--fresh] another worker   [--with "provider model effort"] another model
@@ -44,11 +49,12 @@ function input() {
 function parse(args) {
   const flags = {};
   const rest = [];
+  const values = { "--with": "agent", "--plan": "plan", "--via": "via", "--by": "by" };
   const names = { "--fresh": "fresh", "--anyway": "anyway", "--new-reviewer": "newReviewer", "--global": "global" };
   for (let index = 0; index < args.length; index++) {
     const value = args[index];
     if (names[value]) flags[names[value]] = true;
-    else if (value === "--with") flags.agent = args[++index] ?? "";
+    else if (values[value]) flags[values[value]] = args[++index] ?? "";
     else if (/^--\w/.test(value)) throw new Problem(`Unknown option ${value}.\n\n${HELP}`);
     else rest.push(value);
   }
@@ -69,6 +75,9 @@ async function main([...args]) {
   if (command === "check-base") return (await import("./land.mjs")).checkBase(first, ...more);
   if (!workingFolder()) throw new Problem((await import("./text.mjs")).REMOVED);
   const words = more.join(" ");
+  const answer = { plan: flags.plan, via: flags.via, by: flags.by };
+  if (!["approve", "allow"].includes(command) && Object.values(answer).some((value) => value !== undefined))
+    throw new Problem(`${command} takes no --plan, --via or --by. Say in the quoted words who passed them on.`);
   const lead = () => import("./lead.mjs");
   const worker = () => import("./worker.mjs");
   const slot = more[0] === "risk" ? "risk" : "reviewer";
@@ -78,7 +87,12 @@ async function main([...args]) {
     case "plan":
       return (await lead()).plan(first ? (read(first) ?? "") : await input());
     case "approve":
-      return (await lead()).approve(rest.join(" "));
+      return (await lead()).approve(rest.join(" "), answer);
+    case "allow":
+      if (flags.by !== undefined) throw new Problem("Only the owner can let an agent decide, so allow takes no --by.");
+      return (await lead()).allow(first, words, answer);
+    case "progress":
+      return (await import("./progress.mjs")).progress(first);
     case "go":
       if (rest.length)
         throw new Problem("go takes no text. To record what the owner said, use approve, or continue after a stop.");
