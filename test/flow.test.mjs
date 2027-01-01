@@ -1132,6 +1132,19 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.ok(fs.existsSync(join(other.cwd, "draft.txt")));
   });
 
+  test("a worker that was replaced and leads the run now keeps its folder", async (t) => {
+    const w = world(t);
+    const former = (await begin(w, [change("a")])).workers.a;
+    await w.lead.tl("retry a --fresh");
+    const { a } = await launchAll(former, await former.tl("take"));
+    await pass(a, { "a.txt": "a\n" });
+    assert.match(await former.tl("go"), /FINISHED/);
+    assert.deepEqual(
+      [former, a].map(({ cwd }) => fs.existsSync(cwd)),
+      [true, false],
+    );
+  });
+
   test("the agents of a landed change find what has landed when somebody writes to them again", async (t) => {
     const w = world(t);
     const site = w.secondRepository("site", { tracked: true });
