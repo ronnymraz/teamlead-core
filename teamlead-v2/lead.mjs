@@ -219,9 +219,11 @@ export async function go({ anyway } = {}) {
   const root = project();
   let run = current(root);
   const { id } = run;
-  if (run.phase === "stopped")
+  // Nothing can start or land any more once every change has landed or was dropped, so ending the run needs no OK.
+  const left = run.changes.some((change) => !["landed", "dropped"].includes(change.state));
+  if (left && run.phase === "stopped")
     fail(`The run is stopped. When the owner wants it to continue: ${text.tl('approve "their words"')}`);
-  if (run.phase === "draft") {
+  if (left && run.phase === "draft") {
     if (settings(root, run.land).approve !== "auto")
       fail(`The plan is waiting for the owner's OK. After they give it: ${text.tl('approve "their words"')}`);
     await update(root, id, (fresh) => {

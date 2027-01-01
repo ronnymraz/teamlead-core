@@ -113,3 +113,18 @@ test("a lead that lost its plan in a restart can show it again", async (t) => {
   assert.match((await ask(w, "lead-thread")).role, /Show the plan again .* status/);
   assert.ok((await w.lead.tl("status")).includes(table), "status shows what the owner has to approve");
 });
+
+test("a plan that the owner turned down, or a stopped run that they gave up, can be ended", async (t) => {
+  const w = world(t);
+  const active = join(w.root, ".teamlead/runs/active");
+  await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+  assert.match(await w.lead.tl(["drop", "a", "the owner said no"]), /Then: .* go$/);
+  assert.match(await w.lead.tl("go"), /FINISHED/);
+  assert.deepEqual(w.run().approvals, [], "nobody approved anything");
+  assert.equal(fs.existsSync(active), false, "the project is quiet again");
+  await begin(w, [change("b")]);
+  await w.lead.tl(["stop", "the owner wants something else"]);
+  await w.lead.tl(["drop", "b", "not needed"]);
+  assert.match(await w.lead.tl("go"), /FINISHED/);
+  assert.equal(fs.existsSync(active), false);
+});
