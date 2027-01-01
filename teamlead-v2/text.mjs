@@ -393,7 +393,7 @@ export const PLAN_FORM = `{
   ]
 }`;
 
-export const PLAN_HELP = `Optional per change: "risk": "high" or "normal" (otherwise judged from the text and the files), "build": "provider model effort" or "lead" when you build a small one yourself, "repo": "/path" for another repository. Optional for the run: "land": "ask", "pr", "push" or "local".`;
+export const PLAN_HELP = `Optional per change: "build": "provider model effort", the builder that suits this work best (otherwise the first one), or "lead" when you build a small one yourself, "risk": "high" or "normal" (otherwise judged from the text and the files), "repo": "/path" for another repository. Optional for the run: "land": "ask", "pr", "push" or "local".`;
 
 const cell = (text) => text.replaceAll("|", "/").replaceAll("\n", " ");
 const or = (names) => [...names].join(" or ");

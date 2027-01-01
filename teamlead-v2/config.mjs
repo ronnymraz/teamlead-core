@@ -6,9 +6,9 @@ import { destinationOf, tryGit, tryRun } from "./git.mjs";
 import { fail, quote, tlConfig } from "./store.mjs";
 
 export const SETTINGS = {
-  builder: "agents that build, in order of preference: provider model effort, comma separated",
-  reviewer: "agents that review, same form, or none when the project reviews the pull request itself",
-  judge: "agents that judge blocking findings, same form, or none to fix every finding",
+  builder: "agents that can build, the default first: provider model effort, comma separated",
+  reviewer: "agents that review, same form, best first, or none when the project reviews the pull request itself",
+  judge: "agents that judge blocking findings, same form, best first, or none to fix every finding",
   check: "command that must pass before review and before landing, or none",
   setup: "command that prepares a fresh checkout, or none",
   land: "pr (open and merge), ask (open, and leave merging to you or the project's rules), push (to the base branch) or local",

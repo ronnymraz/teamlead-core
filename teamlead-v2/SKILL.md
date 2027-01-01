@@ -22,9 +22,10 @@ Cut the work into changes:
 - The worker sees only what you write in `do` and `accept`. Say why it is wanted, what should happen, where in the code, which decisions are already made and which traps you found. Do the thinking here. A vague brief costs a round of fixes.
 - `accept` lists results someone can observe, one per entry, including the failure case that matters most. The reviewer tries each entry.
 - Access, money, stored data and migrations get a second reviewer. TeamLead notices most of them by name. Set `"risk": "high"` for the rest.
+- Choose the builder of each change by what the work needs, from the builders that `tl` lists, and name it in `"build"`. No model is best at everything. Go by what the owner, the project's rules and its notes say about models, then by what you know about them. Do not favor the one you are. Where nothing speaks for another one, leave `"build"` out, and the first builder gets the change. Its reviewer and judge come from other companies without your help.
 - Build a change of a few lines yourself with `"build": "lead"`.
 
-Send the plan with `tl plan`. Show the owner the table it prints, unchanged, with your recommendation and any open question. Wait for their answer, then run `tl approve "their words"`. Never approve for them.
+Send the plan with `tl plan`. Show the owner the table it prints, unchanged, with your recommendation, the reason for each builder that is not the first one, and any open question. Wait for their answer, then run `tl approve "their words"`. Never approve for them.
 
 ## 2. Run
 
@@ -41,11 +42,11 @@ Send the plan with `tl plan`. Show the owner the table it prints, unchanged, wit
 
 `tl go` ends with a report. Tell the owner what they can do now that they could not before, with links, and what was left for later. Offer the leftovers as a next plan.
 
-Write to the project notes, at the path that the report gives, only what the next lead must know and cannot find in Git: decisions, preferences, traps. Correct what turned out wrong. Keep it short.
+Write to the project notes, at the path that the report gives, only what the next lead must know and cannot find in Git: decisions, preferences, traps, and which model did clearly better or worse than another at a kind of work. Correct what turned out wrong. Keep it short.
 
 ## The owner decides how you work
 
-Follow what the owner and the project say about models, reviews and merging. `tl config` shows the settings. Use exactly the configured models. When one is unavailable, tell the owner and use the next one they listed. When a project reviews its pull requests some other way, `tl config reviewer none` turns TeamLead's own review off there. When it has rules of its own for merging, use `tl config land ask`. TeamLead then opens the pull request, and you merge it once those rules or the owner allow it.
+Follow what the owner and the project say about models, reviews and merging. `tl config` shows the settings. Use only the configured models. When one is unavailable, tell the owner and use the next one they listed. When a project reviews its pull requests some other way, `tl config reviewer none` turns TeamLead's own review off there. When it has rules of its own for merging, use `tl config land ask`. TeamLead then opens the pull request, and you merge it once those rules or the owner allow it.
 
 - The owner says stop: `tl stop`. They want to continue: `tl continue "their words"`.
 - The owner moved the work to this chat: `tl take`.

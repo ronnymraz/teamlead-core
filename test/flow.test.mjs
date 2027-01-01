@@ -376,6 +376,34 @@ describe("the way of one change", { concurrency: 6 }, () => {
     );
   });
 
+  test("the plan can give a change to another builder, and then its reviewer comes from another maker", async (t) => {
+    const w = world(t, {
+      settings: {
+        builder: "codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high fastMode=false",
+        reviewer: "claudeAgent claude-opus-5-6 high, codex gpt-6.3-astra high",
+      },
+    });
+    const builders = (await w.lead.tl("status"))
+      .match(/^Builders: (.+) \(choose one for each change\)$/m)[1]
+      .split(", ");
+    const { proposal, out, workers } = await begin(w, [change("a"), change("b", { build: builders[1] })]);
+    assert.match(proposal, /^\| a \|.*\| gpt-6\.3-astra high \| claude-opus-5-6 high \| now \|$/m);
+    assert.match(proposal, /^\| b \|.*\| claude-opus-5-6 high \| gpt-6\.3-astra high \| now \|$/m);
+    assert.deepEqual(
+      calls(out, "delegate_task").map(({ input }) => input.target),
+      [
+        { providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high" } },
+        { providerInstanceId: "claudeAgent", model: "claude-opus-5-6", options: { effort: "high", fastMode: false } },
+      ],
+    );
+    await pass(workers.a, { "a.txt": "a\n" });
+    await pass(workers.b, { "b.txt": "b\n" });
+    assert.match(
+      await w.lead.tl("go"),
+      /2 of 2 changes landed[\s\S]*Change b: .* Built by claude-opus-5-6, reviewed by gpt-6\.3-astra\./,
+    );
+  });
+
   test("the lead can build a small change itself", async (t) => {
     const w = world(t);
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });

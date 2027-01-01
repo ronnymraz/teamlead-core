@@ -132,7 +132,8 @@ export function overview() {
     `Checks: ${config.check ?? "none found"}${config.saved.check ? "" : " (detected)"}`,
     `Setup: ${config.setup ?? "none"}${config.saved.setup ? "" : " (detected)"}`,
     `Changes land on ${config.remote ? config.remote + "/" : "the local branch "}${config.base} (${config.land})`,
-    `Builds: ${agents("builder")}. Reviews: ${agents("reviewer")}. Judges: ${agents("judge")}.`,
+    `Builders: ${config.saved.builder ?? "not set"}${config.builder.length > 1 ? " (choose one for each change)" : ""}`,
+    `Reviews: ${agents("reviewer")}. Judges: ${agents("judge")}.`,
     ...config.hints.map((hint) => `Note: ${hint}`),
     `\nPlan with: ${text.tl("plan")} <<'JSON'\n${text.PLAN_FORM}\nJSON\n${text.PLAN_HELP}`,
   ].join("\n");
@@ -881,7 +882,7 @@ async function finish(root, id, out) {
     ...(out.notes.length ? [out.notes.join("\n")] : []),
     report(id),
     ...behind,
-    `If this run taught something the next lead must know, add it to ${notesOf(root)}${shorten}. Skip anything Git or this report already records.`,
+    `If this run taught something the next lead must know, for example which model suits which work here, add it to ${notesOf(root)}${shorten}. Skip anything Git or this report already records.`,
   ].join("\n\n");
 }
 

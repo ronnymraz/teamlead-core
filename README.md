@@ -7,7 +7,7 @@ This is an independent, unofficial project. It is not affiliated with, endorsed 
 ## How a run works
 
 1. Write `$teamlead-v2` and your request in a T3 Code chat. The agent in that chat is the lead.
-2. The lead shows a table of changes: what each one does, when it counts as done, which model builds it and which one reviews it. Nothing starts before your OK.
+2. The lead shows a table of changes: what each one does, when it counts as done, which model builds it and which one reviews it. It chooses the builder of each change by what the work needs, and you can name another one. Nothing starts before your OK.
 3. Each change gets its own agent and its own Git worktree. Independent changes run at the same time.
 4. When a change is complete, the project's checks run on it. Then one reviewer from another provider reads the final diff and tries it out. Only a reproduced defect that matters blocks a change.
 5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. What a fix leaves open is judged again. A clean review skips this step.
@@ -29,15 +29,15 @@ node install.mjs
 
 The installer adds the skill for Codex, Claude Code, Gemini and Grok, and a hook that gives agents their role back after a restart. It prints one request to paste into T3 Code, which registers the same check as a tool.
 
-Then choose your agents once for all projects. Each entry is a T3 provider, a model and an effort. List several to name fallbacks.
+Then choose your agents once for all projects. Each entry is a T3 provider, a model and an effort.
 
 ```sh
-git config --global teamlead.builder  "codex gpt-6.3-astra high"
-git config --global teamlead.reviewer "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high"
-git config --global teamlead.judge    "antigravity gemini-4-neon high, claudeAgent claude-opus-5-6 high"
+git config --global teamlead.builder  "codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high"
+git config --global teamlead.reviewer "claudeAgent claude-opus-5-6 high, codex gpt-6.3-astra high, antigravity gemini-4-neon high"
+git config --global teamlead.judge    "antigravity gemini-4-neon high, codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high"
 ```
 
-Builder, reviewer and judge should come from three different companies. With fewer providers TeamLead uses what there is and says so in the plan.
+The lead chooses a builder for each change from the first list, and the first entry is the default. Reviewers and judges are listed best first. TeamLead takes the first reviewer from another company than the builder, and the first judge from a third one. With fewer providers it uses what there is and says so in the plan.
 
 | Command | What it does |
 |---|---|
@@ -57,6 +57,7 @@ TeamLead works out how to install and check a project, where changes land and wh
 | `land` | `pr` opens and merges pull requests, `ask` opens them and leaves merging to you or the project's own rules, `push` pushes to the base branch, `local` merges into your local branch |
 | `base`, `remote` | the branch and the Git remote that changes land on |
 | `approve` | `plan` waits for your OK to each plan, `auto` does not |
+| `builder` | the agents that can build in this project, the default first |
 | `reviewer` | `none` turns TeamLead's review off, for projects that review pull requests some other way |
 | `parallel` | how many changes may be in progress at once (8) |
 | `slots` | how many checks may run at once on this computer (2) |

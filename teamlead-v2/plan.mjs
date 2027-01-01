@@ -132,10 +132,10 @@ export const turnsRisky = ({ risk, files }, touched) =>
 export function assign(change, settings) {
   if (!settings.builder.length || !settings.saved.reviewer || !settings.saved.judge)
     fail(`No agents are configured yet. Call orchestrator_capabilities once, choose models, and save them for all projects:
-  ${tl('config --global builder "codex gpt-6.3-astra high"')}
-  ${tl('config --global reviewer "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high"')}
-  ${tl('config --global judge "antigravity gemini-4-neon high, claudeAgent claude-opus-5-6 high"')}
-List several in order of preference. Builder, reviewer and judge work best from three different makers.`);
+  ${tl('config --global builder "codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high"')}
+  ${tl('config --global reviewer "claudeAgent claude-opus-5-6 high, codex gpt-6.3-astra high, antigravity gemini-4-neon high"')}
+  ${tl('config --global judge "antigravity gemini-4-neon high, codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high"')}
+You choose one of the builders for each change, and the first is the default. Reviewers and judges are listed best first. TeamLead takes them from other makers than the builder.`);
   if (change.build === "lead") change.builder = { provider: "lead", model: "the lead", family: host(), options: {} };
   else change.builder = change.build ? parseAgent(change.build) : settings.builder[0];
   change.reviewers = [];
