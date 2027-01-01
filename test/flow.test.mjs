@@ -216,7 +216,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(await worker.tl(["ask", worker.first[1], "Which colour?"]), /The lead has your question/);
     assert.match(await w.lead.tl("go"), /a: Which colour\?/);
     const [message] = calls(await w.lead.tl(["retry", "a", "Green."]), "t3_thread_send");
-    assert.deepEqual(calls(await w.lead.tl("go")), [], "the message is not repeated right away");
+    assert.deepEqual(calls(await w.lead.tl("go")), [message], "the same request id, so T3 delivers it once");
     await w.lead.send(message);
     assert.match(worker.brief, /DIRECTION FROM THE LEAD \(newest last\)\n- Green\./);
     await pass(worker, { "a.txt": "green\n" });

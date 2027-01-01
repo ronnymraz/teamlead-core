@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+import { approval, begin, calls, change, commit, pass, submit, TL, until, world } from "./world.mjs";
+
+const program = (name) => join(dirname(TL), name);
+/** Asks the MCP server for this thread's role, and for its instructions. */
+async function ask(w, thread, cwd = w.root) {
+  const server = spawn(process.execPath, [program("stock.mjs")], { cwd, env: { ...w.env, T3CODE_THREAD_ID: thread } });
+  server.stdin.end(
+    ["initialize", "tools/call"]
+      .map((method, id) => JSON.stringify({ jsonrpc: "2.0", id, method, params: { name: "teamlead_recover" } }))
+      .join("\n") + "\n",
+  );
+  const answers = [];
+  for await (const line of createInterface({ input: server.stdout })) answers.push(JSON.parse(line).result);
+  return { instructions: answers[0].instructions, role: answers[1].content[0].text };
+}
+
+test("a launch whose printed call was lost in a restart is offered again at the next go", async (t) => {
+  const w = world(t);
+  await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+  const [lost] = calls(await w.lead.tl(["approve", "ok"]), "delegate_task"); // T3 stops before the lead makes this call.
+  assert.match((await ask(w, "lead-thread")).role, /Run .* go now and follow it/);
+  const [again] = calls(await w.lead.tl("go"), "delegate_task");
+  assert.deepEqual(again, lost);
+  const worker = await w.lead.launch(again);
+  assert.deepEqual(calls(await w.lead.tl("go")), [], "not once its worker has started");
+  await w.lead.tl(["retry", "a", "Use two lines."]); // And the same for a message that was never sent.
+  const [message] = calls(await w.lead.tl("go"), "t3_thread_send");
+  assert.equal(message?.input.threadId, worker.thread);
+  await w.lead.send(message);
+  assert.deepEqual(calls(await w.lead.tl("go")), []);
+});

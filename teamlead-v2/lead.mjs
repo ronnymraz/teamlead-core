@@ -15,7 +15,6 @@ import { CACHE, fail, listRuns, loadRun, mainCheckout, now, openRuns, read, upda
 import * as text from "./text.mjs";
 import { thread } from "./worker.mjs";
 
-const SILENT = 3 * 60_000; // After this long without a sign of life, a launch or message is offered again.
 const QUIET = 30 * 60_000; // After this long the lead is told that nothing was heard from a worker.
 const MEMORY_LIMIT = 6144;
 
@@ -277,7 +276,7 @@ function say(run, out) {
   return parts.join("\n\n");
 }
 
-/** Starts planned changes whose turn it is, and repeats launches that nobody answered. */
+/** Starts planned changes whose turn it is, and repeats launches until their worker starts: a restart can lose the call. */
 async function launch(root, id, out, attempt) {
   const run = loadRun(root, id);
   const room = settings(root, run.land).parallel - run.changes.filter(inProgress).length;
@@ -309,10 +308,9 @@ async function launch(root, id, out, attempt) {
   }
   await update(root, id, (fresh) => {
     for (const change of fresh.changes.filter((entry) => entry.state === "launched" && !entry.thread)) {
-      if (since(change.offeredAt) < SILENT) continue;
       if (change.offeredAt)
         out.notes.push(
-          `${change.id} was launched ${age(change.offeredAt)} and no worker has started. If T3 shows none, make its call again. A second worker stops without doing anything.`,
+          `${change.id} was launched ${age(change.offeredAt)} and no worker has started. Its call is repeated, in case it was never made. T3 starts it only once.`,
         );
       change.offeredAt = now();
       if (change.build === "lead")
@@ -328,7 +326,7 @@ const deliver = (root, id, out) =>
     for (const change of run.changes.filter((entry) => entry.message && inProgress(entry))) {
       const { message } = change;
       if (message.at && change.seenAt > message.at) message.text = null; // It ran a command since, so it was told.
-      if (!message.text || since(message.at) < SILENT) continue;
+      if (!message.text) continue;
       message.at = now();
       if (change.thread === run.lead)
         out.notes.push(

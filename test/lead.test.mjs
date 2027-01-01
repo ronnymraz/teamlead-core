@@ -93,7 +93,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.deepEqual(ids(await w.lead.tl("go")), ["a.build.1"]);
   });
 
-  test("a launch is offered once, and again when no worker shows up", async (t) => {
+  test("a launch is offered until its worker shows up", async (t) => {
     const w = world(t);
     const { out } = await begin(w, [change("a")]).catch(() => assert.fail());
     const run = w.run();
@@ -101,8 +101,6 @@ describe("leading a run", { concurrency: 6 }, () => {
     edit(w, (fresh) =>
       Object.assign(fresh.changes[0], { state: "launched", thread: null, offeredAt: run.changes[0].offeredAt }),
     );
-    assert.deepEqual(ids(await w.lead.tl("go")), []);
-    edit(w, (fresh) => (fresh.changes[0].offeredAt = earlier(5)));
     const again = await w.lead.tl("go");
     assert.deepEqual(ids(again), ["a.build.1"], "the same request id, so T3 does not start a second one");
     assert.match(again, /no worker has started/);
