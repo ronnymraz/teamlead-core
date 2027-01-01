@@ -490,12 +490,16 @@ function mergeMethod(config) {
 async function settle({ root, id, repo, config, out }, landing, pull) {
   const commit = pull?.mergeCommit?.oid ?? landing.commit;
   const base = fetchBase(repo, config);
+  // What was merged decides. The landing may already list a newer batch that was still being checked.
+  const merged = pull?.state === "MERGED" ? pull.headRefOid : landing.commit;
+  if (pull) tryGit(repo, "fetch", "--quiet", "--no-tags", config.remote, merged); // Someone may have added to it.
   await update(root, id, (run) => {
     Object.assign(openLanding(run, repo), { state: "landed", status: null, landedAt: now(), landed: commit });
-    for (const member of landing.members) {
-      const change = get(run, member.id);
+    for (const change of run.changes) {
+      if (change.repo !== repo || change.state === "landed" || !change.head) continue;
+      if (!contains(repo, merged, change.head)) continue;
       // The owner may merge a version that is being changed again. Then the newer work lands later.
-      if (!["passed", "dropped"].includes(change.state) || change.head !== member.head) {
+      if (!["passed", "dropped"].includes(change.state)) {
         change.log.push([now(), "earlier version landed"]);
         continue;
       }

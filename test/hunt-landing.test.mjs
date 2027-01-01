@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import { approval, begin, calls, change, commit, jobs, launchAll, pass, submit, until, world } from "./world.mjs";
+
+const PR = "https://github.com/acme/app/pull/1";
+// The check waits while the file "hold" exists next to the project, so a test decides what happens during it.
+const HELD = { "check.sh": 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done\ntest ! -e broken\n' };
+const hold = (w) => fs.writeFileSync(join(w.dir, "hold"), "");
+const free = (w) => fs.rmSync(join(w.dir, "hold"), { force: true });
+const checking = (w) => until("a check runs", () => jobs(w).some((job) => job.status === "running"));
+const bare = (w) => join(w.env.FAKE_GITHUB, "acme/app.git");
+const mergeAsOwner = (w, url, head) =>
+  w.lead.exec("gh", ["pr", "merge", url, "--repo", "acme/app", "--merge", "--match-head-commit", head]);
+/** Ends a command that hangs, so a loop shows as a failure and not as a test that never ends. */
+const within = (ms, promise, what) =>
+  Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(what)), ms).unref())]);
+
+describe("hunt landing", { concurrency: 4 }, () => {
+  test("a change that was still being checked is not recorded as landed when the owner merges the older pull request", async (t) => {
+    const w = world(t, { github: true, files: HELD, settings: { land: "ask" } });
+    const { workers } = await begin(w, [change("a"), change("b")]);
+    await pass(workers.a, { "a.txt": "a\n" });
+    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    const { commit: head } = w.run().landings[0];
+    await pass(workers.b, { "b.txt": "b\n" });
+    hold(w);
+    const waiting = await w.agent("lead-thread", w.root, { TEAMLEAD_WAIT: "1" }).tl("go");
+    assert.match(waiting, /Checking a, b together/);
+    mergeAsOwner(w, PR, head);
+    free(w);
+    const out = await w.lead.tl("go");
+    w.git("fetch", "-q");
+    assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
+    assert.equal(w.change("a").state, "landed");
+    assert.equal(w.change("b").state, "passed", out);
+    assert.match(out, /Ready for the owner: .*pull\/2/);
+  });
+});
