@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { describe, test } from "node:test";
 import { locked } from "../teamlead-v2/store.mjs";
 import {
@@ -1040,12 +1040,14 @@ describe("the way of one change", { concurrency: 6 }, () => {
 
   test("a worktree stays when a repository that is recorded in it has work that is nowhere else", async (t) => {
     const w = world(t);
-    const library = w.secondRepository("library");
+    const [library, core] = ["library", "core"].map((name) => w.secondRepository(name));
     for (const [name, value] of [
       ["protocol.file.allow", "always"],
       ["status.showUntrackedFiles", "no"],
     ])
       w.gitIn(w.home, "config", "--global", name, value);
+    w.gitIn(library, "submodule", "--quiet", "add", core, "core");
+    w.gitIn(library, "commit", "-qm", "Use core");
     // The project uses a release that is on no branch of the library.
     const release = ["commit", "-q", "--allow-empty", "-m", "Release"];
     w.gitIn(library, "switch", "-q", "--detach");
@@ -1063,7 +1065,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     );
     const { a, b, c, d, e, f } = workers;
     const setUp = ({ cwd }) => {
-      w.gitIn(cwd, "submodule", "--quiet", "update", "--init");
+      w.gitIn(cwd, "submodule", "--quiet", "update", "--init", "--recursive");
       // T3 keeps what was there before a turn in the submodule itself.
       const turn = w.gitIn(join(cwd, "lib"), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "t3 checkpoint");
       w.gitIn(join(cwd, "lib"), "update-ref", "refs/t3/orchestration-v2/checkpoints/x/turn/1", turn);
@@ -1071,10 +1073,10 @@ describe("the way of one change", { concurrency: 6 }, () => {
     for (const worker of [a, b, c, f]) setUp(worker);
     w.gitIn(join(a.cwd, "lib"), "commit", "-q", "--allow-empty", "-m", "Not pushed");
     w.gitIn(join(a.cwd, "lib"), "tag", "v2");
-    w.gitIn(join(b.cwd, "lib"), "switch", "-qc", "mine");
-    w.gitIn(join(b.cwd, "lib"), "commit", "-q", "--allow-empty", "-m", "Not pushed");
+    w.gitIn(join(b.cwd, "lib/core"), "switch", "-qc", "mine");
+    w.gitIn(join(b.cwd, "lib/core"), "commit", "-q", "--allow-empty", "-m", "Not pushed");
     w.gitIn(b.cwd, "submodule", "--quiet", "deinit", "--force", "lib");
-    w.write({ "notes.txt": "not committed\n" }, join(c.cwd, "lib"));
+    w.write({ "notes.txt": "not committed\n" }, join(c.cwd, "lib/core"));
     w.write({ "notes.txt": "not committed\n" }, join(d.cwd, "lib")); // Git does not show this.
     w.gitIn(e.cwd, "init", "-q", "web"); // Git adds only its commit to the change.
     w.write({ "page.html": "only here\n" }, join(e.cwd, "web"));
@@ -1089,8 +1091,8 @@ describe("the way of one change", { concurrency: 6 }, () => {
       assert.ok(out.includes(`\n- ${name}: ${workers[name].cwd}, because ${why}`), out);
     assert.equal(w.gitIn(join(a.cwd, "lib"), "log", "-1", "--format=%s", "v2"), "Not pushed");
     setUp(b);
-    assert.equal(w.gitIn(join(b.cwd, "lib"), "log", "-1", "--format=%s", "mine"), "Not pushed");
-    for (const { cwd } of [c, d]) assert.ok(fs.existsSync(join(cwd, "lib/notes.txt")));
+    assert.equal(w.gitIn(join(b.cwd, "lib/core"), "log", "-1", "--format=%s", "mine"), "Not pushed");
+    for (const path of [join(c.cwd, "lib/core"), join(d.cwd, "lib")]) assert.ok(fs.existsSync(join(path, "notes.txt")));
     assert.ok(fs.existsSync(join(e.cwd, "web/page.html")));
     assert.equal(fs.existsSync(f.cwd), false);
   });
@@ -1166,24 +1168,30 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.equal(w.gitIn(site, "log", "-1", "--format=%s", "topic"), "Not for main");
   });
 
-  test("a worker that was put in a worktree beside the project leaves it and its branch alone", async (t) => {
+  test("a worker leaves the worktrees and branches of others alone, wherever it was put", async (t) => {
     const w = world(t);
     const site = w.secondRepository("site");
-    const trees = ["hotfix", "release"].map((name) => join(w.dir, name)); // From here ../site is the owner's checkout.
-    for (const tree of trees) w.git("worktree", "add", "-q", tree); // On a branch of the same name.
+    // T3 made these for the lead, for another chat of the owner and for the first worker. Only the last one is removed.
+    const [lead, chat, own] = ["t3/lead", "t3/chat", "app"].map((name) => join(w.dir, `${name}-0123456789abcdef`));
+    const trees = [own, join(w.dir, "hotfix"), join(chat, "compare"), lead, chat]; // From own ../site is the owner's.
+    for (const tree of trees.toReversed()) w.git("worktree", "add", "-q", tree); // On a branch of the same name.
+    w.lead = w.agent("lead-thread", lead);
     const start = w.git("rev-parse", "HEAD");
-    await w.lead.tl("plan", { goal: "Improve the site", changes: [change("a", { repo: site }), change("b")] });
-    for (const { tool, input } of calls(await w.lead.tl(["approve", "yes, go"]), "delegate_task")) {
-      const beside = w.agent("lead-thread", trees.pop());
-      const worker = await beside.launch({ tool, input: { ...input, isolation: undefined } });
-      await pass(worker, { "new.txt": "x\n" });
+    const plan = [change("a", { repo: site }), change("b"), change("c"), change("d")];
+    await w.lead.tl("plan", { goal: "Improve the site", changes: plan });
+    const launches = calls(await w.lead.tl(["approve", "yes, go"]), "delegate_task");
+    for (const [index, { tool, input }] of launches.entries()) {
+      const there = w.agent("lead-thread", trees[index]);
+      const worker = await there.launch({ tool, input: { ...input, isolation: undefined } });
+      await pass(worker, { [`${index}.txt`]: "x\n" });
     }
-    for (const id of ["a", "b"])
+    for (const { id } of plan)
       assert.equal(w.change(id).dir, join(w.env.TEAMLEAD_CACHE, "work", `${w.run().id}_${id}`));
     assert.match(await w.lead.tl("go"), /FINISHED/);
-    for (const name of ["hotfix", "release"]) {
-      assert.equal(w.gitIn(join(w.dir, name), "branch", "--show-current"), name);
-      assert.equal(w.git("rev-parse", name), start);
+    assert.equal(fs.existsSync(own), false);
+    for (const tree of trees.slice(1)) {
+      assert.equal(w.gitIn(tree, "branch", "--show-current"), basename(tree));
+      assert.equal(w.git("rev-parse", basename(tree)), start);
     }
     assert.equal(w.gitIn(site, "branch", "--show-current"), "main");
   });

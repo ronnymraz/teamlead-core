@@ -18,22 +18,21 @@ const taken = (run) => [run.leadDir, ...run.changes.map((change) => change.dir)]
 /**
  * The folder that T3 made for this agent, with the checkout in it where the agent was started and the original of that.
  * Null for the lead, and for an agent that sits in someone else's. T3 ends the folder's name with a hash. For a project
- * with several repositories it holds a checkout of each, placed like the originals.
+ * with several repositories the folder holds a checkout of each, placed like the originals.
  */
 function home(run) {
   const here = run.lead !== thisThread() && startedIn && tryGit(startedIn, "rev-parse", "--show-toplevel").out;
   const folder = here && here.match(/^.*-[0-9a-f]{16}(-\d+)?(?=\/|$)/)?.[0];
   const main = folder && mainCheckout(here);
-  const own = main && main !== here && main.endsWith(here.slice(folder.length)) && !taken(run).includes(here);
-  return own ? { folder, here, main } : null;
+  const own = main && main !== here && main.endsWith(here.slice(folder.length));
+  return own && !taken(run).some((dir) => within(folder, dir)) ? { folder, here, main } : null;
 }
 
 /** The checkout of a repository that T3 made for this agent, or null. */
 function given(run, repo) {
   const own = home(run);
   const dir = own && resolve(own.here, relative(own.main, repo));
-  const free = dir && within(own.folder, dir) && !taken(run).includes(dir);
-  return free && mainCheckout(dir) === repo ? dir : null;
+  return dir && within(own.folder, dir) && mainCheckout(dir) === repo ? dir : null;
 }
 
 /**
