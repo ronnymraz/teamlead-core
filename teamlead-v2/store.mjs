@@ -1,7 +1,7 @@
 // State on disk: one JSON file per run under <main checkout>/.teamlead/runs.
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { homedir, hostname, uptime } from "node:os";
+import { homedir, uptime } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { describe } from "./status.mjs";
 
@@ -51,7 +51,7 @@ export function alive(pid, since) {
 /** Runs fn while holding a lock directory. Waits for other holders and clears dead ones. */
 export async function locked(lock, fn, { wait = 30_000, busy } = {}) {
   fs.mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
-  const marker = [process.pid, Date.now(), hostname(), randomUUID()].join("@");
+  const marker = [process.pid, Date.now(), randomUUID()].join("@");
   const pending = fs.mkdtempSync(lock + "-");
   try {
     fs.writeFileSync(join(pending, marker), "");
@@ -78,8 +78,8 @@ export async function locked(lock, fn, { wait = 30_000, busy } = {}) {
 // A dead holder is cleared by removing its own marker, never a directory another process may have just taken.
 function take(pending, lock) {
   for (const holder of entries(lock)) {
-    const [pid, since, host] = holder.split("@");
-    if (host !== hostname() || alive(Number(pid), Number(since))) return false;
+    const [pid, since] = holder.split("@");
+    if (alive(Number(pid), Number(since))) return false;
     fs.rmSync(join(lock, holder), { force: true });
   }
   try {

@@ -46,3 +46,36 @@ test("a watch whose printed call was lost in a restart is still asked for while 
   assert.match(again, /The checks are running on/);
   assert.match(again, /watch_pull_request \{/, "nothing else wakes the lead");
 });
+
+test("a lock left by a killed go is cleared after the Mac got another network name", async (t) => {
+  const w = world(t, { files: { "check.sh": "test -e other.txt && sleep 30; exit 0\n" } });
+  const { workers } = await begin(w, [change("a")]);
+  await pass(workers.a, { "a.txt": "a\n" });
+  w.write({ "other.txt": "x\n" });
+  w.git("add", "-A");
+  w.git("commit", "-qm", "The owner's own commit"); // So landing has to check again.
+  w.write(
+    {
+      "office.mjs":
+        'import os from "node:os";\nimport { syncBuiltinESMExports } from "node:module";\nos.hostname = () => "mac.office.lan";\nsyncBuiltinESMExports();\n',
+    },
+    w.dir,
+  );
+  const go = spawn(process.execPath, ["--import", join(w.dir, "office.mjs"), TL, "go"], {
+    cwd: w.root,
+    env: { ...w.env, T3CODE_THREAD_ID: "lead-thread" },
+    stdio: "ignore",
+  });
+  const landing = join(w.env.TEAMLEAD_CACHE, "landing");
+  const ended = new Promise((done) => go.on("exit", done));
+  await until("landing holds its lock and checks", () => {
+    const names = fs.existsSync(landing) ? fs.readdirSync(landing) : [];
+    const lock = names.find((name) => name.endsWith(".lock"));
+    return lock && names.some((name) => fs.existsSync(join(landing, name, "other.txt"))) && fs.readdirSync(join(landing, lock)).length;
+  });
+  go.kill("SIGKILL"); // The agent's tool timed out, or the Mac restarted.
+  await ended;
+  const out = await w.lead.tl("go");
+  await w.lead.tl(["stop", "end the test"]); // Ends the check that sleeps.
+  assert.doesNotMatch(out, /Another landing is running/);
+});

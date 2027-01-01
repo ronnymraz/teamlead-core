@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { promisify } from "node:util";
@@ -45,7 +45,7 @@ describe("state on disk", { concurrency: 4 }, () => {
     const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"]);
     t.after(() => holder.kill());
     fs.mkdirSync(lock);
-    fs.writeFileSync(join(lock, [holder.pid, Date.now(), hostname(), "x"].join("@")), "");
+    fs.writeFileSync(join(lock, [holder.pid, Date.now(), "x"].join("@")), "");
     await assert.rejects(
       locked(lock, () => {}, { wait: 100 }),
       /Another TeamLead command holds/,
