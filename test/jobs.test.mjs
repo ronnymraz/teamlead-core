@@ -148,10 +148,11 @@ describe("checks and setup", { concurrency: 6 }, () => {
 
   test("a check that was corrected does not see what the one before it left", async (t) => {
     const w = world(t, { files: { ".gitignore": "made\n" }, settings: { check: "touch made" } });
-    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    const plan = () => w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    await plan();
     await until("the base branch is checked", () => jobs(w).some(passedCheck));
     w.git("config", "teamlead.check", "test ! -e made");
-    await w.lead.tl(["approve", "ok"]);
+    await plan(); // It shows the new check and has the base branch checked with it.
     await until("it is checked again", () => jobs(w).filter(({ status }) => status !== "running").length === 2);
     assert.ok(jobs(w).every(passedCheck), "it failed on a file from the other check");
   });

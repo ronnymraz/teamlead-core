@@ -1,4 +1,4 @@
-// Runs setup, checks, pushes and merges in a detached process. An agent's tool timeout can end the command that is
+// Runs setup, checks, hooks, pushes and merges in a detached process. An agent's tool timeout can end the command that is
 // waiting, never the job, and running the same command again picks the job up where it is.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -34,11 +34,14 @@ export function checkTree(dir, commit, settings, options) {
   return run({ kind: "check", key: checkKey(dir, settings, commit), dir, command, main, slots, minutes }, options);
 }
 
-/** What is already known about a tree in the landing checkout: passed, failed, running or null. */
-export function knownCheck(commit, settings) {
-  const job = load(checkKey(landingFolder(settings.repo), settings, commit));
+/** What is already known of a job: passed, failed, running or null. */
+function known(key) {
+  const job = load(key);
   return job?.status === "running" && !running(job) ? null : job;
 }
+
+/** What is already known about a tree in the landing checkout. */
+export const knownCheck = (commit, settings) => known(checkKey(landingFolder(settings.repo), settings, commit));
 
 /** How a checkout of a commit is prepared, or null. Every version of the files that decide it needs its own run. */
 function preparation(dir, settings, commit) {
@@ -105,15 +108,15 @@ const MANIFEST =
 
 /**
  * Starts or joins a job and waits for a while. The returned status is passed, failed or running.
- * That a check passed is used again unless `again` is set. Any failure runs again up to `retry` times, or else once it
- * was reported.
+ * That a check or a hook passed is used again unless `again` is set. Any failure runs again up to `retry` times, or else
+ * once it was reported.
  */
 async function run(job, { retry, again } = {}) {
   await locked(join(jobs, ".lock"), async () => {
     const seen = load(job.key);
     const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
     if (running(seen)) return;
-    if (seen?.status === "passed" && job.kind === "check" && !again) return;
+    if (seen?.status === "passed" && ["check", "hook"].includes(job.kind) && !again) return;
     if (seen?.status === "failed" && !repeat) return;
     if (job.kind !== "send") await stopJobs(job.dir); // That was asked for files or settings that are outdated now.
     start(job, seen);
@@ -136,48 +139,63 @@ async function follow(key) {
     if (job.status !== "running" || Date.now() >= deadline) return job;
     if (!announced && Date.now() - began > 2000) {
       console.log(
-        `${job.what ?? job.command}: ${progress(job)}. If this is cut off, run the same command again. The job keeps going.`,
+        `${named(job)}: ${progress(job)}. If this is cut off, run the same command again. The job keeps going.`,
       );
       announced = true;
     }
   }
 }
 
-/**
- * Runs a command that publishes something. Without a job nobody could tell what became of it after the command that
- * waits was cut off, and a hook can run a whole test suite before a push.
- */
-function send(what, dir, command, { repo: main, to, minutes }) {
-  const key = hash(["send", main, to, command].join("\0")).slice(0, 32);
-  return run({ kind: "send", key, what, dir, command, main, minutes });
-}
+const pushed = ({ remote }, commit, branch) => `${quote(remote)} ${quote(`${commit}:refs/heads/${branch}`)}`;
 
 /**
- * Pushes a commit to a branch of a remote. With `expected` only if the branch is still at that commit. Git calls that
- * force, and hooks that forbid force pushes look for the word in the command. So the hook gets a plain push that changes
- * nothing, and the real one follows without it.
+ * The pre-push hook of a project for a commit, started by a push that changes nothing. It can run a whole test suite, so
+ * it has its say before anything is on its way.
  */
-export function push(dir, commit, branch, settings, expected) {
-  const ref = `refs/heads/${branch}`;
-  const target = `${quote(settings.remote)} ${quote(`${commit}:${ref}`)}`;
-  const command = expected
-    ? `git push --quiet --dry-run ${target} && git push --quiet --no-verify ${quote(`--force-with-lease=${ref}:${expected}`)} ${target}`
-    : `git push --quiet ${target}`;
-  return send(`A push from ${settings.repo}`, dir, command, settings);
+function hook(commit, branch, settings) {
+  const { repo: main, to, minutes } = settings;
+  const dir = landingFolder(main);
+  const command = `git push --quiet --dry-run ${pushed(settings, commit, branch)}`;
+  const key = hash(["hook", dir, to, command].join("\0")).slice(0, 32);
+  return { kind: "hook", key, what: `The pre-push hook of ${main}`, dir, command, main, minutes };
+}
+export const knownHook = (...place) => known(hook(...place).key);
+export const runHook = (...place) => run(hook(...place));
+
+/**
+ * Runs a command that publishes something. Without a job nobody could tell what became of it after the command that
+ * waits was cut off.
+ */
+function send(what, command, { repo: main, to, minutes }) {
+  const key = hash(["send", main, to, command].join("\0")).slice(0, 32);
+  return run({ kind: "send", key, what, dir: main, command, main, minutes });
+}
+
+/** Pushes a commit that its hook let through to a branch. With `expected` only if the branch is still at that commit. */
+export function push(commit, branch, settings, expected) {
+  const lease = expected ? [quote(`--force-with-lease=refs/heads/${branch}:${expected}`)] : [];
+  const command = ["git push --quiet --no-verify", ...lease, pushed(settings, commit, branch)].join(" ");
+  return send(`A push from ${settings.repo}`, command, settings);
 }
 
 /** Lets GitHub merge a pull request that is still at this commit. */
 export function mergePull(url, commit, method, settings) {
   const command = `gh pr merge ${quote(url)} --match-head-commit ${commit} ${method}`;
-  return send(`The merge of ${url}`, settings.repo, command, settings);
+  return send(`The merge of ${url}`, command, settings);
 }
+
+/** What is being published from a repository now, if anything. */
+export const sent = (repo) => find((job) => job.kind === "send" && job.main === repo);
 
 /** What is still being published from a repository after this command has waited for it, or null. */
 export async function sending(repo) {
-  const job = find((entry) => entry.kind === "send" && entry.main === repo);
+  const job = sent(repo);
   const last = job && (await follow(job.key));
   return last?.status === "running" ? last : null;
 }
+
+/** What a job is called, also where its time is kept: the command of a hook is different for every commit. */
+const named = (job) => job.what ?? job.command;
 
 /** What a job that has not ended is doing. */
 export function progress({ started, slots, usual }) {
@@ -198,7 +216,7 @@ function stopped(key) {
 function start(job, seen) {
   const number = (seen?.number ?? 0) + 1;
   const log = join(jobs, `${job.key}.${number}.log`);
-  const usual = JSON.parse(read(join(jobs, "durations.json")) ?? "{}")[hash(job.command).slice(0, 16)];
+  const usual = JSON.parse(read(join(jobs, "durations.json")) ?? "{}")[hash(named(job)).slice(0, 16)];
   const next = {
     ...job,
     status: "running",
@@ -287,7 +305,7 @@ export async function runJob(key) {
     const durations = join(jobs, "durations.json");
     atomic(
       durations,
-      JSON.stringify({ ...JSON.parse(read(durations) ?? "{}"), [hash(job.command).slice(0, 16)]: seconds }),
+      JSON.stringify({ ...JSON.parse(read(durations) ?? "{}"), [hash(named(job)).slice(0, 16)]: seconds }),
     );
   });
   prune();

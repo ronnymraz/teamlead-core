@@ -373,7 +373,7 @@ export async function go({ anyway } = {}) {
   }
   if (!halted(loadRun(root, id))) await attempt(() => verify(root, id, out));
   if (leads(loadRun(root, id))) {
-    await launch(root, id, out, attempt);
+    await attempt(() => launch(root, id, out, attempt));
     await deliver(root, id, out);
   }
   run = loadRun(root, id);
@@ -854,7 +854,7 @@ async function finish(root, id, out) {
   });
   const run = loadRun(root, id);
   const behind = repos(run).flatMap((repo) => {
-    const { remote, base } = settings(repo, run);
+    const { remote, base } = run.places[repo];
     if (!remote || tryGit(repo, "branch", "--show-current").out !== base) return [];
     const count = Number(tryGit(repo, "rev-list", "--count", `HEAD..refs/remotes/${remote}/${base}`).out);
     return count
