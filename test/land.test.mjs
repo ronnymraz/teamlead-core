@@ -11,6 +11,7 @@ import {
   change,
   checking,
   commit,
+  continueLanding,
   direct,
   free,
   hand,
@@ -622,7 +623,8 @@ describe("landing", { concurrency: 6 }, () => {
       if (land === "push") w.gitIn(join(w.env.FAKE_GITHUB, "acme/app.git"), "update-ref", "refs/heads/main", before);
       else w.git("reset", "-q", "--hard", before);
       free(w);
-      assert.match(early ? await w.lead.tl("go") : await going, /FINISHED/);
+      const out = early ? await w.lead.tl("go") : await going;
+      assert.match(await continueLanding(w, "a", out), /FINISHED/);
       if (land === "push") w.git("fetch", "-q");
       const main = land === "push" ? "origin/main" : "main";
       assert.equal(w.landed("a.txt", main), "a");

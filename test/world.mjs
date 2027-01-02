@@ -583,6 +583,18 @@ export const checking = (w, dir) =>
     jobs(w).some((job) => job.status === "running" && job.started && (!dir || job.dir === dir)),
   );
 
+/** Follow go once if it asked us to wait for this change's local landing check. */
+export async function continueLanding(w, id, out) {
+  const checking = out.match(
+    /\nChecking (\S+) together with the current main \(.*\)\. Run node .* go again to continue\.$/,
+  );
+  if (!checking) return out;
+  assert.equal(checking[1], id, out);
+  assert.doesNotMatch(out, /NEEDS YOU|MAKE THESE CALLS/);
+  await until("the local check ends", () => jobs(w).every((job) => job.status !== "running"));
+  return w.lead.tl("go");
+}
+
 /** Waits for something that happens in the background. On a busy computer that can take a while. */
 export async function until(what, check) {
   for (const end = Date.now() + 120_000; Date.now() < end; await new Promise((done) => setTimeout(done, 100)))

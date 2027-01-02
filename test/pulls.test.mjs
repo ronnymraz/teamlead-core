@@ -10,6 +10,7 @@ import {
   change,
   checking,
   commit,
+  continueLanding,
   direct,
   free,
   HELD,
@@ -208,12 +209,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(waiting, /Checking a, b together/);
     w.mergePull(1, head);
     free(w);
-    let out = await w.lead.tl("go");
-    if (/Checking b together with the current main \(.*\)\. Run node .* go again to continue\.$/.test(out)) {
-      assert.doesNotMatch(out, /NEEDS YOU|MAKE THESE CALLS/);
-      await until("the local check ends", () => jobs(w).every((job) => job.status !== "running"));
-      out = await w.lead.tl("go");
-    }
+    const out = await continueLanding(w, "b", await w.lead.tl("go"));
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
     assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
