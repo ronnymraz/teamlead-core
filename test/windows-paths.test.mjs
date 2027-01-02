@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join, sep } from "node:path";
-import { test } from "node:test";
+import { test } from "./suite.mjs";
 import { ASIDE, mainCheckout, within } from "../teamlead-v2/store.mjs";
 import { approval, begin, block, calls, change, commit, hand, pass, submit, withFilesystem, world } from "./world.mjs";
 

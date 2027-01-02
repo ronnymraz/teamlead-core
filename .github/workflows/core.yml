@@ -12,18 +12,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Core (${{ matrix.os }})
-    runs-on: ${{ matrix.runner }}
+  macos:
+    name: Core (macOS)
+    runs-on: macos-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macOS
-            runner: macos-latest
-          - os: Windows
-            runner: windows-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -34,6 +26,36 @@ jobs:
           package-manager-cache: false
       - run: npm test
         env:
+          NODE_OPTIONS: --test-reporter=tap
+
+  windows:
+    name: Windows shard ${{ matrix.shard }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node .github/windows-tests.mjs ${{ matrix.shard }} ${{ strategy.job-total }}
+        env:
           # Keep nested test worktrees under a short path on Windows.
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+
+  windows-result:
+    name: Core (Windows)
+    needs: windows
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all Windows shards to pass
+        run: test "${{ needs.windows.result }}" = success

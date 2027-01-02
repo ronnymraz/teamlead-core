@@ -171,9 +171,11 @@ The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/t
 
 ## Development
 
-From the repository root, run `npm test` with Node.js 24 and Git 2.40 or later to match CI. On Windows use native Node.js, Git for Windows with its Unix tools and Windows PowerShell 5.1. The suite needs no dependency install, accounts or network access.
+Run `npm test` from the repository root for the full suite. Use Node.js 24 and Git 2.40 or later. On Windows use native Node.js, Git for Windows with its Unix tools and Windows PowerShell 5.1. The suite needs no dependency install, accounts or network access.
 
-[GitHub Actions](.github/workflows/core.yml) tests the proposed merge for every PR to `main`. Require both **Core (macOS)** and **Core (Windows)** before merging. The jobs run in parallel and both finish even if one fails. Look in the failed job's `npm test` step for details. Pushing a new commit cancels the previous run for that PR.
+[GitHub Actions](.github/workflows/core.yml) tests the proposed merge for every PR to `main` on macOS and Windows in parallel. Require both **Core (macOS)** and **Core (Windows)** to pass before merging. The Windows check passes only when all 16 shards pass. If a job fails, the others keep running. Pushing another commit cancels the previous run for that PR.
+
+For test output, open **Core (macOS)** or the failed **Windows shard** in Actions. To rerun **Windows shard 3** locally, use `node .github/windows-tests.mjs 3 16`. Each Windows runner executes one test at a time to limit the number of Git and PowerShell processes. New `test/*.test.mjs` files run whole on one shard by default.
 
 Tests use temporary homes, real Git repositories and stand-ins for T3 and GitHub. They cover installation, updates, rollback, removal, hooks and runs from planning through landing. Verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live PR separately.
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { delimiter, join, resolve } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { tail } from "../teamlead-v2/jobs.mjs";
 import { execFileSync, WINDOWS } from "./tools.mjs";
 import {
