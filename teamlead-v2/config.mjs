@@ -34,7 +34,7 @@ export function savedSettings(repo) {
  * Everything that applies to one repository. Where and how the changes of a run land stays as the owner approved it,
  * whatever is checked out or set since. In a new plan the plan's own way of landing comes before the settings.
  */
-export function settings(repo, { land, places } = {}) {
+export function settings(repo, { land, places, root, id } = {}) {
   if (!fs.existsSync(repo)) fail(`${repo} is not there any more. Put the repository back at that place first.`);
   const saved = savedSettings(repo);
   const number = (name, fallback) => {
@@ -46,6 +46,7 @@ export function settings(repo, { land, places } = {}) {
   const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
   return {
     repo,
+    run: id && { root, id },
     saved,
     ...landing,
     hints: [...found.hints, ...landing.hints],

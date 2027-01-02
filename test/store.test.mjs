@@ -1,23 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { promisify } from "node:util";
 import { listRuns, locked, mainCheckout } from "../teamlead-v2/store.mjs";
-import { begin, change, world } from "./world.mjs";
+import { begin, change, sandbox, world } from "./world.mjs";
 
 const store = new URL("../teamlead-v2/store.mjs", import.meta.url).href;
-const folder = (t) => {
-  const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "teamlead-store-")));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
 
 describe("state on disk", { concurrency: 4 }, () => {
   test("processes that share a lock never overlap, even when some are killed while holding it", async (t) => {
-    const dir = folder(t);
+    const { dir, env } = sandbox(t);
     const script = `
       import fs from "node:fs";
       import { locked } from ${JSON.stringify(store)};
@@ -32,7 +26,11 @@ describe("state on disk", { concurrency: 4 }, () => {
     const file = join(dir, "count");
     fs.writeFileSync(file, "0");
     const run = (...args) =>
-      promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, file, join(dir, "x/.lock"), ...args]);
+      promisify(execFile)(
+        process.execPath,
+        ["--input-type=module", "-e", script, file, join(dir, "x/.lock"), ...args],
+        { env },
+      );
     const workers = Array.from({ length: 8 }, () => run("25"));
     const victims = Array.from({ length: 4 }, () => run("1", "die").catch(() => {}));
     await Promise.all([...workers, ...victims]);
@@ -41,9 +39,9 @@ describe("state on disk", { concurrency: 4 }, () => {
   });
 
   test("a lock that someone holds makes others wait and then say who", async (t) => {
-    const lock = join(folder(t), ".lock");
-    const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"]);
-    t.after(() => holder.kill());
+    const { dir, env } = sandbox(t);
+    const lock = join(dir, ".lock");
+    const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { env });
     fs.mkdirSync(lock);
     fs.writeFileSync(join(lock, [holder.pid, Date.now(), "x"].join("@")), "");
     await assert.rejects(
@@ -72,7 +70,7 @@ describe("state on disk", { concurrency: 4 }, () => {
     assert.equal(w.git("status", "--porcelain"), "");
     assert.equal(fs.readFileSync(join(w.root, ".teamlead/runs/active"), "utf8").trim(), w.run().id);
     const x = world(t);
-    fs.symlinkSync(w.dir, join(x.root, ".teamlead"));
+    fs.symlinkSync(w.dir, join(x.root, ".teamlead"), "junction");
     await x.lead.refuses("plan", /is a symbolic link/, { goal: "x", changes: [change("a")] });
   });
 

@@ -17,6 +17,8 @@ Changes that touch sign-in, payments, migrations or stored data get a second rev
 
 After two rounds of fixes that did not close a finding, the change goes back to the lead, which chooses another approach or asks you.
 
+You can also start and follow a run from an MCP client outside T3 Code, such as Grok Bot. [GROK-BOT.md](GROK-BOT.md) has the setup and the instructions to give it. It passes your OK on, and it decides itself only on a plan for which you say so.
+
 ## Install
 
 You need macOS or Linux, Node.js 22 or later, Git 2.40 or later, T3 Code and, for pull requests, the [GitHub CLI](https://cli.github.com).

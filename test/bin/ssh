@@ -6,4 +6,4 @@ if [ "$1" = -G ]; then
 fi
 cd "$FAKE_GITHUB" || exit 1
 for last; do :; done
-exec sh -c "$last"
+exec sh -c "exec $last"

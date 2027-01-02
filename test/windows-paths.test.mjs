@@ -11,7 +11,7 @@ const quiet = { settings: { check: "none", setup: "none", reviewer: "none" } };
 function withFilesystem(w, script) {
   const file = join(w.dir, "filesystem.cjs");
   w.write({ "filesystem.cjs": 'const fs = require("node:fs");\n' + script }, w.dir);
-  return { NODE_OPTIONS: '--require="' + file.replaceAll("\\", "/") + '"' };
+  return { NODE_OPTIONS: `${w.env.NODE_OPTIONS} --require ${JSON.stringify(file)}` };
 }
 
 test("concurrent commands take an empty Windows lock, recover a dead owner and keep every plan", async (t) => {
@@ -304,6 +304,7 @@ test("an interrupted review resumes after Git created the detached cache checkou
   const call = calls(await a.tl("finish"), "delegate_task")[1];
   const dir = join(w.env.TEAMLEAD_CACHE, "work", w.run().id + "_a.risk");
   const file = join(w.root, ".teamlead/runs", w.run().id + ".json");
+  const options = w.env.NODE_OPTIONS;
   Object.assign(
     w.env,
     withFilesystem(
@@ -317,7 +318,7 @@ test("an interrupted review resumes after Git created the detached cache checkou
     ),
   );
   await assert.rejects(a.launch(call), /failed/);
-  delete w.env.NODE_OPTIONS;
+  w.env.NODE_OPTIONS = options;
   assert.ok(fs.existsSync(join(dir, ".git")));
   const risk = Object.values(a.children)[0];
   assert.match(await risk.tl(risk.first), /WHAT TO REVIEW/);

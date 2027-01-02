@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   approval,
   begin,
@@ -230,7 +231,7 @@ describe("landing", { concurrency: 6 }, () => {
       },
       w.dir,
     );
-    const go = spawn(process.execPath, ["--import", join(w.dir, "office.mjs"), TL, "go"], {
+    const go = spawn(process.execPath, ["--import", pathToFileURL(join(w.dir, "office.mjs")).href, TL, "go"], {
       cwd: w.root,
       env: { ...w.env, T3CODE_THREAD_ID: "lead-thread" },
       stdio: "ignore",
@@ -419,7 +420,7 @@ describe("landing", { concurrency: 6 }, () => {
     await pass(a, { "a.txt": "a\n" });
     assert.match(await w.lead.tl("go"), /LANDED {2}a/);
     w.gitIn(b.cwd, "submodule", "-q", "update", "--init");
-    execFileSync("sh", ["-c", leave], { cwd: b.cwd });
+    b.exec("sh", ["-c", leave]);
     await pass(b, { "b.txt": "b\n" });
     await w.lead.tl("go");
     assert.match(w.change("b").next, /checks pass on your branch but fail together with the current main/);
