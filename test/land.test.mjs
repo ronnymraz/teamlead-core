@@ -19,6 +19,7 @@ import {
   hold,
   hurried,
   jobs,
+  landedIds,
   landingWait,
   launchAll,
   pass,
@@ -726,7 +727,7 @@ while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done\nexit 1\n`;
         );
       // A slow check can separate the two landings. Deliver each message before continuing.
       for (let step = 0; ; step++) {
-        for (const [, names] of out.matchAll(/^LANDED  (.+)$/gm)) landed.push(...names.split(", "));
+        landed.push(...landedIds(out));
         for (const message of calls(out)) {
           assert.equal(message.tool, "t3_thread_send");
           conflicts.push(message.input.threadId);

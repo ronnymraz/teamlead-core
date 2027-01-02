@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, test } from "./suite.mjs";
 import { WINDOWS } from "./tools.mjs";
 import {
+  afterLandingJob,
   approval,
   begin,
   block,
@@ -18,6 +19,8 @@ import {
   hold,
   hurried,
   jobs,
+  landedIds,
+  landingWait,
   launchAll,
   pass,
   submit,
@@ -657,7 +660,35 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /NEEDS YOU\n- a .*, b .*, c .* need the owner's OK/);
     assert.equal(w.github().pulls[0].state, "OPEN");
     await pass(workers.b, { "b.txt": "b\n" }); // Work that is approved goes on meanwhile.
-    assert.match(await w.lead.tl(["approve", "yes, merge them yourself"]), /LANDED {2}a, b/);
+    const out = await w.lead.tl(["approve", "yes, merge them yourself"]);
+    assert.doesNotMatch(out, /NEEDS YOU/);
+    const url = "https://github.com/acme/app/pull/2";
+    assert.deepEqual(
+      calls(out).map((call) => call.tool),
+      ["link_pull_request", "delegate_task"],
+    );
+    assert.equal(calls(out, "link_pull_request")[0].input.url, url);
+    assert.deepEqual(ids(out), ["c.build.1"]);
+    const landed = landedIds(out);
+    const pending = landingWait(out);
+    if (pending) {
+      assert.equal(pending, `The merge of ${url} is under way`, out);
+      assert.deepEqual(landed, ["a"]);
+      await launchAll(w.lead, out);
+      const next = await afterLandingJob(w);
+      assert.doesNotMatch(next, /NEEDS YOU|MAKE THESE CALLS|go again to continue/);
+      landed.push(...landedIds(next));
+    }
+    assert.deepEqual(landed, ["a", "b"], out);
+    assert.deepEqual(
+      w.github().pulls.map((pull) => pull.state),
+      ["MERGED", "MERGED"],
+    );
+    w.git("fetch", "-q");
+    for (const id of landed) {
+      assert.equal(w.change(id).state, "landed");
+      assert.equal(w.landed(`${id}.txt`, "origin/main"), id);
+    }
     assert.deepEqual(w.run().places[w.root], { remote: "origin", base: "main", land: "pr", to: "acme/app" });
   });
 
