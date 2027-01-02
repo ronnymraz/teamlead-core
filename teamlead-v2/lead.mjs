@@ -759,9 +759,9 @@ export async function stop(why) {
   });
   if (!stopped)
     return `Nothing has started yet. The plan still waits for the owner's OK, and a new plan replaces it: ${text.tl("plan")}\nIt has a new code, so an OK from before this stop does not start it. To show it again: ${text.tl("status")}`;
-  for (const change of run.changes) await stopWork(change);
+  for (const change of stopped.changes) await stopWork(change);
   const late = [];
-  for (const repo of repos(run)) {
+  for (const repo of repos(stopped)) {
     await stopJobs(landingFolder(repo));
     if (await landingNow(root, run.id, repo)) late.push(repo);
   }
