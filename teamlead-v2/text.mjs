@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { agentName, delegateTarget } from "./config.mjs";
 import { short, tryGit } from "./git.mjs";
 import { judgeOf, nextReviewer } from "./plan.mjs";
-import { age } from "./status.mjs";
+import { age, planCode, unapproved } from "./status.mjs";
 import { quote, tl, tlConfig } from "./store.mjs";
 
 export { tl, tlConfig };
@@ -441,7 +441,7 @@ export function planTable(run, settingsOf) {
     return `${where}${prepare}Checks: ${check ? `\`${check}\`` : "none configured"}. Landing ${how}.`;
   });
   return [
-    `**${run.goal}**`,
+    `**${run.goal}**${unapproved(run).length ? ` (plan ${planCode(run)})` : ""}`,
     "",
     "| Change | What | Done when | Built by | Reviewed by | Starts |",
     "|---|---|---|---|---|---|",
