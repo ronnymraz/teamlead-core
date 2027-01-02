@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { ASIDE, mainCheckout, within } from "../teamlead-v2/store.mjs";
-import { begin, change, pass, world } from "./world.mjs";
+import { approval, begin, block, calls, change, commit, hand, pass, submit, world } from "./world.mjs";
 
 const quiet = { settings: { check: "none", setup: "none", reviewer: "none" } };
 
@@ -179,4 +179,170 @@ test("cleanup retries a busy checkout, checks again for edits and reports what s
   assert.match(out, /b: .*has files that were not committed/);
   assert.match(out, /c: .*busy/);
   assert.ok(fs.existsSync(c.cwd));
+});
+
+test("a linked cache parent works through start, finish and cleanup, but a linked checkout is refused", async (t) => {
+  const w = world(t, quiet);
+  const real = join(w.dir, "real cache");
+  fs.mkdirSync(real);
+  fs.symlinkSync(real, w.env.TEAMLEAD_CACHE, "junction");
+  await begin(w, [change("a", { build: "lead" })]);
+  const ref = w.run().id + "/a";
+  w.lead.brief = await w.lead.tl("start " + ref);
+  const dir = w.change("a").dir;
+  commit(w.lead, { "a.txt": "done" });
+  await w.lead.tl("start " + ref);
+  const moved = dir + ".moved";
+  w.git("worktree", "move", dir, moved);
+  fs.symlinkSync(moved, dir, "junction");
+  await w.lead.refuses("finish " + ref, /checkout/);
+  fs.unlinkSync(dir);
+  w.git("worktree", "move", moved, dir);
+  assert.match(await w.lead.tl("finish " + ref), /a is done/);
+  assert.doesNotMatch(await w.lead.tl("go"), /not removed/);
+  assert.ok(!fs.existsSync(dir));
+});
+
+test(
+  "a busy worktree whose contents Git removed is retried once the parent is writable",
+  { skip: sep === "\\" || process.getuid?.() === 0 },
+  async (t) => {
+    const w = world(t, quiet);
+    const {
+      workers: { a },
+    } = await begin(w, [change("a")]);
+    await pass(a, { "a.txt": "one" });
+    const env = withFilesystem(
+      w,
+      `
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (from === ${JSON.stringify(a.cwd)}) {
+        const parent = require("node:path").dirname(from);
+        fs.chmodSync(parent, 0o555);
+        setTimeout(() => fs.chmodSync(parent, 0o755), 50);
+        fs.renameSync = rename;
+      }
+      return rename(from, to);
+    };`,
+    );
+    const out = await w.agent(w.lead.thread, w.root, env).tl("go");
+    assert.doesNotMatch(out, /not removed/);
+    assert.ok(!fs.existsSync(a.cwd));
+  },
+);
+
+test("a new go completes cleanup interrupted between two tracked repositories", async (t) => {
+  const w = world(t, quiet);
+  const repo = w.secondRepository("site", { tracked: true });
+  w.configure(repo, quiet.settings);
+  const {
+    workers: { a },
+  } = await begin(w, [change("a", { repo })]);
+  await pass(a, { "a.txt": "one" });
+  const env = withFilesystem(
+    w,
+    `
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (from === ${JSON.stringify(a.dir)} && to.includes(".teamlead-old-")) process.exit(27);
+      return rename(from, to);
+    };`,
+  );
+  assert.equal((await w.agent(w.lead.thread, w.root, env).try("go")).ok, false);
+  assert.ok(!fs.existsSync(a.cwd));
+  assert.ok(fs.existsSync(a.dir));
+  assert.doesNotMatch(await w.lead.tl("go"), /not removed/);
+  assert.ok(!fs.existsSync(a.dir));
+});
+
+test("an interrupted review resumes after Git created the detached cache checkout", async (t) => {
+  const w = world(t);
+  const repo = w.secondRepository("site");
+  const {
+    workers: { a },
+  } = await begin(w, [change("a", { repo, risk: "high" })]);
+  commit(a, { "a.txt": "one" });
+  const call = calls(await a.tl("finish"), "delegate_task")[1];
+  const dir = join(w.env.TEAMLEAD_CACHE, "work", w.run().id + "_a.risk");
+  const file = join(w.root, ".teamlead/runs", w.run().id + ".json");
+  Object.assign(
+    w.env,
+    withFilesystem(
+      w,
+      `
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === ${JSON.stringify(file)} && fs.existsSync(${JSON.stringify(join(dir, ".git"))})) process.exit(27);
+      return rename(from, to);
+    };`,
+    ),
+  );
+  await assert.rejects(a.launch(call), /failed/);
+  delete w.env.NODE_OPTIONS;
+  assert.ok(fs.existsSync(join(dir, ".git")));
+  const risk = Object.values(a.children)[0];
+  assert.match(await risk.tl(risk.first), /WHAT TO REVIEW/);
+  assert.equal(w.gitIn(dir, "rev-parse", "HEAD"), w.change("a").head);
+});
+
+for (const cache of [true, false])
+  test(
+    cache
+      ? "a new Cursor review round can reuse its own cache checkout"
+      : "a reviewer can continue after T3 remakes its checkout",
+    async (t) => {
+      const settings = {
+        check: "none",
+        setup: "none",
+        judge: "none",
+        reviewer:
+          "claudeAgent claude-opus-5-6 high, " + (cache ? "cursor grok-4.7 high" : "antigravity gemini-4-neon high"),
+      };
+      const w = world(t, { settings });
+      const repo = cache ? w.secondRepository("site") : w.root;
+      if (cache) w.configure(repo, settings);
+      const {
+        workers: { a },
+      } = await begin(w, [change("a", { repo, risk: "high" })]);
+      commit(a, { "a.txt": "one" });
+      const [general, risk] = await hand(a);
+      await submit(general, block());
+      await submit(risk, approval());
+      await a.tl("finish");
+      const dir = w.change("a").reviewers[1].dir;
+      if (!cache) {
+        w.git("worktree", "remove", "--force", dir);
+        risk.wake();
+      }
+      const fix = commit(a, { "a.txt": "two" });
+      await hand(a);
+      assert.equal(w.gitIn(dir, "rev-parse", "HEAD"), fix);
+      assert.equal(w.gitIn(dir, "branch", "--show-current"), "");
+    },
+  );
+
+test("a detached cache checkout that the reviewer never reserved is left alone", async (t) => {
+  const w = world(t);
+  const repo = w.secondRepository("site");
+  const {
+    workers: { a },
+  } = await begin(w, [change("a", { repo, risk: "high" })]);
+  commit(a, { "a.txt": "one" });
+  const call = calls(await a.tl("finish"), "delegate_task")[1];
+  const dir = join(w.env.TEAMLEAD_CACHE, "work", w.run().id + "_a.risk");
+  w.gitIn(repo, "worktree", "add", "-q", "--detach", dir);
+  w.write({ notes: "keep" }, dir);
+  await assert.rejects(a.launch(call), /already in use/);
+  assert.equal(fs.readFileSync(join(dir, "notes"), "utf8"), "keep");
+});
+
+test("a run planned in a second repository uses the checkout where T3 started the worker", async (t) => {
+  const w = world(t, quiet);
+  const site = w.secondRepository("site", { tracked: true });
+  w.configure(site, quiet.settings);
+  await w.lead.tl(["-C", site, "plan"], { goal: "Work", changes: [change("a", { repo: w.root })] });
+  const [call] = calls(await w.lead.tl(["-C", site, "approve", "yes"]), "delegate_task");
+  const worker = await w.lead.launch(call);
+  assert.ok(worker.brief.includes("WHERE YOU WORK\n  " + worker.cwd + "\n"), worker.brief);
 });

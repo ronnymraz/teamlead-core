@@ -1,6 +1,6 @@
 // The steps of one change, run by its worker, its reviewers and its judge. Each command says what comes next.
 import { agentName, family, host, settings } from "./config.mjs";
-import { checkout, note, remember, requireCheckout, stand } from "./folders.mjs";
+import { checkout, note, remember, requireCheckout, reserveReview, stand } from "./folders.mjs";
 import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
 import { addReviewer, assign, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
@@ -357,16 +357,15 @@ export async function review(ref, slot) {
       fail('Another reviewer has this review. End your turn and reply "duplicate".');
     begin(change, reviewer);
     if (!reviewer.thread) reviewer.dir = null; // It belonged to one that ended.
-    if (slot === "risk") remember(run, change, true);
+    if (slot === "risk") reviewer.dir ??= reserveReview(run, change, reviewer);
     Object.assign(reviewer, { thread: me, startedAt: now() });
   });
   const { run, change } = again(found);
   const reviewer = pending(change);
-  const dir = await stand(run, change, reviewer);
+  const dir = await stand(change, reviewer);
   // Before setup, so that asking again finds it there.
   await edit(found, (fresh) => {
     Object.assign(pending(fresh), { dir, commit: change.head });
-    if (slot === "risk") note(fresh, { dir, scratch: true });
   });
   const job = slot === "risk" ? await prepare(dir, settings(change.repo, run)) : null;
   if (job?.status === "running") fail("Your checkout is still being prepared. Run the same command again.");

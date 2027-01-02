@@ -19,6 +19,15 @@ import {
 } from "./store.mjs";
 
 const WORK = join(CACHE, "work");
+// A parent may be a junction or symlink. Compare existing paths as Git sees them, but keep the
+// original spelling for job lookups and lstat the checkout itself before trusting it.
+function physical(dir) {
+  const path = nativePath(dir);
+  return fs.existsSync(path) ? fs.realpathSync.native(path) : path;
+}
+const sameFolder = (a, b) => samePath(physical(a), physical(b));
+const encloses = (folder, dir) => within(physical(folder), physical(dir));
+
 /**
  * Names the folder and the branch of one attempt at a change. Ids hold neither of the separators, so no two can be the
  * same.
@@ -34,7 +43,8 @@ function home(run, change) {
   // T3 names a thread after the request that launched it. Only Cursor does not tell its agents what theirs is.
   const launched = [`${run.id}.${change.id}.`, "cursor:"].some((part) => thisThread().includes(part));
   if (!launched || !startedIn) return null;
-  let folder = fs.realpathSync.native(startedIn);
+  const here = physical(startedIn);
+  let folder = here;
   // T3 uses either a hash suffix or t3-UUID. Inspect whole path components, including in multi-repository projects.
   while (!/(?:-[0-9a-f]{16}|^t3-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:-\d+)?$/i.test(basename(folder))) {
     if (dirname(folder) === folder) return null;
@@ -42,15 +52,15 @@ function home(run, change) {
   }
   if (within(folder, run.root) || within(folder, change.repo)) return null;
   for (const other of openRuns(run.root)) {
-    if (other.leadDir && within(folder, other.leadDir)) return null;
+    if (other.leadDir && encloses(folder, other.leadDir)) return null;
     for (const item of other.changes) {
       const taken = [item, ...item.reviewers, ...(item.folders ?? []).filter(({ thread }) => thread !== thisThread())];
-      if (taken.some(({ dir }) => dir && (within(folder, dir) || within(dir, folder)))) return null;
+      if (taken.some(({ dir }) => dir && (encloses(folder, dir) || encloses(dir, folder)))) return null;
     }
   }
-  return worktrees(run.root)
+  return worktrees(mainCheckout(here) ?? run.root)
     .slice(1)
-    .some(({ dir }) => within(folder, dir) && within(dir, startedIn))
+    .some(({ dir }) => encloses(folder, dir) && encloses(dir, here))
     ? folder
     : null;
 }
@@ -66,8 +76,8 @@ export function requireCheckout(repo, dir, known = worktrees(repo)) {
     !fs.lstatSync(pointer).isFile() ||
     !main ||
     !samePath(repo, main) ||
-    !samePath(dir, fs.realpathSync.native(dir)) ||
-    !known.slice(1).some((entry) => samePath(entry.dir, dir))
+    !fs.lstatSync(dir).isDirectory() ||
+    !known.slice(1).some((entry) => sameFolder(entry.dir, dir))
   )
     fail(`${dir} is not a worktree of ${repo}. Leave this checkout alone.`);
 }
@@ -76,7 +86,7 @@ export function requireCheckout(repo, dir, known = worktrees(repo)) {
 function given(run, change, folder = home(run, change)) {
   if (!folder) return null;
   const known = worktrees(change.repo);
-  const matches = known.slice(1).filter(({ dir }) => within(folder, dir));
+  const matches = known.slice(1).filter(({ dir }) => encloses(folder, dir));
   if (matches.length > 1) fail(`There is more than one checkout of ${change.repo} in ${folder}.`);
   if (!matches.length) return null;
   const [{ dir }] = matches;
@@ -87,7 +97,7 @@ function given(run, change, folder = home(run, change)) {
 /** Notes a folder that was made for a change, so that it is removed when that has landed. */
 export function note(change, entry) {
   change.folders ??= [];
-  if (!change.folders.some(({ dir }) => within(dir, entry.dir))) change.folders.push(entry);
+  if (!change.folders.some(({ dir }) => encloses(dir, entry.dir))) change.folders.push(entry);
 }
 
 /**
@@ -101,6 +111,7 @@ export function remember(run, change, scratch) {
   if (scratch && place && git(place, "status", "--porcelain", "--untracked-files=all")) return;
   const branch = place && tryGit(place, "branch", "--show-current").out;
   note(change, { dir, thread: thisThread(), branch, scratch });
+  return place;
 }
 
 /** Uses the checkout T3 made for this worker, or makes one. */
@@ -126,30 +137,42 @@ export function checkout(run, change) {
   return { dir, branch };
 }
 
-/**
- * Where a reviewer works: normally in the worker's checkout. The second reviewer works at the same time, in the one
- * that T3 made for it, if that is clean and nobody else's. Otherwise TeamLead makes one.
- */
-export async function stand(run, change, reviewer) {
-  if (reviewer.slot !== "risk") return change.dir;
-  const known = fs.existsSync(reviewer.dir ?? "") && reviewer.dir;
-  // What it has begun there stays, and so does a setup.
-  if (known) {
-    requireCheckout(change.repo, known);
-    if (git(known, "branch", "--show-current"))
-      fail(`The review checkout in ${known} is now on a branch. Leave it alone.`);
-    if (reviewer.commit === change.head && head(known) === change.head) return known;
-    await stopJobs(known);
-    requireCheckout(change.repo, known);
-    resetTo(known, "HEAD");
-    detach(change.repo, known, change.head);
-    return known;
-  }
-  const own = given(run, change);
+/** Reserve the reviewer's place under the state lock before Git starts. If interrupted, a retry
+ * can then tell its own detached checkout from another one that happens to be in the cache. */
+export function reserveReview(run, change, reviewer) {
+  const own = remember(run, change, true);
+  if (own) return own;
   const name = `${nameOf(run, change)}.risk${reviewer.tries > 1 ? reviewer.tries : ""}`; // One may still be running.
-  const clean = own && !git(own, "status", "--porcelain", "--untracked-files=all");
-  const dir = clean ? own : join(WORK, name);
-  if (!clean && fs.existsSync(dir)) fail(`The checkout in ${dir} is already in use. Leave it alone.`);
+  const dir = join(WORK, name);
+  // A new Cursor conversation may review the next version in the same scratch folder.
+  if (fs.existsSync(dir) && !change.folders?.some((entry) => entry.scratch && sameFolder(entry.dir, dir)))
+    fail(`The checkout in ${dir} is already in use. Leave it alone.`);
+  note(change, { dir, scratch: true });
+  return dir;
+}
+
+/** Only the second reviewer has a separate checkout. Preserve its work during the same review. */
+export async function stand(change, reviewer) {
+  if (reviewer.slot !== "risk") return change.dir;
+  const { dir } = reviewer;
+  if (fs.existsSync(dir)) {
+    requireCheckout(change.repo, dir);
+    const branch = git(dir, "branch", "--show-current");
+    if (branch) {
+      // T3 creates the checkout on its own branch, including when it wakes a reviewer after cleanup.
+      const own = change.folders?.some(
+        (entry) =>
+          entry.scratch && entry.thread === reviewer.thread && entry.branch === branch && encloses(entry.dir, dir),
+      );
+      if (!own || git(dir, "status", "--porcelain", "--untracked-files=all"))
+        fail(`The review checkout in ${dir} is in use. Leave it alone.`);
+    } else {
+      if (reviewer.commit === change.head && head(dir) === change.head) return dir;
+      await stopJobs(dir);
+      requireCheckout(change.repo, dir);
+      resetTo(dir, "HEAD");
+    }
+  }
   detach(change.repo, dir, change.head);
   return dir;
 }
@@ -167,7 +190,7 @@ function checkoutsIn(folder, dir = folder) {
     (entry) => entry.isDirectory() && ![".git", "node_modules"].includes(entry.name),
   );
   const found = below.flatMap(({ name }) => checkoutsIn(folder, join(dir, name)));
-  const elsewhere = fs.existsSync(join(dir, ".git")) && !within(folder, repositoryOf(dir));
+  const elsewhere = fs.existsSync(join(dir, ".git")) && !within(physical(folder), repositoryOf(dir));
   return elsewhere ? [...found, dir] : found;
 }
 
@@ -205,24 +228,26 @@ function catchUp({ repo, head }, branch) {
 const identity = (dir) => {
   const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
   if (!stat) return null;
-  if (!stat.isDirectory() || !samePath(dir, fs.realpathSync.native(dir)))
-    fail(`${dir} is no longer the original folder.`);
+  if (!stat.isDirectory()) fail(`${dir} is no longer the original folder.`);
   return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
 };
 
 // A folder name can outlive its checkout. Check Git's records and the pointer on disk before touching it.
-function checkOwner(run, change, { dir, thread, branch, scratch }, found) {
+function checkOwner(run, change, { dir, thread, branch, scratch }, found, target) {
   const repos = new Set([thread ? run.root : change.repo]);
-  if (branch) repos.add(change.repo);
-  const target = scratch ? change.reviewers.find(({ slot }) => slot === "risk")?.dir : change.dir;
+  const belongs = target && encloses(dir, target);
+  const here = belongs && fs.existsSync(target);
+  if (here || (branch != null && !belongs)) repos.add(change.repo);
   for (const repo of repos) {
     const known = worktrees(repo);
-    const expected = samePath(repo, change.repo) && target && within(dir, target) ? target : null;
+    const expected = samePath(repo, change.repo) && here ? target : null;
     const places = expected ? [expected] : thread ? found : [dir];
-    const original = known.slice(1).find((tree) => places.some((path) => samePath(tree.dir, path)));
+    const original = known.slice(1).find((tree) => places.some((path) => sameFolder(tree.dir, path)));
+    // A previous go may already have removed the project checkout. Only the recorded target remains.
+    if (!original && !expected && here && found.length === 1 && sameFolder(found[0], target)) continue;
     if (!original) fail(`The checkout of ${repo} is no longer there.`);
     requireCheckout(repo, original.dir, known);
-    const allowed = scratch ? [] : [branch, change.branch].filter(Boolean).map((name) => "refs/heads/" + name);
+    const allowed = [branch, !scratch && change.branch].filter(Boolean).map((name) => "refs/heads/" + name);
     if (expected && original.branch && !allowed.includes(original.branch))
       fail(`The checkout in ${expected} is now on a different branch.`);
   }
@@ -231,7 +256,8 @@ function checkOwner(run, change, { dir, thread, branch, scratch }, found) {
 /** An agent can still hold a directory open as its turn ends. Never carry a decision to delete across a wait. */
 async function clear(run, change, entry) {
   const { dir: folder, branch, scratch, thread } = entry;
-  const leads = ({ lead, leadDir }) => lead === thread || (leadDir && within(folder, leadDir));
+  const target = scratch ? change.reviewers.find(({ slot }) => slot === "risk")?.dir : change.dir;
+  const leads = ({ lead, leadDir }) => lead === thread || (leadDir && encloses(folder, leadDir));
   let original, seen;
   const waits = [100, 300, 700, 1200];
   for (;;) {
@@ -242,10 +268,23 @@ async function clear(run, change, entry) {
       original ??= current;
       if (current !== original) return "it is no longer the original folder";
       const found = checkoutsIn(folder);
-      if (!found.length) return "it no longer contains the expected checkout";
       if (!seen) {
-        checkOwner(run, change, entry, found);
+        if (!found.length) {
+          // Git may have removed everything but the directory before an earlier go was interrupted.
+          if (entries(folder).length) return "it no longer contains the expected checkout";
+          fs.rmdirSync(folder);
+          return null;
+        }
+        checkOwner(run, change, entry, found, target);
         seen = new Map(found.map((dir) => [dir, identity(dir)]));
+      }
+      // A failed rename falls back to Git, which can remove the files and registration but leave
+      // a busy directory. Only rmdir the same, empty directory. New files must stay.
+      for (const [dir, before] of seen) {
+        if (found.includes(dir)) continue;
+        if (identity(dir) !== before || entries(dir).length) return "it is no longer the original checkout";
+        fs.rmdirSync(dir);
+        seen.delete(dir);
       }
       if (found.length !== seen.size || found.some((dir) => seen.get(dir) !== identity(dir)))
         return "it is no longer the original checkout";
@@ -255,6 +294,12 @@ async function clear(run, change, entry) {
         if (seen.get(dir) !== identity(dir)) return "it is no longer the original checkout";
         const why = kept(dir, scratch);
         if (why) return `${relative(folder, dir) || "it"} ${why}`;
+      }
+      // Keep the recorded checkout (or its outermost parent) until last. An interrupted go can
+      // recognize it when its siblings are gone. Nested checkouts still go before their parents.
+      if (target && found.length > 1) {
+        const last = found.findLastIndex((dir) => encloses(dir, target));
+        if (last >= 0) found.push(...found.splice(last, 1));
       }
       for (const dir of found) {
         discard(repositoryOf(dir), dir, aside(folder));

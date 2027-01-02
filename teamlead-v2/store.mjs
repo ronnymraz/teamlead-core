@@ -198,13 +198,16 @@ const MAX_BYTES = 900_000; // The dashboard reads at most 1 MiB per file.
 
 export const runsFolder = (root) => join(root, ".teamlead", "runs");
 
-/** Only one command at a time changes the runs of a project. */
-function exclusively(root, fn) {
+/** Locks under the runs folder must stay inside the project. */
+export function projectLock(root, name, fn, options) {
   for (const part of [".teamlead", ".teamlead/runs"])
     if (fs.lstatSync(join(root, part), { throwIfNoEntry: false })?.isSymbolicLink())
       fail(`${join(root, part)} is a symbolic link. TeamLead only writes inside the project.`);
-  return locked(join(runsFolder(root), ".lock"), fn);
+  return locked(join(runsFolder(root), name), fn, options);
 }
+
+/** Only one command at a time changes the runs of a project. */
+const exclusively = (root, fn) => projectLock(root, ".lock", fn);
 
 const RUN_FILE = /^(?!index\.json$)[a-z0-9][a-z0-9-]{0,60}\.json$/;
 const row = ({ id, goal, lead, phase, label, createdAt, updatedAt }) => ({
