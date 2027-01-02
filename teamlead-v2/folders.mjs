@@ -187,14 +187,14 @@ const adminOf = (dir) => fs.realpathSync.native(nativePath(git(dir, "rev-parse",
  * A repository that is in the folder as a whole, such as test data or a package, is a file that Git ignores.
  */
 function checkoutsIn(folder, dir = folder, modules) {
+  const below = entries(dir, { withFileTypes: true }).filter(
+    (entry) => entry.isDirectory() && ![".git", "node_modules"].includes(entry.name),
+  );
   const repo = fs.lstatSync(join(dir, ".git"), { throwIfNoEntry: false }) && repositoryOf(dir);
   const admin = repo && adminOf(dir);
   // An initialized submodule belongs to its enclosing checkout. A linked worktree of that same
   // repository has its own admin directory, so it still needs a separate check and removal.
   const submodule = repo && modules && within(modules, repo) && samePath(repo, admin);
-  const below = entries(dir, { withFileTypes: true }).filter(
-    (entry) => entry.isDirectory() && ![".git", "node_modules"].includes(entry.name),
-  );
   const nested = admin ? join(admin, "modules") : modules;
   const found = below.flatMap(({ name }) => checkoutsIn(folder, join(dir, name), nested));
   return repo && !submodule && !within(physical(folder), repo) ? [...found, dir] : found;
