@@ -474,13 +474,13 @@ test("a busy worktree stays intact and a retry never removes a different branch 
         tried.add(from);
         if (from === b) fs.writeFileSync(from + "/notes", "keep");
         if (from === c) require("node:child_process").execFileSync("git", ["switch", "-qc", "mine"], {cwd:from,windowsHide:true});
-        throw Object.assign(Error("busy"), { code: "EBUSY" });
+        throw Object.assign(Error("EBUSY: resource busy or locked, rename"), { code: "EBUSY", syscall: "rename" });
       }
       return rename(from, to);
     };`,
   );
   const out = await w.agent(w.lead.thread, w.root, env).tl("go");
-  assert.match(out, /a: .*busy/);
+  assert.match(out, /a: .*because it could not be moved \(EBUSY: resource busy or locked, rename/);
   assert.equal(w.gitIn(a.cwd, "rev-parse", "HEAD"), w.change("a").head);
   assert.match(out, /b: .*not committed/);
   assert.equal(fs.readFileSync(join(b.cwd, "notes"), "utf8"), "keep");

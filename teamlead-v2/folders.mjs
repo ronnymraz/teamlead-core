@@ -332,9 +332,10 @@ export async function vacate(run, change) {
   const folders = change.folders ?? [];
   const stays = [];
   for (const entry of folders) {
-    const why = await clear(run, change, entry).catch(
-      ({ message }) => `it cannot be read completely (${message.replaceAll("\n", " ")})`,
-    );
+    const why = await clear(run, change, entry).catch(({ syscall, message }) => {
+      const reason = syscall === "rename" ? "it could not be moved" : "it cannot be read completely";
+      return `${reason} (${message.replaceAll("\n", " ")})`;
+    });
     if (why) stays.push(`${entry.dir}, because ${why}`);
   }
   sweep(folders.map(({ dir }) => dirname(dir)));

@@ -1225,19 +1225,48 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
     // A shell that is in the folder before and after the landing.
-    const script = 'read go; "$0" "$1" finish "$2"; "$0" "$1" recover; "$0" "$1" -C "$3" status';
+    const script = 'echo ready; read go; "$0" "$1" finish "$2"; "$0" "$1" recover; "$0" "$1" -C "$3" status';
     const words = [process.execPath, TL, `${w.run().id}/a`, w.root];
     const session = w.start(shell(), ["-c", script, ...words], { cwd: a.cwd, env: a.shell });
+    await once(session.stdout, "data");
     let said = "";
     for (const stream of [session.stdout, session.stderr]) stream.on("data", (part) => (said += part));
     await w.lead.tl("go");
     session.stdin.end("go\n");
     await once(session, "close");
-    assert.match(said, /^(This folder was removed, .* end your turn\.\n){2}Improve the app /);
+    if (WINDOWS) {
+      // Git Bash holds its current directory open. The checkout must remain usable.
+      assert.match(
+        said,
+        /^a is done\. .*\r?\nNo TeamLead role in this thread\. Continue normally\.\r?\nImprove the app /,
+      );
+      const { stays, head } = w.change("a");
+      assert.equal(stays.length, 1);
+      assert.ok(stays[0].startsWith(a.cwd + ", because it could not be moved (EBUSY:"), stays[0]);
+      assert.match(stays[0], /, rename /);
+      assert.equal(w.gitIn(a.cwd, "rev-parse", "HEAD"), head);
+      assert.equal(fs.readFileSync(join(a.cwd, "a.txt"), "utf8"), "a\n");
+    } else assert.match(said, /^(This folder was removed, .* end your turn\.\n){2}Improve the app /);
     assert.doesNotMatch(said, /at .*\.mjs/);
     // A worker that reads a log of TeamLead is in no folder that was removed.
     fs.mkdirSync(join(w.env.TEAMLEAD_CACHE, "jobs"), { recursive: true });
     await w.agent(b.thread, join(w.env.TEAMLEAD_CACHE, "jobs")).refuses("finish", /^This is not a Git repository/);
+    if (WINDOWS) {
+      // Close the second shell before landing. Only its checkout should be removed.
+      w.write({ notes: "keep" }, a.cwd);
+      await pass(b, { "b.txt": "b\n" });
+      const other = w.start(shell(), ["-c", "echo ready; read go"], { cwd: b.cwd, env: b.shell });
+      await once(other.stdout, "data");
+      other.stdin.end("go\n");
+      await once(other, "close");
+      const out = await w.lead.tl("go");
+      assert.match(out, /FINISHED/);
+      assert.ok(out.includes(w.change("a").stays[0]), out);
+      assert.equal(fs.readFileSync(join(a.cwd, "notes"), "utf8"), "keep");
+      assert.deepEqual(w.change("b").stays, []);
+      assert.equal(fs.existsSync(b.cwd), false);
+      assert.equal(w.landed("b.txt"), "b");
+    }
   });
 
   test("risky files count in every version, unless the plan named them and called them harmless", async (t) => {
