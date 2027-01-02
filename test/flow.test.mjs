@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { locked } from "../teamlead-v2/store.mjs";
 import { shell, WINDOWS } from "./tools.mjs";
 import {

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { calls, change, commit, launchAll, pass, world } from "./world.mjs";
 
 const builds = (out) => calls(out, "delegate_task").map((call) => call.input.clientRequestId.split(".")[1]);

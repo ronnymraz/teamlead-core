@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join, resolve } from "node:path";
-import { after, describe, test } from "node:test";
+import { after } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { detect, family, parseAgents, settings } from "../teamlead-v2/config.mjs";
 import { destinationOf } from "../teamlead-v2/git.mjs";
 import { riskyPaths } from "../teamlead-v2/plan.mjs";
