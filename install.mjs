@@ -2,26 +2,34 @@
 // Installs TeamLead for every project of this user: node install.mjs [status|rollback|remove]
 // Only files that TeamLead wrote are ever replaced or deleted. One that was edited by hand stops the command first.
 import fs from "node:fs";
-import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import {
+  broken,
+  claude,
+  edited,
+  EVENTS,
+  home,
+  hookCommand,
+  hooksIn,
+  installed,
+  layout,
+  node,
+  owned,
+  parse,
+  providers,
+  recordFile,
+  recoveryTool,
+  root,
+  samePlaces,
+  settingsFile,
+} from "./teamlead-v2/installation.mjs";
 import { guard } from "./teamlead-v2/recover.mjs";
-import { atomic, commandIn, hash, powershell, quote, read, samePath } from "./teamlead-v2/store.mjs";
+import { atomic, commandIn, fail, hash, Problem, read, UNCHECKED } from "./teamlead-v2/store.mjs";
 
 const source = join(dirname(fileURLToPath(import.meta.url)), "teamlead-v2");
-const home = homedir();
-const codex = resolve(process.env.CODEX_HOME || join(home, ".codex"));
-const claude = resolve(process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"));
-const root = join(home, ".agents/skills/teamlead-v2");
-const recordFile = join(home, ".agents/teamlead-v2-install.json");
 const previousFile = join(home, ".agents/teamlead-v2-previous.json");
-const windows = process.platform === "win32";
-
-class Problem extends Error {}
-const fail = (message) => {
-  throw new Problem(message);
-};
 
 /** Every file of this release with its text. */
 function release() {
@@ -62,57 +70,6 @@ function apply(wanted, record) {
   };
 }
 
-const EVENTS = ["SessionStart", "UserPromptSubmit"];
-const providers = [
-  [join(codex, "hooks.json"), "codex"],
-  [join(claude, "settings.json"), "claude"],
-];
-
-// Claude uses Git Bash. Codex runs the command in PowerShell on a native Windows session.
-function hookCommand(program, provider) {
-  const script = join(root, "hook.mjs");
-  if (windows && provider === "codex") return `& ${powershell(program)} ${powershell(script)} codex`;
-  const word = (path) => quote(windows ? path.replaceAll("\\", "/") : path);
-  return `${word(program)} ${word(script)} ${provider}`;
-}
-
-// Only a complete command of our form belongs to us. The Node path may have changed since installation.
-function hookNode(command, provider) {
-  if (typeof command !== "string") return null;
-  const ps = windows && provider === "codex";
-  const match = ps ? command.match(/^& '((?:[^']|'')+)' /) : command.match(/^'((?:[^']|'\\'')+)' /);
-  const program = match?.[1].replaceAll(ps ? "''" : "'\\''", "'");
-  if (!program || !isAbsolute(program) || hookCommand(program, provider) !== command) return null;
-  return /^node(?:\.exe)?$/i.test(basename(program)) || samePath(program, process.execPath) ? program : null;
-}
-const owned = (path) => {
-  const [, provider] = providers.find(([file]) => file === path);
-  return (hook) => hook?.type === "command" && hookNode(hook.command, provider) !== null;
-};
-
-/** Where a provider's settings are. Owners link that file to their dotfiles, and the link has to stay. */
-function settingsFile(path) {
-  if (!fs.lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return path;
-  return fs.existsSync(path)
-    ? fs.realpathSync(path)
-    : fail(`${path} is a link that leads nowhere. Repair or remove it first.`);
-}
-
-function parse(path, text) {
-  try {
-    return JSON.parse(text?.trim() || "{}");
-  } catch (error) {
-    return fail(`${path} is not valid JSON. Correct it first. ${error.message}`);
-  }
-}
-
-/** TeamLead's hook commands as they are in a provider's settings, by event. */
-function hooksIn(path) {
-  const { hooks } = parse(path, read(settingsFile(path)));
-  const found = (event) => [hooks?.[event] ?? []].flat().flatMap((item) => item?.hooks ?? []);
-  return Object.fromEntries(EVENTS.map((event) => [event, found(event).find(owned(path))?.command]));
-}
-
 /**
  * Puts hook commands where TeamLead's are now, or else after the others. An event without a command loses its hook.
  * Everything else in the file stays as it is.
@@ -150,58 +107,12 @@ function hooks(path, commands) {
   };
 }
 
-/**
- * How to start this Node from now on. Homebrew deletes a version when it installs the next one, and keeps a link to the
- * newest in a folder on the PATH. A folder that is itself a link can belong to a single shell.
- */
-function findNode() {
-  const real = (path) => {
-    try {
-      return fs.realpathSync.native(path);
-    } catch {
-      return null; // A PATH entry can be missing or inaccessible.
-    }
-  };
-  const executable = real(process.execPath);
-  for (let dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (windows) dir = dir.replace(/^"|"$/g, "");
-    if (!isAbsolute(dir)) continue;
-    const folder = real(dir);
-    if (!folder || !samePath(folder, dir)) continue;
-    const path = join(dir, windows ? "node.exe" : "node");
-    const target = real(path);
-    if (executable && target && samePath(target, executable)) return path;
-  }
-  return process.execPath;
-}
-const node = findNode();
-
 /** The hook commands of this release for one provider. */
 const current = (provider) => Object.fromEntries(EVENTS.map((event) => [event, hookCommand(node, provider)]));
-/** The settings files in which a hook is missing or starts a Node that was removed. */
-const broken = () =>
-  providers
-    .filter(([path, name]) =>
-      Object.values(hooksIn(path)).some((command) => {
-        const program = hookNode(command, name);
-        return !program || !fs.statSync(program, { throwIfNoEntry: false })?.isFile();
-      }),
-    )
-    .map(([path]) => path);
-
 /** T3 starts the recovery tool itself, and only a chat can tell it how. */
-const registration = () => {
-  const server = { command: node, args: [join(root, "stock.mjs")], enabled: true, eager: true };
-  return `Paste this into a T3 Code chat with full access:
-   Call t3_mcp_servers_read. Then register my TeamLead recovery tool with t3_mcp_server_update and ${JSON.stringify({ name: "teamlead", server })}. Leave an identical entry alone, and replace one that starts the same file with another command. If the name is used for something else, stop and tell me.`;
-};
-
-const layout = [home, codex, claude];
-/** What was installed went into certain folders, and only there can it be replaced or removed. */
-function samePlaces(record) {
-  if (record && JSON.stringify(record.layout) !== JSON.stringify(layout))
-    fail("The provider folders are not where they were at the last install. Restore CODEX_HOME and CLAUDE_CONFIG_DIR.");
-}
+const registration = () =>
+  `Paste this into a T3 Code chat with full access:
+   Call t3_mcp_servers_read. Then register my TeamLead recovery tool with t3_mcp_server_update and ${JSON.stringify(recoveryTool())}. Leave an identical entry alone, and replace one that starts the same file with another command. If the name is used for something else, stop and tell me.`;
 
 function install(record) {
   const wanted = release();
@@ -218,6 +129,7 @@ function install(record) {
     atomic(previousFile, JSON.stringify({ record, texts, hooks: commands }) + "\n");
   }
   for (const step of steps) step();
+  if (!record) atomic(UNCHECKED, "The first TeamLead session checks this machine and removes this file.\n");
   atomic(recordFile, JSON.stringify({ layout, files }, null, 2) + "\n");
   if (record) {
     const done = same
@@ -231,7 +143,7 @@ function install(record) {
 
 Two things are left to do once:
 1. ${registration()}
-2. Choose your agents. The README shows how.
+2. Choose your agents. Open a project in T3 Code and send $teamlead-v2 with a task. The first session checks this machine and recommends agents.
 
 Agent sessions that are already open see the skill after a restart.`;
 }
@@ -252,7 +164,7 @@ function remove(record) {
   samePlaces(record);
   const steps = [apply({}, record.files), ...providers.map(([path]) => hooks(path, {}))];
   for (const step of steps) step();
-  for (const file of [recordFile, previousFile]) fs.rmSync(file, { force: true });
+  for (const file of [recordFile, previousFile, UNCHECKED]) fs.rmSync(file, { force: true });
   return 'TeamLead is removed. Also remove the "teamlead" tool in T3 Code under Settings, Tools.';
 }
 
@@ -261,9 +173,9 @@ function status(record) {
   samePlaces(record);
   const wanted = release();
   const paths = Object.keys(record.files);
-  const edited = paths.filter((path) => hash(read(path) ?? "") !== record.files[path]);
+  const changed = edited(record);
   const same = paths.length === Object.keys(wanted).length && paths.every((path) => read(path) === wanted[path]);
-  if (edited.length) return `These installed files are missing or were edited:\n${edited.join("\n")}`;
+  if (changed.length) return `These installed files are missing or were edited:\n${changed.join("\n")}`;
   const missing = broken();
   if (missing.length)
     return `TeamLead's hooks are missing or start a Node that was removed:\n${missing.join("\n")}\nRepair them with: node install.mjs`;
@@ -276,7 +188,7 @@ try {
   const [command = "install", ...extra] = process.argv.slice(2);
   const run = { install, status, rollback, remove }[command];
   if (!run || extra.length) fail("Use: node install.mjs [status|rollback|remove]");
-  console.log(run(JSON.parse(read(recordFile) ?? "null")));
+  console.log(run(installed()));
 } catch (error) {
   if (!(error instanceof Problem)) throw error;
   console.error(error.message);
