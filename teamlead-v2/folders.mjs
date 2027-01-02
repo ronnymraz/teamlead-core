@@ -1,7 +1,7 @@
 // Where the agents of a change work, and what becomes of these folders when it has landed.
 import fs from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
-import { detach, git, head, resetTo, tryGit, worktrees } from "./git.mjs";
+import { contains, detach, git, head, resetTo, tryGit, tryRun, worktrees } from "./git.mjs";
 import { stopJobs, sweep } from "./jobs.mjs";
 import {
   aside,
@@ -33,6 +33,9 @@ const encloses = (folder, dir) => within(physical(folder), physical(dir));
  * same.
  */
 const nameOf = (run, { id, attempt }) => `${run.id}_${id}${attempt > 1 ? `.${attempt}` : ""}`;
+
+// An interrupted start may reuse a branch. Only a branch we created has this first reflog entry.
+const created = (run, branch) => `TeamLead created ${branch} for the run started at ${run.createdAt}`;
 
 /**
  * The folder that T3 made for this agent. Its name ends with a hash, and in a project with several repositories it holds
@@ -121,18 +124,23 @@ export function checkout(run, change) {
   const name = nameOf(run, change);
   const branch = `teamlead/${name}`;
   const dir = own ?? join(WORK, name);
-  const exists = tryGit(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).code === 0;
-  const from = change.resume ?? change.base;
-  if (!own && !fs.existsSync(dir))
-    git(repo, "worktree", "add", "--quiet", ...(exists ? [dir, branch] : ["-b", branch, dir, from]));
-  else if (!own) {
+  const ref = `refs/heads/${branch}`;
+  function ensureBranch() {
+    if (tryGit(repo, "rev-parse", "--verify", "--quiet", ref).code)
+      git(repo, "update-ref", "--no-deref", "-m", created(run, branch), ref, change.resume ?? change.base, "");
+  }
+  if (!own && !fs.existsSync(dir)) {
+    ensureBranch();
+    git(repo, "worktree", "add", "--quiet", dir, branch);
+  } else if (!own) {
     requireCheckout(repo, dir);
     if (git(dir, "branch", "--show-current") !== branch)
       fail(`The checkout in ${dir} is not on ${branch}. Leave it alone.`);
   } else if (git(dir, "branch", "--show-current") !== branch) {
     const edits = git(dir, "status", "--porcelain", "--untracked-files=all");
     if (edits) fail(`This checkout already has uncommitted files, so it cannot be used:\n${edits}`);
-    git(dir, "switch", "--quiet", ...(exists ? [branch] : ["-c", branch, from]));
+    ensureBranch();
+    git(dir, "switch", "--quiet", branch);
   }
   return { dir, branch };
 }
@@ -228,9 +236,11 @@ function kept(dir, scratch) {
  * this branch, and then makes its worktree again on it.
  */
 function catchUp({ repo, head }, branch) {
+  const ref = `refs/heads/${branch}`;
+  if (tryGit(repo, "symbolic-ref", "--quiet", ref).code !== 1) return false;
   const others = [`--exclude=${branch}`, "--branches", "--tags", "--remotes"];
-  const lost = tryGit(repo, "rev-list", "-1", `refs/heads/${branch}`, "--not", head, ...others);
-  if (!lost.code && !lost.out) tryGit(repo, "branch", "--force", branch, head);
+  const lost = tryGit(repo, "rev-list", "-1", ref, "--not", head, ...others);
+  return !lost.code && !lost.out && !tryGit(repo, "branch", "--force", branch, head).code;
 }
 
 // Only retry a checkout that is still the same directory. T3 can recreate it at the same name.
@@ -272,7 +282,7 @@ function checkOwner(run, change, { dir, thread, branch, scratch }, found, target
 
 /** An agent can still hold a directory open as its turn ends. Never carry a decision to delete across a wait. */
 async function clear(run, change, entry) {
-  const { dir: folder, branch, scratch, thread } = entry;
+  const { dir: folder, scratch, thread } = entry;
   const target = scratch ? change.reviewers.find(({ slot }) => slot === "risk")?.dir : change.dir;
   const leads = ({ lead, leadDir }) => lead === thread || (leadDir && encloses(folder, leadDir));
   let original, seen;
@@ -318,7 +328,6 @@ async function clear(run, change, entry) {
         if (fs.lstatSync(dir, { throwIfNoEntry: false })) return "it is no longer the original checkout";
         git(repo, "worktree", "remove", path);
       }
-      if (branch) catchUp(change, branch);
       return null;
     } catch (error) {
       if (!waits.length || !["EBUSY", "EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code)) throw error;
@@ -327,17 +336,67 @@ async function clear(run, change, entry) {
   }
 }
 
+/** Git's worktree listing shows a detached HEAD during a rebase or bisect. A local dry run
+ * also checks whether Git has reserved the branch for the end of such an operation. */
+function unused(repo, dir, ref, head) {
+  if (worktrees(repo).some((tree) => tree.branch === ref || sameFolder(tree.dir, dir))) return false;
+  // Require a direct ref at the submitted commit, with no other symbolic ref depending on it.
+  const refs = git(repo, "for-each-ref", "--points-at", head, "--format=%(symref)%00%(refname)").split("\n");
+  if (!refs.includes(`\0${ref}`) || refs.some((line) => line.startsWith(`${ref}\0`))) return false;
+  return !tryGit(repo, "fetch", "--dry-run", "--no-tags", "--no-recurse-submodules", ".", `${head}:${ref}`).code;
+}
+
+/** Delete only this attempt's own branch. The run may have changed destinations since it landed. */
+function removeBranch(run, change) {
+  const { repo, branch, head, landed, dir } = change;
+  if (!head || !landed || !dir || branch !== `teamlead/${nameOf(run, change)}`) return;
+  if (!change.folders?.some((entry) => !entry.scratch && encloses(entry.dir, dir))) return;
+  const matches = run.landings.filter((one) => one.state === "landed" && one.repo === repo && one.landed === landed);
+  if (matches.length !== 1) return;
+  const [{ remote, base }] = matches;
+  if (!base || base === branch) return;
+  for (const other of openRuns(run.root)) {
+    if (other.places?.[repo]?.base === branch) return;
+    for (const item of other.changes) {
+      if (item.repo !== repo) continue;
+      if (item.folders?.some((entry) => entry.branch === branch)) return;
+      if (item.branch === branch && (other.id !== run.id || item.id !== change.id)) return;
+    }
+  }
+  const ref = `refs/heads/${branch}`;
+  const destination = remote ? `refs/remotes/${remote}/${base}` : `refs/heads/${base}`;
+  const tip = git(repo, "rev-parse", "--verify", destination);
+  if (!contains(repo, landed, head) || !contains(repo, tip, landed)) return;
+  if (git(repo, "reflog", "show", "--format=%gs", ref, "--").split("\n").at(-1) !== created(run, branch)) return;
+  if (!unused(repo, dir, ref, head)) return;
+  // Check both tips again in one transaction. A failed check leaves the branch alone.
+  tryRun("git", ["update-ref", "--no-deref", "--stdin", "-z"], {
+    cwd: repo,
+    input: `verify ${destination}\0${tip}\0delete ${ref}\0${head}\0`,
+  });
+}
+
 /** Removes the folders that were made for the agents of a landed change. Returns what stays, with the reason. */
 export async function vacate(run, change) {
   const folders = change.folders ?? [];
   const stays = [];
+  let restored = true;
   for (const entry of folders) {
     const why = await clear(run, change, entry).catch(({ syscall, message }) => {
       const reason = syscall === "rename" ? "it could not be moved" : "it cannot be read completely";
       return `${reason} (${message.replaceAll("\n", " ")})`;
     });
     if (why) stays.push(`${entry.dir}, because ${why}`);
+    // A previous go may have stopped after unregistering the worktree but before moving T3's branch.
+    else if (entry.branch && (entry.branch === change.branch || !catchUp(change, entry.branch))) restored = false;
   }
   sweep(folders.map(({ dir }) => dirname(dir)));
+  if (!stays.length && restored) {
+    try {
+      removeBranch(run, change);
+    } catch {
+      // A missing ref or an incomplete read must never hold up a landing.
+    }
+  }
   return stays;
 }
