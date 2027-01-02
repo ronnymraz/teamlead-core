@@ -44,7 +44,11 @@ export const short = (sha) => sha?.slice(0, 8);
 
 /** Git prints absolute paths with forward slashes. NUL delimiters keep spaces and newlines in their names. */
 export function worktrees(repo) {
-  return git(repo, "worktree", "list", "--porcelain", "-z")
+  // A concurrent worktree add can expose an empty commondir just before Git writes it.
+  // Retry this read once, never trusting a partial listing.
+  const args = ["worktree", "list", "--porcelain", "-z"];
+  const listing = tryGit(repo, ...args);
+  return (listing.code ? git(repo, ...args) : listing.out)
     .split("\0\0")
     .filter(Boolean)
     .map((entry) => {

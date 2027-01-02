@@ -121,6 +121,35 @@ test("a plan and Git agree on a tracked repository and its worktree with spaces"
   assert.ok(fs.existsSync(repo));
 });
 
+test("a worker can start while Git is writing another checkout's commondir", async (t) => {
+  const w = world(t, quiet);
+  const {
+    workers: { a },
+  } = await begin(w, [change("a")]);
+  const other = join(w.dir, "other");
+  w.git("worktree", "add", "--detach", other, "HEAD");
+  const file = join(w.gitIn(other, "rev-parse", "--absolute-git-dir"), "commondir");
+  // Hold the file empty for exactly one listing, between creation and the first write.
+  const env = withFilesystem(
+    w,
+    `
+    const child = require("node:child_process");
+    const spawn = child.spawnSync;
+    const file = ${JSON.stringify(file)};
+    let writing = true;
+    child.spawnSync = (command, args, options) => {
+      if (!writing || command !== "git" || args[0] !== "worktree" || args[1] !== "list") return spawn(command, args, options);
+      writing = false;
+      const content = fs.readFileSync(file);
+      fs.truncateSync(file);
+      try { return spawn(command, args, options); }
+      finally { fs.writeFileSync(file, content); }
+    };`,
+  );
+  await w.agent(a.thread, a.cwd, env).tl(a.first);
+  assert.equal(w.change("a").dir, a.cwd);
+});
+
 test("an unexpected checkout in the work cache is never switched or adopted", async (t) => {
   const w = world(t, quiet);
   await w.lead.tl("plan", { goal: "Work", changes: [change("a", { build: "lead" })] });
