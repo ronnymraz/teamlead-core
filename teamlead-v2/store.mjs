@@ -74,12 +74,26 @@ export function read(file) {
   }
 }
 
+// A Windows reader can briefly deny replacement. Retry only the atomic rename, never
+// unlink the old file or expose an incomplete write, even on persistent failure.
+export function replace(from, to) {
+  for (let tries = 0; ; tries++) {
+    try {
+      return fs.renameSync(from, to);
+    } catch (error) {
+      const busy = error.code === "EBUSY" || (process.platform === "win32" && ["EACCES", "EPERM"].includes(error.code));
+      if (!busy || tries === 100) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 export function atomic(file, text) {
   fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}`;
   try {
     fs.writeFileSync(temp, text, { flag: "wx", mode: 0o600, flush: true });
-    fs.renameSync(temp, file);
+    replace(temp, file);
   } finally {
     fs.rmSync(temp, { force: true });
   }

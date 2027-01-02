@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { shell } from "./tools.mjs";
+import { execAsync, shell, spawn } from "./tools.mjs";
 import { begin, change, checking, commit, HELD, hold, jobs, sandbox, until, words, world } from "./world.mjs";
 
 const alive = (pid) => {
@@ -23,7 +21,7 @@ async function apart(place, name, args, env = {}) {
   const temp = join(place.dir, name);
   fs.mkdirSync(temp);
   const variables = { ...place.env, TMPDIR: temp, TEMP: temp, TMP: temp, ...env };
-  await promisify(execFile)(process.execPath, args, { cwd: place.dir, env: variables });
+  await execAsync(process.execPath, args, { cwd: place.dir, env: variables });
   return fs.readdirSync(temp).filter((entry) => entry.startsWith("teamlead-"));
 }
 
@@ -49,7 +47,7 @@ describe("the sandbox of a test", { concurrency: 3 }, () => {
     assert.equal(fs.existsSync(connections) && fs.readFileSync(connections, "utf8"), false);
     const other = sandbox(t);
     const ask = 'fetch("http://127.0.0.1:4873").catch((error) => console.log(error.cause.code))';
-    const { stdout } = await promisify(execFile)(process.execPath, ["-e", ask], { env: other.env });
+    const { stdout } = await execAsync(process.execPath, ["-e", ask], { env: other.env });
     assert.equal(stdout.trim(), "ENETUNREACH");
     await assert.rejects(other.close(), /wanted to connect/);
   });
@@ -107,6 +105,9 @@ await w.close();\n`,
   });
 
   test("words of a command keep what their quotes protect", () => {
+    const path = String.raw`C:\Temp\Jane O'Neil (local) [a+b]\app`;
+    assert.deepEqual(words(`-C "${path}" go`), ["-C", path, "go"]);
+    assert.deepEqual(words("-C 'Jane O''Neil' go"), ["-C", "Jane O'Neil", "go"]);
     assert.deepEqual(words("-C '/O'\\''Neil/my app' go 'a'"), ["-C", "/O'Neil/my app", "go", "a"]);
   });
 

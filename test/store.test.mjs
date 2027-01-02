@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { promisify } from "node:util";
 import { listRuns, locked, mainCheckout } from "../teamlead-v2/store.mjs";
+import { execAsync, spawn } from "./tools.mjs";
 import { begin, change, sandbox, world } from "./world.mjs";
 
 const store = new URL("../teamlead-v2/store.mjs", import.meta.url).href;
@@ -26,11 +25,7 @@ describe("state on disk", { concurrency: 4 }, () => {
     const file = join(dir, "count");
     fs.writeFileSync(file, "0");
     const run = (...args) =>
-      promisify(execFile)(
-        process.execPath,
-        ["--input-type=module", "-e", script, file, join(dir, "x/.lock"), ...args],
-        { env },
-      );
+      execAsync(process.execPath, ["--input-type=module", "-e", script, file, join(dir, "x/.lock"), ...args], { env });
     const workers = Array.from({ length: 8 }, () => run("25"));
     const victims = Array.from({ length: 4 }, () => run("1", "die").catch(() => {}));
     await Promise.all([...workers, ...victims]);

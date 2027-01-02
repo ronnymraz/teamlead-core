@@ -1,14 +1,12 @@
 // A throwaway project with real Git repositories, real TeamLead commands and stand-ins for T3 and GitHub.
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { replace, shell, WINDOWS } from "./tools.mjs";
+import { execAsync, execFileSync, replace, shell, spawn, spawnSync, WINDOWS } from "./tools.mjs";
 
 export const TL = fileURLToPath(new URL("../teamlead-v2/tl.mjs", import.meta.url));
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -77,7 +75,7 @@ const alive = (pid) => {
 };
 
 /** Ends a process on Windows and everything that it started. It can have ended by itself. */
-const endTree = (pid) => promisify(execFile)("taskkill", ["/PID", pid, "/T", "/F"]).catch(() => {});
+const endTree = (pid) => execAsync("taskkill", ["/PID", pid, "/T", "/F"]).catch(() => {});
 
 /**
  * A folder for one test, with an empty home folder in it, and the environment for every program that the test starts.
@@ -353,7 +351,7 @@ export class Agent {
   }
   async try(args, input = "") {
     const list = Array.isArray(args) ? args : args.split(" ");
-    const child = promisify(execFile)(process.execPath, [TL, ...list], {
+    const child = execAsync(process.execPath, [TL, ...list], {
       cwd: this.cwd,
       env: this.shell,
       maxBuffer: 1e7,
@@ -447,15 +445,20 @@ const PROVIDERS = {
 /** The TeamLead command in a task or message, as arguments. */
 function command(text) {
   const line =
-    text.match(/Run node '.*?tl\.mjs' (.*?)(?: and (?:follow|continue)| again\.|$)/i)?.[1] ??
+    text.match(/Run node ['"].*?tl\.mjs['"] (.*?)(?: and (?:follow|continue)| again\.|$)/i)?.[1] ??
     assert.fail(`no command in: ${text}`);
   return words(line);
 }
 /** The words of a printed command, some of them in quotes. */
 export const words = (text) =>
   text
-    .match(/(?:'[^']*'|\\'|[^\s'])+/g)
-    .map((word) => word.replace(/'([^']*)'|\\(')/g, (_, inside, quote) => inside ?? quote));
+    .match(/(?:"[^"]*"|'(?:[^']|'')*'|\\'|[^\s'"])+/g)
+    .map((word) =>
+      word.replace(
+        /"([^"]*)"|'((?:[^']|'')*)'|\\(')/g,
+        (_, double, single, quote) => double ?? single?.replaceAll("''", "'") ?? quote,
+      ),
+    );
 
 /** The T3 calls in a command's output. */
 export const calls = (out, tool) =>

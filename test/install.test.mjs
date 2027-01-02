@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { delimiter, dirname, join, sep } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { shell, WINDOWS } from "./tools.mjs";
-import { change, quoted, sandbox, word, world } from "./world.mjs";
+import { execFileSync, shell, spawnSync, WINDOWS } from "./tools.mjs";
+import { change, sandbox, word, words, world } from "./world.mjs";
 
 const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
 const SKILL = ".agents/skills/teamlead-v2";
@@ -91,7 +90,11 @@ describe("installing", { concurrency: 6 }, () => {
     const before = me.all();
     assert.match(me.run(), /TeamLead is installed[\s\S]*t3_mcp_server_update and \{"name":"teamlead"/);
     for (const folder of [SKILL, ".claude/skills/teamlead-v2", ".gemini/config/skills/teamlead-v2"])
-      assert.ok(me.read(`${folder}/SKILL.md`).includes(`node ${quoted(me.at(`${SKILL}/tl.mjs`))}`), folder);
+      assert.deepEqual(
+        words(me.read(`${folder}/SKILL.md`).match(/means: (node .+?)\. Run it/)[1]),
+        ["node", me.at(`${SKILL}/tl.mjs`)],
+        folder,
+      );
     assert.match(me.read(".gemini/config/rules/teamlead-v2.md"), /^---\ntrigger: always_on\n---\n\nTeamLead check/);
     assert.match(
       execFileSync(process.execPath, [me.at(SKILL + "/tl.mjs"), "help"], { env: me.env, encoding: "utf8" }),

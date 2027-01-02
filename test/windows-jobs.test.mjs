@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
+import { spawn } from "./tools.mjs";
 import { locked } from "../teamlead-v2/store.mjs";
 import { begin, change, commit, free, hold, hurried, jobs, pass, until, world } from "./world.mjs";
 
@@ -76,7 +76,7 @@ test("setup, check, pre-push and push use Git's shell and utilities with only Gi
 const watcher = {
   "check.sh": "test -f a.txt || exit 0\nnode start.cjs\n",
   "start.cjs": `const {spawn} = require('node:child_process');
-const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {stdio:'ignore'});
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {stdio:'ignore',windowsHide:true});
 require('node:fs').writeFileSync(require('node:path').join(process.env.TEAMLEAD_MAIN, '../watcher'), String(child.pid));
 if (require('node:fs').existsSync('leave')) child.unref();\n`,
 };

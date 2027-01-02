@@ -412,7 +412,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
     const out = await w.lead.tl(["approve", "ok"]);
     assert.deepEqual(calls(out), []);
-    const args = out.match(/Build a yourself: node '.*' (start \S+)/)[1];
+    const args = out.match(/Build a yourself: node ['"].*tl\.mjs['"] (start \S+)/)[1];
     w.lead.brief = await w.lead.tl(args);
     commit(w.lead, { "a.txt": "a\n" });
     assert.notEqual(w.lead.dir, w.root);

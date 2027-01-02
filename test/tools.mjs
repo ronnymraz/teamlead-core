@@ -1,7 +1,17 @@
 // What the tests and their stand-ins need to do on macOS, Linux and Windows alike.
-import { execFileSync } from "node:child_process";
+import * as child from "node:child_process";
 import fs from "node:fs";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+export { replace } from "../teamlead-v2/store.mjs";
+
+// A hidden parent does not hide its children on Windows. Cover the test harness and
+// the programs it builds as well as the individual tests.
+const hidden = (run) => (command, args, options) => run(command, args, { ...options, windowsHide: true });
+export const spawn = hidden(child.spawn);
+export const spawnSync = hidden(child.spawnSync);
+export const execFileSync = hidden(child.execFileSync);
+export const execAsync = hidden(promisify(child.execFile));
 
 export const WINDOWS = process.platform === "win32";
 
@@ -13,15 +23,4 @@ function gitShell() {
   for (let dir = start; dir !== dirname(dir); dir = dirname(dir))
     for (const path of [join(dir, "bin/sh.exe"), join(dir, "usr/bin/sh.exe")]) if (fs.existsSync(path)) return path;
   throw new Error(`The tests need the sh.exe of Git for Windows. There is none beside ${start}.`);
-}
-
-/** Puts a file in the place of another one in one step. Windows refuses that while somebody reads the other one. */
-export function replace(from, to) {
-  for (let tries = 0; ; tries++)
-    try {
-      return fs.renameSync(from, to);
-    } catch (error) {
-      if (!WINDOWS || tries === 100 || !["EPERM", "EACCES", "EBUSY"].includes(error.code)) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
 }

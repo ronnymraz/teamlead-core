@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { tail } from "../teamlead-v2/jobs.mjs";
-import { WINDOWS } from "./tools.mjs";
+import { execFileSync, WINDOWS } from "./tools.mjs";
 import {
   begin,
   calls,

@@ -16,8 +16,12 @@ static class Launch
         string rest = end > 0 ? all.Substring(end) : "";
         ProcessStartInfo start = new ProcessStartInfo(lines[0], "\"" + lines[1] + "\"" + rest);
         start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        // Keep the caller's output and error handles even without a console.
+        start.RedirectStandardInput = true;
         using (Process child = Process.Start(start))
         {
+            child.StandardInput.Close();
             child.WaitForExit();
             return child.ExitCode;
         }

@@ -14,6 +14,7 @@ export function cleanEnv(extra = {}) {
 
 export function tryRun(command, args, { cwd, input, env, minutes = 2 } = {}) {
   const result = spawnSync(command, args, {
+    windowsHide: true,
     cwd,
     input,
     env: cleanEnv(env),

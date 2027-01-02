@@ -89,7 +89,10 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     assert.match(out, /- a: Starting/);
     assert.match(await w.agent("another-chat", w.root).tl(["progress", w.run().id]), /- a: Starting/);
     assert.deepEqual(runFiles(w), before);
-    assert.match(await lead.tl("recover"), /asks how the run stands, answer with what node '[^']+' progress prints/);
+    assert.match(
+      await lead.tl("recover"),
+      /asks how the run stands, answer with what node ['"].*?tl\.mjs['"] progress prints/,
+    );
   });
 
   test("progress names who has to act", async (t) => {
@@ -334,9 +337,9 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     await pass(a, { "a.txt": "a\n" }); // It is ready, so go would land it.
     const told = await lead.tl("recover");
     const at = (pattern) => (assert.match(told, pattern), told.search(pattern));
-    const go = at(/run node '[^']+' go now/);
+    const go = at(/woke you, run node ['"].*?tl\.mjs['"] go now/);
     for (const first of [
-      /says to stop the run, run node '[^']+' stop "their words" and not go/,
+      /says to stop the run, run node ['"].*?tl\.mjs['"] stop "their words" and not go/,
       /asks how the run stands/,
       /only about a draft or a text, leave the run alone/,
     ])

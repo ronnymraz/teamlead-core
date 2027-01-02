@@ -165,7 +165,7 @@ try {
   const output = await main(process.argv.slice(2));
   if (output) console.log(output);
 } catch (error) {
-  const disk = ["EACCES", "EPERM", "EROFS", "ENOSPC"].includes(error.code);
+  const disk = ["EBUSY", "EACCES", "EPERM", "EROFS", "ENOSPC"].includes(error.code);
   if (!disk && !(error instanceof Problem)) throw error;
   console.error(disk ? `TeamLead cannot use a file it needs. ${error.message}` : error.message);
   process.exitCode = 1;

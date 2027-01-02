@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 // Stands in for the GitHub CLI. Pull requests live in state.json, commits in the bare repository.
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
-import { replace, shell } from "../tools.mjs";
+import { execFileSync, replace, shell } from "../tools.mjs";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {

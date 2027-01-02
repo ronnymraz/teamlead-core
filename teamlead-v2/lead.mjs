@@ -291,6 +291,7 @@ function keepNotesPrivate(root) {
 function checkInBackground(...place) {
   spawn(process.execPath, [fileURLToPath(new URL("tl.mjs", import.meta.url)), "check-base", ...place], {
     detached: true,
+    windowsHide: true,
     stdio: "ignore",
     env: cleanEnv({ TEAMLEAD_WAIT: "1" }),
   }).unref();
