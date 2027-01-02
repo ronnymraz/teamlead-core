@@ -4,7 +4,8 @@ import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
-import { begin, change, commit, hurried, jobs, pass, until, world } from "./world.mjs";
+import { locked } from "../teamlead-v2/store.mjs";
+import { begin, change, commit, free, hold, hurried, jobs, pass, until, world } from "./world.mjs";
 
 const windows = process.platform === "win32";
 
@@ -144,4 +145,98 @@ fs.chmodSync('modules', 0o500);\n`,
     () => !fs.readdirSync(dirname(a.dir)).some((name) => name.includes(".teamlead-old-")),
   );
   assert.equal(fs.readFileSync(join(w.root, "shared/owner"), "utf8"), "keep\n");
+});
+
+test("cancelling a base check leaves no verdict or list of usual dirty files", async (t) => {
+  const w = world(t, {
+    settings: { check: "true" },
+    files: {
+      "check.sh":
+        'touch temp-artifact; while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done; rm temp-artifact; test ! -e broken\n',
+    },
+  });
+  const { a } = (await begin(w, [change("a")])).workers;
+  await until("the first base check passes", () => jobs(w).some((job) => job.status === "passed"));
+  w.git("config", "teamlead.check", "sh check.sh");
+  hold(w);
+  const other = w.agent("second-lead", w.root);
+  await other.tl("plan", { goal: "Another change", changes: [change("b")] });
+  await other.tl(["approve", "yes"]);
+  await until("the check creates a temporary file", () =>
+    jobs(w).some((job) => fs.existsSync(join(job.dir, "temp-artifact"))),
+  );
+  await other.tl(["stop", "pause"]);
+  free(w);
+  const check = jobs(w).find((job) => job.command === "sh check.sh");
+  assert.equal(check.exit, null);
+  commit(a, { broken: "x" });
+  const out = await a.refuses("finish", /The checks failed/);
+  assert.doesNotMatch(out, /The checks also fail/);
+  assert.equal(check.left, undefined);
+});
+
+test("an interrupted setup on main does not hold up a new launch", async (t) => {
+  const w = world(t);
+  await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+  await until("the first base check passes", () => jobs(w).some((job) => job.status === "passed"));
+  await w.lead.tl(["approve", "yes"]);
+  w.git("config", "teamlead.setup", 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done');
+  hold(w);
+  try {
+    const base = w.lead.try(["check-base", w.root, w.run().id, w.root]);
+    await until("setup starts", () => jobs(w).some((job) => job.kind === "setup" && job.started));
+    await w.lead.tl(["stop", "pause"]);
+    assert.match((await base).out, /was stopped/);
+    const out = await hurried(w.lead).tl(["continue", "yes"]);
+    assert.doesNotMatch(out, /Checking main again/);
+    assert.equal(jobs(w).find((job) => job.kind === "setup").number, 1);
+  } finally {
+    free(w);
+  }
+});
+
+test("stop during checkout prevents the background command from starting a base check afterwards", async (t) => {
+  const w = world(t, { settings: { check: "sleep 30", slots: "1" } });
+  const hooks = join(w.root, ".git/hooks");
+  w.write(
+    {
+      "post-checkout":
+        '#!/bin/sh\ncase "$PWD" in */landing/*) touch "$HOME/../there"; while test -e "$HOME/../hold"; do sleep 0.1; done;; esac\n',
+    },
+    hooks,
+  );
+  fs.chmodSync(join(hooks, "post-checkout"), 0o755);
+  hold(w);
+  try {
+    await begin(w, [change("a")]);
+    await until("Git is checking out the base", () => fs.existsSync(join(w.dir, "there")));
+    const stopping = w.lead.tl(["stop", "pause"]);
+    const landing = join(w.env.TEAMLEAD_CACHE, "landing");
+    await until("stop waits for the checkout", () => fs.readdirSync(landing).some((name) => name.includes(".lock-")));
+    free(w);
+    await stopping;
+    assert.deepEqual(jobs(w), []);
+  } finally {
+    free(w);
+    if (jobs(w).some((job) => job.status === "running")) await w.lead.tl(["stop", "again"]);
+  }
+});
+
+test("a worker already waiting to start a job cannot start it after stop", async (t) => {
+  const w = world(t);
+  const { a } = (await begin(w, [change("a")])).workers;
+  await until("the base check ends", () => jobs(w).some((job) => job.status === "passed"));
+  commit(a, { "a.txt": "a\n" });
+  const folder = join(w.env.TEAMLEAD_CACHE, "jobs");
+  let finish, stop;
+  await locked(join(folder, ".lock"), async () => {
+    finish = a.try("finish");
+    await until("the worker waits to start its check", () =>
+      fs.readdirSync(folder).some((name) => name.startsWith(".lock-")),
+    );
+    stop = w.lead.tl(["stop", "pause"]);
+    await until("the lead records the stop", () => w.run().phase === "stopped");
+  });
+  await Promise.all([finish, stop]);
+  assert.ok(!jobs(w).some((job) => job.dir === a.dir));
 });

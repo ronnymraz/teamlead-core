@@ -92,7 +92,9 @@ export function invocation(command, env) {
   env.TEAMLEAD_SH = sh;
   env.TEAMLEAD_ARGS =
     '-c "' + command.replace(/(\\*)("|$)/g, (_, slashes, quote) => slashes.repeat(2) + (quote ? '\\"' : "")) + '"';
-  const powershell = join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const system = process.env.SystemRoot || process.env.WINDIR;
+  if (!system) throw new Error("Cannot find Windows PowerShell. Set SystemRoot to the Windows directory.");
+  const powershell = join(system, "System32/WindowsPowerShell/v1.0/powershell.exe");
   return [
     powershell,
     ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(supervise, "utf16le").toString("base64")],

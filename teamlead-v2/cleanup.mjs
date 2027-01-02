@@ -48,7 +48,8 @@ export async function cleanup(paths) {
         remove(path);
         break;
       } catch (error) {
-        if (!busy(error) || attempt === 5) break;
+        // Another sweep may have removed a child between lstat and unlink.
+        if ((!busy(error) && error.code !== "ENOENT") || attempt === 5) break;
         await sleep(50 * attempt);
       }
     }

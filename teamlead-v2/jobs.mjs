@@ -8,7 +8,22 @@ import { cleanup, move } from "./cleanup.mjs";
 import { invocation } from "./shell.mjs";
 import { setupFor } from "./config.mjs";
 import { cleanEnv, detach, dirty, exclude, git, head, resetTo, treeOf, tryGit } from "./git.mjs";
-import { alive, aside, ASIDE, atomic, CACHE, entries, fail, hash, locked, now, quote, read, sleep } from "./store.mjs";
+import {
+  alive,
+  aside,
+  ASIDE,
+  atomic,
+  CACHE,
+  entries,
+  fail,
+  hash,
+  loadRun,
+  locked,
+  now,
+  quote,
+  read,
+  sleep,
+} from "./store.mjs";
 
 const jobs = join(CACHE, "jobs");
 const queue = join(CACHE, "queue");
@@ -33,13 +48,17 @@ const checkKey = (dir, { repo, saved, check }, commit) =>
  */
 export function checkTree(dir, commit, settings, options) {
   const { repo: main, check: command, slots, minutes } = settings;
-  return run({ kind: "check", key: checkKey(dir, settings, commit), dir, command, main, slots, minutes }, options);
+  return run(
+    { kind: "check", key: checkKey(dir, settings, commit), dir, command, main, slots, minutes },
+    settings.run,
+    options,
+  );
 }
 
 /** What is already known of a job: passed, failed, running or null. */
 function known(key) {
   const job = load(key);
-  return job?.status === "running" && !running(job) ? null : job;
+  return job?.exit === null || (job?.status === "running" && !running(job)) ? null : job;
 }
 
 /** What is already known about a tree in the landing checkout. */
@@ -61,7 +80,7 @@ function preparation(dir, settings, commit) {
 /** Whether preparing a checkout of this commit is known to fail. The checkout itself may not exist yet. */
 export function setupFails(dir, settings, commit) {
   const needed = preparation(dir, settings, commit);
-  return needed !== null && load(needed.key)?.status === "failed";
+  return needed !== null && known(needed.key)?.status === "failed";
 }
 
 /** A note in the worktree's own Git folder, so it disappears with the worktree. */
@@ -125,7 +144,7 @@ export function sweep(places) {
 export async function prepare(dir, settings) {
   const needed = preparation(dir, settings, head(dir));
   if (!needed || read(marker(dir, "setup")) === needed.key) return null;
-  return run({ kind: "setup", ...needed, dir, main: settings.repo, minutes: settings.minutes });
+  return run({ kind: "setup", ...needed, dir, main: settings.repo, minutes: settings.minutes }, settings.run);
 }
 
 /**
@@ -157,10 +176,13 @@ const MANIFEST =
  * That a check passed is used again unless `again` is set. Any failure runs again up to `retry` times, or else once it
  * was reported. What came of a hook counts for one push, and what publishes something always begins anew.
  */
-async function run(job, { retry, again } = {}) {
+async function run(job, scope, { retry, again } = {}) {
   // Do not hold the lock while waiting for another runner. It needs the same lock to start and to finish.
   for (;;) {
     const outdated = await locked(join(jobs, ".lock"), async () => {
+      // Stop records the phase before taking this same lock to find jobs. A launch either sees the stop
+      // here or has published its PID by the time stop looks, even after a long checkout or setup.
+      if (scope && loadRun(scope.root, scope.id).phase === "stopped") fail("The owner stopped this run.");
       const seen = load(job.key);
       const repeat = again || (retry ? seen?.failures < retry : seen?.reported);
       if (running(seen)) return;
@@ -216,7 +238,7 @@ function hook(commit, branch, settings) {
   return { kind: "hook", key, what: `The pre-push hook of ${main}`, dir, command, main, minutes };
 }
 export const knownHook = (...place) => known(hook(...place).key);
-export const runHook = (...place) => run(hook(...place));
+export const runHook = (commit, branch, settings) => run(hook(commit, branch, settings), settings.run);
 
 /**
  * Runs a command that publishes something. Without a job nobody could tell what became of it after the command that
@@ -345,7 +367,7 @@ export async function runJob(key) {
       save({ ...job, started: now() });
       ({ exit, late } = await execute(job));
       if (late) fs.appendFileSync(job.log, `\nTeamLead: stopped after ${job.minutes} minutes.\n`);
-      left = job.kind === "check" && dirty(job.dir).map((line) => line.slice(3));
+      if (job.kind === "check" && !cancelled(job)) left = dirty(job.dir).map((line) => line.slice(3));
       if (exit === 0 && !late && !cancelled(job)) {
         if (setup) {
           ignoreLinks(job.dir, job.main);
@@ -372,7 +394,7 @@ export async function runJob(key) {
       status: passed ? "passed" : "failed",
       exit,
       late,
-      left,
+      left: exit === null ? undefined : left,
       seconds,
       failures: exit === null ? 0 : job.failures + (passed ? 0 : 1),
       flaky: passed && job.failures > 0,
@@ -426,7 +448,8 @@ async function execute(job) {
   try {
     const exit = await new Promise((done) => {
       child.on("error", (error) => {
-        console.error(`TeamLead cannot start ${program}. Check the installation and PATH. ${error.message}`);
+        if (!fs.existsSync(job.dir)) console.error(`TeamLead cannot find the working folder ${job.dir}.`);
+        else console.error(`TeamLead cannot start ${program}. Check the installation and PATH. ${error.message}`);
         done(127);
       });
       child.on("exit", (code, signal) => done(code ?? signal));
@@ -465,8 +488,11 @@ async function cancel(job) {
 
 /** Ends what runs in a folder, except what publishes: nobody could tell whether it arrived when it is cut off. */
 export async function stopJobs(dir) {
-  const job = cancellable(dir);
-  if (job) await cancel(job);
+  for (;;) {
+    const job = await locked(join(jobs, ".lock"), () => cancellable(dir));
+    if (!job) return;
+    await cancel(job);
+  }
 }
 
 /** Waits for a place in the machine-wide queue, first come first served. */

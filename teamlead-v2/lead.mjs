@@ -706,9 +706,9 @@ export async function stop(why) {
       if (inProgress(change) && change.thread && change.thread !== next.lead) calls.push(text.cancelWorker(change));
     return next;
   });
-  for (const change of run.changes) await stopWork(change);
+  for (const change of stopped.changes) await stopWork(change);
   const late = [];
-  for (const repo of repos(run)) {
+  for (const repo of repos(stopped)) {
     await stopJobs(landingFolder(repo));
     if (await landingNow(root, run.id, repo)) late.push(repo);
   }
