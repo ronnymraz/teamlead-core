@@ -45,7 +45,7 @@ export const launchWorker = (run, change) =>
     isolation: "worktree",
     target: delegateTarget(change.builder),
     clientRequestId: requestId(run, change, "build", change.attempt),
-    task: `You build one change for a TeamLead run: ${change.title}. First run ${tlFor(run, change, "start", ` ${change.attempt}`)} and follow what it prints until it says the change is done. That includes launching a reviewer, and sometimes a judge, with delegate_task when it gives you the call. Launching those is part of this task. Launch no other agents.`,
+    task: `You build one change for a TeamLead run: ${change.title}. First run ${tlFor(run, change, "start", ` ${change.attempt}`)} and follow what it prints until it says the change is done. Launch a reviewer or judge with delegate_task only when it gives you the call. Launch no other agents.`,
   });
 
 const launchReviewer = (run, change, reviewer) =>
@@ -128,13 +128,14 @@ HOW TO BUILD IT
 - Solve the whole problem with the smallest clear change. Add no extra features, settings or rewrites.
 - For a bug, reproduce it the way a user meets it, then write a test that fails without the fix.
 - Test behavior through real entry points and with values the real system produces.
-- While you work, run only the tests near your change. The full checks run once, in the last step.
+- While you work, run only the tests near your change. Leave the full checks to the last step.
 - Commit on this branch. Do not push, open a pull request or touch other branches.
 - Before the last step read "git diff ${short(base)}" as a strict reviewer would: every caller and reader of what you changed, sibling places that need the same rule, failure and retry paths, data written by the previous version, leftovers.
 
 WHEN IT IS COMPLETE AND COMMITTED
   ${tlFor(run, change, "finish")}
-It runs ${settings.check ? `the project checks (${settings.check})` : "no checks, because this project has none configured"} and then tells you what to do next, including how to launch the reviewer. After a launch, end your turn. T3 wakes you with the result. Run the same command after every wake until it says the change is done.
+It inspects the committed diff. TeamLead skips full checks and its own review for ordinary documentation alone. Code, agent instructions and high-risk changes follow the usual process.
+${settings.check ? `The usual checks are ${settings.check}.` : "This project has no checks configured."} Follow the instructions it prints. After a launch, end your turn. T3 wakes you with the result. Run the same command after every wake until it says the change is done.
 
 If the brief is wrong, or a decision belongs to the owner, commit what you have and run
   ${tlFor(run, change, "ask", ' "your question"')}`;
@@ -452,7 +453,7 @@ export function planTable(run, settingsOf) {
   return [
     `**${run.goal}**${unapproved(run).length ? ` (plan ${planCode(run)})` : ""}`,
     "",
-    "| Change | What | Done when | Built by | Reviewed by | Starts |",
+    "| Change | What | Done when | Built by | Reviewers if needed | Starts |",
     "|---|---|---|---|---|---|",
     ...rows,
     "",
@@ -461,16 +462,21 @@ export function planTable(run, settingsOf) {
       ? [`A change whose files turn out to guard access, money or stored data is also reviewed by ${or(seconds)}.`]
       : []),
     ...(judges.size ? [`Blocking findings are judged by ${or(judges)} before anyone fixes them.`] : []),
+    "TeamLead skips full checks and its own review for ordinary documentation alone. High-risk changes always follow the usual process.",
     ...places,
   ].join("\n");
 }
 
+// A reviewer assigned in the plan might never have seen this version.
+export const reviewedBy = (change) => change.reviewers.filter((entry) => entry.verdict && entry.head === change.head);
+
 /** Text for the pull request. Public, so it names changes and models and nothing else. */
-export function pullRequestText(run, changes, settings, sha) {
+export function pullRequestText(run, changes, settings, sha, docs) {
   const title = (changes.length === 1 ? changes[0].title : run.goal).replace(/\s+/g, " ");
   const lines = changes.map((change) => {
     const fixed = change.findings.filter((finding) => finding.status === "fixed").length;
-    return `- **${change.title}.** Built by ${change.builder.model}${change.reviewers.length ? `, reviewed by ${change.reviewers.map((reviewer) => reviewer.agent.model).join(" and ")}` : ""}.${fixed ? ` ${fixed} review finding${fixed === 1 ? " was" : "s were"} fixed.` : ""}`;
+    const reviewers = reviewedBy(change);
+    return `- **${change.title}.** Built by ${change.builder.model}${reviewers.length ? `, reviewed by ${reviewers.map((reviewer) => reviewer.agent.model).join(" and ")}` : ""}.${fixed ? ` ${fixed} review finding${fixed === 1 ? " was" : "s were"} fixed.` : ""}`;
   });
   return {
     title: title.length > 120 ? title.slice(0, 117) + "..." : title,
@@ -478,13 +484,19 @@ export function pullRequestText(run, changes, settings, sha) {
       [
         ...lines,
         "",
-        settings.check ? `\`${settings.check}\` passed on ${sha}.` : "This project has no automatic checks configured.",
+        docs
+          ? "Documentation only. TeamLead skipped the full project checks."
+          : settings.check
+            ? `\`${settings.check}\` passed on ${sha}.`
+            : "This project has no automatic checks configured.",
       ].join("\n") + "\n",
   };
 }
 
 export const mergeMessage = (run, change) =>
-  `${change.title}\n\nTeamLead-Change: ${ref(run, change)}\nBuilt-By: ${change.builder.model}\n${change.reviewers.map((reviewer) => `Reviewed-By: ${reviewer.agent.model}\n`).join("")}`;
+  `${change.title}\n\nTeamLead-Change: ${ref(run, change)}\nBuilt-By: ${change.builder.model}\n${reviewedBy(change)
+    .map((reviewer) => `Reviewed-By: ${reviewer.agent.model}\n`)
+    .join("")}`;
 
 export const diffSize = (dir, base, head) =>
   tryGit(dir, "diff", "--shortstat", base, head).out.trim() || "no difference";

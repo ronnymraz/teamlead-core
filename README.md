@@ -82,6 +82,8 @@ Linked worktrees share the files in the project's main checkout. A separate clon
 
 ## Review
 
+Fixing a typo in the README? TeamLead checks the Git diff and skips the full suite and its own review for ordinary documentation alone. Add code, edit agent instructions like `SKILL.md` or make a high-risk change and the usual checks and review apply. Your approval settings, Git hooks and PR rules still apply either way.
+
 Once the project's checks pass, a reviewer reads the diff and tests each item in the plan's **Done when** column. Only reproducible defects that matter should block the change. Changes marked high risk, such as sign-in, payments, migrations or changes to stored data, get a second reviewer. By default, adding a high-risk change mid-run requires your approval while other work continues.
 
 A clean review skips the judge. Otherwise the judge decides which blocking findings to fix, defer or dismiss. The worker fixes confirmed problems, every reviewer checks the new version and the judge looks again at anything still blocking. After two unsuccessful rounds of fixes, the lead can change direction, split the work or ask you. Only you can accept an open finding.
@@ -173,7 +175,7 @@ The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/t
 
 From the repository root, run `npm test` with Node.js 24 and Git 2.40 or later to match CI. On Windows use native Node.js, Git for Windows with its Unix tools and Windows PowerShell 5.1. The suite needs no dependency install, accounts or network access.
 
-[GitHub Actions](.github/workflows/core.yml) tests the proposed merge for every PR to `main`. Require both **Core (macOS)** and **Core (Windows)** before merging. The jobs run in parallel and both finish even if one fails. Look in the failed job's `npm test` step for details. Pushing a new commit cancels the previous run for that PR.
+[GitHub Actions](.github/workflows/core.yml) runs on every PR. Both jobs check the diff and finish early for documentation alone. Otherwise they test the proposed merge. Require both **Core (macOS)** and **Core (Windows)** before merging. The jobs run in parallel and both finish even if one fails. Look in the failed job's `npm test` step for details. Pushing a new commit cancels the previous run for that PR.
 
 Tests use temporary homes, real Git repositories and stand-ins for T3 and GitHub. They cover installation, updates, rollback, removal, hooks and runs from planning through landing. Verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live PR separately.
 

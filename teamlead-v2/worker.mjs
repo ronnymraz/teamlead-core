@@ -1,5 +1,6 @@
 // The steps of one change, run by its worker, its reviewers and its judge. Each command says what comes next.
 import { agentName, family, host, settings } from "./config.mjs";
+import { docsOnly } from "./docs.mjs";
 import { checkout, note, remember, requireCheckout, reserveReview, stand } from "./folders.mjs";
 import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
@@ -156,12 +157,15 @@ async function submit(found) {
   const ref = config.remote ? `refs/remotes/${config.remote}/${config.base}` : `refs/heads/${config.base}`;
   const upstream = tryGit(dir, "merge-base", commit, ref).out;
   const base = reviewBase(run, change, upstream);
-  const files = git(dir, "diff", "-z", "--name-only", "--no-renames", base, commit).split("\0").filter(Boolean);
+  const files = git(dir, "diff", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", base, commit, "--")
+    .split("\0")
+    .filter(Boolean);
   if (!files.length)
     fail(
       `This branch has no changes yet. If nothing needs to change, run ${text.tlFor(run, change, "ask", ' "why no change is needed"')}`,
     );
-  const checked = config.check ? await runChecks(found, config, commit) : {};
+  const docs = upstream && change.risk !== "high" && !openFindings(change).length && docsOnly(dir, base, commit);
+  const checked = config.check && !docs ? await runChecks(found, config, commit) : {};
   if (checked.wait) return checked.wait;
   await edit(found, (fresh, whole) => {
     // The checks can take minutes. Meanwhile the lead may have handed the change on, redirected or dropped it, or
@@ -188,7 +192,7 @@ async function submit(found) {
       // Everyone who reviews a change sees each version of it. Without a judge, only the reviewer that reported a
       // finding can say that it is not real after all.
       const doubted = !config.judge.length && openFindings(fresh).some((finding) => finding.by === reviewer.slot);
-      reviewer.pending = reviewer.head !== commit || doubted;
+      reviewer.pending = !docs && (reviewer.head !== commit || doubted);
       Object.assign(reviewer, { startedAt: null, commit: null });
       if (reviewer.pending && reviewer.thread && !text.reachable(reviewer.thread)) reviewer.thread = null;
     }

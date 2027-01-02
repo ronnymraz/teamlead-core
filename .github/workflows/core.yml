@@ -2,7 +2,6 @@ name: TeamLead Core
 
 on:
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -27,12 +26,21 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm test
+      - name: Check for documentation only
+        id: docs
+        continue-on-error: true
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node .github/docs-only.mjs
+      - if: steps.docs.outcome != 'success' || steps.docs.outputs.only != 'true'
+        run: npm test
         env:
           # Keep nested test worktrees under a short path on Windows.
           TEMP: ${{ runner.temp }}

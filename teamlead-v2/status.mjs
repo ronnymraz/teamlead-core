@@ -84,7 +84,7 @@ function view(run, change) {
     case "launched":
       return ["Starting", "The lead launches its worker"];
     case "building":
-      return ["Building", "Then the project checks and a review"];
+      return ["Building", "Then TeamLead checks the diff to decide what needs testing and review"];
     case "review":
       return change.round
         ? ["In review", "The reviewer checks the fix"]
