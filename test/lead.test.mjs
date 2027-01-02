@@ -394,10 +394,12 @@ describe("leading a run", { concurrency: 6 }, () => {
     await pass(workers.a, { "base.txt": "from a\n" });
     await pass(workers.b, { "base.txt": "from b\n" });
     const next = w.agent("lead-two", w.root);
-    const out = await next.tl("take");
+    const started = {};
+    const out = await next.goToResult({ out: await next.tl("take"), workers: started });
     assert.match(out, /LANDED {2}a/);
     assert.deepEqual(calls(out, "t3_thread_send"), [], "the old worker's end wakes the old lead, not this one");
-    const b = await next.launch(launches(out)[0]);
+    assert.deepEqual(ids(out), ["b.build.2"]);
+    const { b } = started;
     assert.match(b.brief, /It conflicts with[\s\S]*git merge \w+/, "the new worker learns why it came back");
   });
 
@@ -495,7 +497,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     w.env.TEAMLEAD_WAIT = "1";
     hold(w);
     await assert.rejects(a.launch(call), /still being prepared/);
-    const job = jobs(w).find(({ status }) => status === "running");
+    const job = jobs(w).find(({ kind, status }) => kind === "setup" && status === "running");
     await w.lead.tl(["stop", "enough"]);
     await ends(job);
   });
@@ -509,13 +511,13 @@ describe("leading a run", { concurrency: 6 }, () => {
     w.env.TEAMLEAD_WAIT = "1";
     hold(w);
     await assert.rejects(a.launch(risk), /still being prepared/); // It never answers.
-    const job = jobs(w).find(({ status }) => status === "running");
+    const job = jobs(w).find(({ kind, status }) => kind === "setup" && status === "running");
     free(w);
     w.env.TEAMLEAD_WAIT = "120";
     const [next] = await hand(a, "finish --new-reviewer");
     await submit(next, approval());
     await a.tl("finish");
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     await ends(job);
     assert.equal(fs.existsSync(job.dir), false);
   });
@@ -719,14 +721,16 @@ describe("leading a run", { concurrency: 6 }, () => {
       /open run still lands on origin\/main \(push\).*send \{"land": "\.\.\."\} with tl plan/,
     );
     await w.lead.tl(["stop", "lunch"]);
-    assert.match(await w.lead.tl(["continue", "go on"]), /LANDED {2}a/);
+    const resumed = await w.lead.tl(["continue", "go on"]);
+    assert.match(await w.lead.goToResult({ out: resumed }), /LANDED {2}a/);
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
     assert.throws(() => w.landed("a.txt", "origin/release"), "going on is not an answer to another question");
     await pass(workers.b, { "b.txt": "b\n" });
     const moved = await w.lead.tl("plan", { land: "push" });
     assert.match(moved, /Landing pushes to origin\/release[\s\S]*b \(Change b\) needs the owner's OK/);
-    assert.match(await w.lead.tl(["approve", "from now on into release"]), /FINISHED[\s\S]*Change b: landed/);
+    const approved = await w.lead.tl(["approve", "from now on into release"]);
+    assert.match(await w.lead.goToResult({ out: approved }), /FINISHED[\s\S]*Change b: landed/);
     w.git("fetch", "-q");
     assert.equal(w.landed("b.txt", "origin/release"), "b");
     assert.throws(() => w.landed("b.txt", "origin/main"));
@@ -742,7 +746,10 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /NEEDS YOU\n- origin is acme\/other now, and the owner approved acme\/app/);
     assert.throws(() => w.gitIn(other, "show", "main:a.txt"));
     await w.lead.tl("plan", { land: "push" });
-    assert.match(await w.lead.tl(["approve", "yes, into other"]), /LANDED {2}a/);
+    const approved = await w.lead.tl(["approve", "yes, into other"]);
+    const out = await w.lead.goToResult({ out: approved, workers: {} });
+    assert.match(out, /LANDED {2}a/);
+    assert.deepEqual(ids(out), ["b.build.1"]);
     assert.equal(w.gitIn(other, "show", "main:a.txt"), "a");
   });
 
@@ -761,7 +768,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     await launchAll(w.lead, out);
     assert.match(out, /NEEDS YOU\n- purge \(Delete all customer data\).*owner's OK.*approve "their words"/);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.goToResult(), /LANDED {2}a/);
+    assert.match(await w.lead.goToResult({ waitingForOK: "purge" }), /LANDED {2}a/);
     assert.match(
       await w.lead.tl("status"),
       /\| purge \| Delete all customer data \|/,
@@ -847,7 +854,8 @@ describe("leading a run", { concurrency: 6 }, () => {
     for (const said of [out, await w.lead.tl(["continue", "go on"])]) assert.deepEqual(ids(said), []);
     assert.equal(w.github().pulls[0].state, "OPEN");
     assert.match(out, /NEEDS YOU\n- a \(Change a\), purge \(Delete old customers\) need the owner's OK/);
-    const last = await w.lead.tl(["approve", "yes to both"]);
+    const approved = await w.lead.tl(["approve", "yes to both"]);
+    const last = await w.lead.goToResult({ out: approved, workers: {} });
     assert.match(last, /LANDED {2}a/);
     assert.deepEqual(ids(last), ["purge.build.1"]);
   });
@@ -893,7 +901,10 @@ describe("leading a run", { concurrency: 6 }, () => {
       );
     assert.match(out, /a \(Change a\) needs the owner's OK: the way or place of landing/);
     assert.doesNotMatch(await w.lead.tl("go"), /LANDED/);
-    assert.match(await w.lead.tl(["approve", "yes, on this Mac"]), /LANDED {2}a/);
+    const approved = await w.lead.tl(["approve", "yes, on this Mac"]);
+    const result = await w.lead.goToResult({ out: approved, workers: {} });
+    assert.match(result, /LANDED {2}a/);
+    assert.deepEqual(ids(result), ["c.build.1"]);
   });
 
   test("a change that the lead builds gets an independent reviewer when its new lead has another provider", async (t) => {

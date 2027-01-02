@@ -6,6 +6,7 @@ import { spawn } from "./tools.mjs";
 import {
   afterLandingJob,
   approval,
+  basePassed,
   begin,
   calls,
   change,
@@ -23,6 +24,7 @@ import {
   submit,
   TL,
   until,
+  waitForLandingJobs,
   word,
   world,
 } from "./world.mjs";
@@ -225,9 +227,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.strict = true));
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await until("the original base passes", () =>
-      jobs(w).some((job) => job.dir !== workers.a.dir && job.kind === "check" && job.status === "passed"),
-    );
+    await basePassed(w);
     w.pushAsSomeoneElse({ "first.txt": "1\n" });
     hold(w);
     const move = async () => {
@@ -756,6 +756,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: ["hook", "push"].includes(at) ? "push" : "pr" } });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
+    await basePassed(w);
     const point = at.replace("after ", "");
     const then = at === point ? waiting(w) : `touch ${word(join(w.dir, "called"))}\n`;
     if (point === "hook") w.beforePush(then);
@@ -850,6 +851,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
         if (end[0] === "drop") {
           const result = await w.lead.goToResult({ out, fails: /Merge commits are not allowed/ });
           assert.doesNotMatch(result, /LANDED|NEEDS YOU/);
+        } else if (landingWait(out)) {
+          await waitForLandingJobs(w, /Merge commits are not allowed/);
         }
         const github = w.github();
         assert.equal((github.log ?? []).filter((entry) => entry === "pr merge").length, merges);
@@ -862,9 +865,14 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
 
   for (const land of ["push", "pr"])
     test(`stop ends a pre-push hook that is still at work, and nothing is sent until the run continues (${land})`, async (t) => {
-      const w = world(t, { github: true, settings: { land } });
+      const files = { "check.sh": `test -e a.txt || {\n${HELD["check.sh"]}}\n` };
+      const w = world(t, { github: true, files, settings: { land } });
+      hold(w);
       const { a } = (await begin(w, [change("a")])).workers;
       await pass(a, { "a.txt": "a\n" });
+      await checking(w);
+      free(w);
+      await basePassed(w);
       w.beforePush(waiting(w));
       hold(w);
       const going = w.lead.tl("go");
@@ -891,6 +899,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       await w.lead.goToResult();
       const before = published(w, 1);
       await pass(b, { "b.txt": "b\n" });
+      await basePassed(w);
       w.beforePush(waiting(w));
       hold(w);
       const going = w.lead.tl("go");
@@ -999,7 +1008,10 @@ while test ! -e ${arrived} && kill -0 $side 2>/dev/null; do sleep 0.1; done
 test -e ${arrived} || { wait $side; exit; }
 kill -9 $side; touch ${cut}; exit 1`;
     whenConnecting(w, `case "$*" in *receive-pack*) ${side} ;; esac`);
-    assert.match(await w.lead.goToResult(), /1 of 1 changes landed/);
+    assert.match(
+      await w.lead.goToResult({ fails: /unexpected disconnect|remote end hung up/ }),
+      /1 of 1 changes landed/,
+    );
   });
 
   test("a landing that was stopped while its branch was being pushed goes on from there", async (t) => {
@@ -1251,6 +1263,7 @@ kill -9 $side; touch ${cut}; exit 1`;
       await pass(a, { "a.txt": "a\n" });
       const refs = () => [other, bare(w)].map((dir) => w.gitIn(dir, "for-each-ref"));
       const before = refs();
+      await basePassed(w);
       w.beforePush(waiting(w));
       hold(w);
       const going = w.lead.tl("go");
@@ -1292,7 +1305,8 @@ kill -9 $side; touch ${cut}; exit 1`;
     w.mergePull(1);
     await w.lead.tl("config base release");
     await w.lead.tl("plan", { land: "ask" });
-    assert.match(await w.lead.tl(["approve", "into release"]), /Ready for the owner: .*pull\/2/);
+    const approved = await w.lead.tl(["approve", "into release"]);
+    assert.match(await w.lead.goToResult({ out: approved }), /Ready for the owner: .*pull\/2/);
     assert.equal(w.github().pulls[1].base, "release");
     w.mergePull(2);
     assert.match(await w.lead.goToResult(), /FINISHED/);
@@ -1306,7 +1320,8 @@ kill -9 $side; touch ${cut}; exit 1`;
     await pass(workers.a, { "a.txt": "a\n" });
     await w.lead.goToResult();
     await w.lead.tl("plan", { land: "local" });
-    assert.match(await w.lead.tl(["approve", "keep it on this Mac"]), /FINISHED[\s\S]*Closed .*pull\/1/);
+    const approved = await w.lead.tl(["approve", "keep it on this Mac"]);
+    assert.match(await w.lead.goToResult({ out: approved }), /FINISHED[\s\S]*Closed .*pull\/1/);
     assert.equal(w.github().pulls[0].state, "CLOSED");
     assert.equal(w.landed("a.txt"), "a");
   });

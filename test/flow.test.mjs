@@ -242,7 +242,8 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const out = await w.lead.tl("go");
     assert.match(out, /a: After 2 rounds of fixes this is open: F1 \(Wrong text\)\. The approach may be wrong/);
     assert.match(out, /waive a/);
-    const last = await w.lead.tl(["waive", "a", "ship it"]);
+    const waived = await w.lead.tl(["waive", "a", "ship it"]);
+    const last = await w.lead.goToResult({ out: waived });
     assert.match(last, /FINISHED[\s\S]*Shipped with the owner's OK\n- a F1: Wrong text .*ship it/);
   });
 

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, parse, relative, resolve } from "node:path";
+import { delimiter, dirname, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { said, tail } from "../teamlead-v2/jobs.mjs";
 import { execAsync, execFileSync, replace, shell, spawn, spawnSync, WINDOWS } from "./tools.mjs";
@@ -381,12 +381,12 @@ export class Agent {
     return result.out;
   }
   /** For tests that need the landing result. Use tl("go") to observe a single invocation. */
-  async goToResult({ out, fails, limit = 12, workers, sendTo } = {}) {
+  async goToResult({ out, fails, limit = 12, workers, sendTo, waitingForOK } = {}) {
     let sent = false;
     out ??= await this.tl("go");
     const earlier = [];
     for (let step = 0; ; step++) {
-      const pending = landingWait(out);
+      const pending = landingWait(out, waitingForOK);
       const requested = calls(out);
       if (pending) {
         assert.ok(step < limit && landingWork(this.world, pending), out);
@@ -422,9 +422,9 @@ export class Agent {
     }
   }
   /** Start the requested workers even if go asks for them before landing ends. */
-  async goAndLaunch() {
+  async goAndLaunch({ waitingForOK } = {}) {
     const workers = {};
-    await this.goToResult({ workers });
+    await this.goToResult({ workers, waitingForOK });
     return workers;
   }
   exec(command, args, cwd = this.cwd) {
@@ -633,27 +633,51 @@ export const checking = (w, dir) =>
   );
 
 /** The work that go explicitly asks the lead to follow, including when it hands back calls first. */
-export function landingWait(out) {
+export function landingWait(out, waitingForOK) {
   const pending = out.match(/\n(.+?)\.(?: Run| After the calls above, run) node .* go again to continue\.$/);
+  if (waitingForOK) {
+    // Only this change waits for approval. A second question or a different decision must stop the test.
+    const questions = out
+      .split("\n\n")
+      .filter((part) => part.startsWith("NEEDS YOU"))
+      .join("\n");
+    const highRisk = questions.match(
+      /^NEEDS YOU\n- (\S+) \(.+\) needs the owner's OK: high risk that was not in the approved plan\..+$/,
+    );
+    assert.equal(highRisk?.[1], waitingForOK, out);
+  } else if (pending) assert.doesNotMatch(out, /NEEDS YOU/);
   if (!pending) return null;
-  assert.doesNotMatch(out, /NEEDS YOU/);
   return pending[1].replace(/ \((?:starting|waiting for its turn, .*|running since .*)\)$/, "");
 }
 
 /** Names reported by go, in order, without the optional pull request URLs. */
 export const landedIds = (out) => out.match(/^LANDED  (.+?)(?: \(.*\))?$/m)?.[1].split(", ") ?? [];
 
+// A reviewer can still be preparing its checkout until landing itself ends it.
+const landingJobs = (w) =>
+  jobs(w).filter((job) => job.kind === "send" || dirname(job.dir) === join(w.env.TEAMLEAD_CACHE, "landing"));
+
+/** Keep the first check of main out of tests that must observe one go at a specific stage. */
+export const basePassed = (w) =>
+  until("the original base passes", () =>
+    landingJobs(w).some((job) => job.kind === "check" && job.status === "passed"),
+  );
+
 /** A test expecting a failure still needs go to diagnose it. Never retry an unexpected failure away. */
-export async function afterLandingJob(lead, fails) {
-  const w = lead.world;
-  await until("the landing job ends", () => jobs(w).every((job) => job.status !== "running"));
-  for (const job of jobs(w)) {
+export async function waitForLandingJobs(w, fails) {
+  await until("the landing job ends", () => landingJobs(w).every((job) => job.status !== "running"));
+  for (const job of landingJobs(w)) {
     if (job.reported || job.status !== "failed" || w.expectedFailures.has(job.log)) continue;
     const expected = fails instanceof RegExp ? job.kind === "send" && fails.test(said(job)) : job.kind === fails;
     assert.ok(expected && !job.late && job.exit === 1, `${job.log}\n${tail(job.log)}`);
     // A cached failure can still be on disk when the worker submits its fix. Each attempt has a new log.
     w.expectedFailures.add(job.log);
   }
+}
+
+/** Only go can be repeated, even if another command first asked us to wait. */
+export async function afterLandingJob(lead, fails) {
+  await waitForLandingJobs(lead.world, fails);
   return lead.tl("go");
 }
 

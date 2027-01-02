@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { spawn } from "./tools.mjs";
 import {
   approval,
+  basePassed,
   begin,
   calls,
   change,
@@ -211,9 +212,10 @@ describe("landing", { concurrency: 6 }, () => {
     commit(workers.api, { "api.txt": "api\n" });
     await submit(await workers.api.launch(calls(await workers.api.tl(api))[0]), approval());
     await workers.api.tl(api);
-    const out = await w.lead.goToResult();
+    const workersStarted = {};
+    const out = await w.lead.goToResult({ workers: workersStarted });
     assert.match(out, /overwritten|edits in the same files|refused/);
-    await pass((await launchAll(w.lead, out)).page, { "page.txt": "page\n" });
+    await pass(workersStarted.page, { "page.txt": "page\n" });
     fs.rmSync(join(site, "api.txt"));
     const last = await w.lead.tl("go");
     assert.match(last, /LANDED {2}api|api: /);
@@ -470,9 +472,7 @@ describe("landing", { concurrency: 6 }, () => {
     const w = world(t, { files: HELD });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await until("the original base passes", () =>
-      jobs(w).some((job) => job.dir !== workers.a.dir && job.kind === "check" && job.status === "passed"),
-    );
+    await basePassed(w);
     w.commitAsOwner({ broken: "x\n" });
     hold(w);
     const pending = await hurried(w.lead).tl("go");
@@ -542,7 +542,8 @@ describe("landing", { concurrency: 6 }, () => {
     const out = await going;
     for (const branch of ["main", "release"]) assert.throws(() => w.landed("a.txt", branch), branch);
     assert.match(out, /NEEDS YOU\n- a \(Change a\) needs the owner's OK: the way or place of landing/);
-    assert.match(await w.lead.tl(["approve", "yes, into release"]), /FINISHED/);
+    const approved = await w.lead.tl(["approve", "yes, into release"]);
+    assert.match(await w.lead.goToResult({ out: approved }), /FINISHED/);
     assert.equal(w.landed("a.txt", "release"), "a");
   });
 
