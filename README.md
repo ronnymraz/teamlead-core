@@ -195,7 +195,9 @@ TeamLead runs setup in a fresh checkout for each combined check and runs the pro
 
 Once a change lands, TeamLead removes its worktrees, including ignored files. Treat the second reviewer's entire checkout as disposable. TeamLead keeps a builder's worktree if it finds uncommitted files, commits unreachable from any branch, tag or remote, or a submodule with local data. The final report says what stayed and why. Dropped changes and agents that never started work keep their worktrees.
 
-Branches and chats remain. A worker's chat shows no diff until you write to it again. T3 can then recreate the worktree with its commits if the repository belongs to the T3 project. For changes the lead built itself, use the branch.
+After removing the worktrees, TeamLead deletes the local branch for the final attempt if the branch is unused, still points to the submitted commit and has merged into the destination branch. TeamLead keeps the branch if another project needs it or Git's reflog no longer shows that TeamLead created it. A squash merge normally leaves the local branch in place. Remote branches and T3's own branches remain.
+
+A worker's chat shows no diff until you write to it again. T3 can then recreate the worktree with its commits if the repository belongs to the T3 project. For changes the lead built itself, look on the destination branch.
 
 `~/.cache/teamlead` holds check results, logs and landing checkouts. TeamLead prunes these after 14 days of inactivity. Its `work/` folder holds worktrees TeamLead creates itself. When no run is active, you can clear the rest of the cache. Old boards under `.teamlead/v2` are unused.
 
