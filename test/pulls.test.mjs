@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, test } from "./suite.mjs";
 import { spawn } from "./tools.mjs";
 import {
+  afterLandingJob,
   approval,
   begin,
   calls,
@@ -17,6 +18,7 @@ import {
   hold,
   hurried,
   jobs,
+  landingWait,
   launchAll,
   pass,
   submit,
@@ -224,17 +226,48 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.strict = true));
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
+    await until("the original base passes", () =>
+      jobs(w).some((job) => job.dir !== workers.a.dir && job.kind === "check" && job.status === "passed"),
+    );
     w.pushAsSomeoneElse({ "first.txt": "1\n" });
     hold(w);
-    const going = w.lead.try("go");
-    await checking(w);
-    w.pushAsSomeoneElse({ "second.txt": "2\n" });
-    free(w);
+    const move = async () => {
+      await checking(w);
+      w.pushAsSomeoneElse({ "second.txt": "2\n" });
+      free(w);
+    };
+    const finish = async () => {
+      let [out] = await Promise.all([w.lead.tl("go"), move()]);
+      const linked = [];
+      const waits = [
+        "Checking a together with the current main",
+        `A push from ${w.root} is under way`,
+        "A new pull request in acme/app is under way",
+        `The merge of ${PR} is under way`,
+      ];
+      for (let step = 0; ; step++) {
+        for (const call of calls(out)) {
+          assert.deepEqual(call, { tool: "link_pull_request", input: { url: PR } });
+          linked.push(call.input.url);
+        }
+        const pending = landingWait(out);
+        if (!pending) break;
+        // Two checks and pushes, one pull request and one merge share the same deadline.
+        assert.ok(step < 6 && waits.includes(pending), out);
+        out = await afterLandingJob(w.lead);
+      }
+      assert.match(out, /FINISHED/);
+      assert.doesNotMatch(out, /NEEDS YOU/);
+      assert.deepEqual(linked, [PR]);
+      assert.equal(w.github().pulls[0].state, "MERGED");
+    };
     try {
-      assert.match((await within(180_000, going, "go never ends")).out, /FINISHED/);
+      await within(180_000, finish(), "go never ends");
     } finally {
-      w.github((state) => (state.pulls[0].state = "CLOSED")); // Ends the loop.
-      await going;
+      free(w);
+      w.github((state) => {
+        if (state.pulls[0]) state.pulls[0].state = "CLOSED"; // Ends the loop, if it got that far.
+      });
     }
   });
 
