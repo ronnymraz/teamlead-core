@@ -4,7 +4,8 @@ import fs from "node:fs";
 import { homedir, uptime } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe } from "./status.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { describe, proposal, renew } from "./status.mjs";
 
 export const VERSION = 3;
 export const CACHE = process.env.TEAMLEAD_CACHE || join(homedir(), ".cache", "teamlead");
@@ -246,7 +247,10 @@ export const openRuns = (root) =>
 export const update = (root, id, edit) =>
   exclusively(root, async () => {
     const run = loadRun(root, id);
+    const before = structuredClone(proposal(run));
     const result = await edit(run);
+    // Whoever changes what waits for the owner's OK, an answer to what it was before does not count for it.
+    if (!isDeepStrictEqual(proposal(run), before)) renew(run);
     save(root, run);
     return result;
   });

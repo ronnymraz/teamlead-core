@@ -17,9 +17,11 @@ import {
   inProgress,
   lastSign,
   openFindings,
+  planCode,
   plural,
   question,
   reached,
+  renew,
   summary,
   timing,
   to,
@@ -48,7 +50,7 @@ import { thread } from "./worker.mjs";
 const QUIET = 30 * 60_000; // After this long the lead is told that nothing was heard from a worker.
 const MEMORY_LIMIT = 6144;
 
-const project = () =>
+export const project = () =>
   mainCheckout(workingFolder()) ??
   fail("Run this inside a Git repository with a normal checkout. A bare repository is not supported.");
 const get = (run, id) =>
@@ -213,6 +215,7 @@ export async function plan(input) {
           );
       }
       inOrder(run.changes);
+      if (parsed.land) renew(run); // Also when it is the same way again: that is how the owner takes a leave back.
       if (auto) accept(run, AUTO);
     });
   } else {
@@ -261,7 +264,9 @@ export async function plan(input) {
 
 /** What the lead does with a plan that was just saved. `waits` are the changes that the owner has to agree to. */
 function afterPlan(run, waits, auto) {
-  const show = `Show the owner this plan as it is and wait for their answer. After their OK: ${APPROVE()}`;
+  const code = planCode(run);
+  const show = `Show the owner this plan as it is and wait for their answer. After their OK: ${APPROVE()}
+If another agent passes their OK on: ${text.tl(`approve --plan ${code} --via "its name" "their words"`)}`;
   if (run.phase === "draft") return `${show}\nTo change it, send the whole plan again.`;
   const go = text.tl("go");
   const lines = waits.length ? [questions(run, waits)] : [];
@@ -292,10 +297,11 @@ function checkInBackground(...place) {
   }).unref();
 }
 
-const AUTO = "approved by project setting";
-/** Records the owner's OK to everything that waits for it. */
-function accept(run, words) {
-  run.approvals.push({ at: now(), words, phase: run.phase });
+export const AUTO = "approved by project setting";
+/** Records the OK to everything that waits for it. `who` is empty when the owner gave it to the lead. */
+function accept(run, words, who) {
+  run.approvals.push({ at: now(), words, phase: run.phase, plan: planCode(run), ...who });
+  delete run.allowed; // It was for this plan only.
   for (const change of unapproved(run)) {
     delete change.asks;
     run.agreed[change.repo] = run.places[change.repo];
@@ -306,14 +312,59 @@ function accept(run, words) {
 /** What the owner said, as the lead has to quote it. */
 const said = (words) => words?.trim() || fail("Quote what the owner said. Do this only after they said it.");
 
-export async function approve(words) {
+/** Refuses an answer to a plan that is not the one that waits now. It can be late, or be delivered twice. */
+function answers(run, plan) {
+  const code = planCode(run);
+  if (plan && run.approvals.some((entry) => entry.plan === plan))
+    fail(`Plan ${plan} was approved already, so this changes nothing. Continue with: ${text.tl("go")}`);
+  if (!unapproved(run).length) fail(`No plan waits for an OK, so this changes nothing. Next: ${onward(run)}`);
+  if (plan !== code)
+    fail(
+      `${plan ? `This is about plan ${plan}` : "Name the plan that this is about with --plan"}, and plan ${code} waits now. Show that one, which ${text.tl("status")} prints, and wait for an answer to it.`,
+    );
+}
+
+const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** Whose decision an OK is: the owner's own, one that another agent passes on, or one that they left to that agent. */
+function decision(run, { plan, via, by }) {
+  if ([plan, via, by].every((value) => value === undefined)) return {};
+  if (via !== undefined && by !== undefined)
+    fail("Use --via when the agent passes on the owner's decision, or --by when the owner let it decide.");
+  for (const name of [via, by]) if (name !== undefined && !name.trim()) fail("Name the agent after --via or --by.");
+  answers(run, plan);
+  if (via !== undefined) return { via: via.trim() };
+  if (by === undefined) return {};
+  const { allowed } = run;
+  if (allowed?.plan !== plan || !sameName(allowed.to, by))
+    fail(
+      `The owner did not let ${by.trim()} decide on plan ${plan}, so its own yes does not count. Show the owner the plan and wait for their answer.`,
+    );
+  return { by: allowed.to, allowed: { at: allowed.at, words: allowed.words, via: allowed.via } };
+}
+
+export async function approve(words, answer = {}) {
   const quoted = said(words);
   const root = project();
   await update(root, current(root).id, (run) => {
     if (run.phase === "stopped") fail(STOPPED(run));
-    accept(run, quoted);
+    accept(run, quoted, decision(run, answer));
   });
   return go();
+}
+
+/** Records that the owner lets another agent decide on the plan that waits now, and on no other. */
+export async function allow(name, words, { plan, via } = {}) {
+  const to = name?.trim() || fail('Name the agent: allow "its name" --plan CODE "their words"');
+  const quoted = said(words);
+  if (via !== undefined && !via.trim()) fail("Name the agent that passed this on after --via.");
+  const root = project();
+  await update(root, current(root).id, (run) => {
+    if (run.phase === "stopped") fail(STOPPED(run));
+    answers(run, plan);
+    run.allowed = { at: now(), plan, to, words: quoted, via: via?.trim() };
+  });
+  return `${to} may decide on plan ${plan}. Nothing is approved yet. When it has agreed to this plan: ${text.tl(`approve --plan ${plan} --by ${quote(to)} "its words"`)}\nThis ends when the plan changes or the run is stopped. If the owner takes it back, send the plan again.`;
 }
 
 /** Ends a stop and nothing else, also when it is sent twice. What waits for the owner's OK is another question. */
@@ -696,16 +747,18 @@ const staysOpen = ({ pr }, until = "") =>
 export async function stop(why) {
   const root = project();
   const run = current(root);
-  if (run.phase === "draft")
-    return `Nothing has started yet. The plan still waits for the owner's OK, and a new plan replaces it: ${text.tl("plan")}`;
   const calls = [];
   const stopped = await update(root, run.id, (next) => {
+    renew(next); // An answer from before the stop can still be on its way.
+    if (next.phase === "draft") return null;
     next.phase = "stopped";
     next.stopped = why?.trim() || null;
     for (const change of next.changes)
       if (inProgress(change) && change.thread && change.thread !== next.lead) calls.push(text.cancelWorker(change));
     return next;
   });
+  if (!stopped)
+    return `Nothing has started yet. The plan still waits for the owner's OK, and a new plan replaces it: ${text.tl("plan")}\nIt has a new code, so an OK from before this stop does not start it. To show it again: ${text.tl("status")}`;
   for (const change of stopped.changes) await stopWork(change);
   const late = [];
   for (const repo of repos(stopped)) {

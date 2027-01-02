@@ -52,7 +52,7 @@ describe("finding a role again", { concurrency: 6 }, () => {
     assert.match(await role(w, "lead-thread"), /You lead .* waiting for the owner's OK/);
     const out = await w.lead.tl(["approve", "ok"]);
     const worker = await w.lead.launch(calls(out)[0]);
-    assert.match(await role(w, "lead-thread"), /You lead the TeamLead run \S+ in this thread\. Run node .* go now/);
+    assert.match(await role(w, "lead-thread"), /You lead the TeamLead run \S+ in this thread\. .* run node .* go now/);
     assert.match(await role(w, worker.thread, worker.cwd), /You are the worker of \S+\/a .*start \S+\/a/);
     commit(worker, { "a.txt": "a\n" });
     const reviewer = await worker.launch(calls(await worker.tl("finish"))[0]);
@@ -144,7 +144,7 @@ describe("finding a role again", { concurrency: 6 }, () => {
     const event = { hook_event_name: "SessionStart", cwd: dir };
     assert.match(text(hook(w, "claude", event, { T3CODE_THREAD_ID: workers.a.thread })), /You are the worker/);
     assert.match(text(hook(w, "codex", event)), /TeamLead check/);
-    const [, go] = (await role(w, "lead-thread", api)).match(/Run (node .* go) now/);
+    const [, go] = (await role(w, "lead-thread", api)).match(/run (node '[^']+'(?: -C '[^']+')? go) now/);
     assert.match(w.lead.exec("sh", ["-c", go], api), /STATUS/);
     await w.lead.tl(["drop", "a", "not needed"]);
     await w.lead.tl("go");
