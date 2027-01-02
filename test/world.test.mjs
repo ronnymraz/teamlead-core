@@ -21,7 +21,14 @@ async function apart(place, name, args, env = {}) {
   const temp = join(place.dir, name);
   fs.mkdirSync(temp);
   const variables = { ...place.env, TMPDIR: temp, TEMP: temp, TMP: temp, ...env };
-  await execAsync(process.execPath, args, { cwd: place.dir, env: variables });
+  try {
+    await execAsync(process.execPath, args, { cwd: place.dir, env: variables });
+  } catch (error) {
+    // TAP reports the message. Nested tests write their failures to stdout.
+    for (const output of [error.stdout, error.stderr])
+      if (output && !error.message.includes(output)) error.message += "\n" + output;
+    throw error;
+  }
   return fs.readdirSync(temp).filter((entry) => entry.startsWith("teamlead-"));
 }
 
@@ -95,7 +102,7 @@ await w.close();\n`,
   test("tests pass in a temporary folder with characters that mean something to shells and patterns", async (t) => {
     const names = "another way of landing is shown|a command in a worktree that was removed|forbids force pushes";
     const files = ["lead", "flow", "pulls"].map((name) => join(project, `test/${name}.test.mjs`));
-    const args = ["--test", "--test-name-pattern", names, ...files];
+    const args = ["--test", "--test-concurrency=1", "--test-name-pattern", names, ...files];
     assert.deepEqual(await apart(sandbox(t), "Jane O'Neil (local) [a+b]", args), []);
   });
 

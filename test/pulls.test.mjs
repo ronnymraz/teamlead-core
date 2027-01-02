@@ -798,7 +798,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       const forbids = `if ${forced(w)}; then echo 'no force pushes'; exit 1; fi\n`;
       const ran = `echo ran >> ${word(join(w.dir, "hooks"))}\n`;
       if (hook !== "no hook") w.beforePush(ran + (hook === "a hook" ? "" : forbids));
-      assert.match(await w.lead.tl("go"), /FINISHED/);
+      let out = await w.lead.tl("go");
+      if (hook !== "no hook") out = await continueLanding(w, `The pre-push hook of ${w.root} is at work`, out, 2);
+      assert.match(out, /FINISHED/);
       w.git("fetch", "-q");
       assert.equal(w.landed("a.txt", "origin/main"), "a");
       assert.throws(() => w.landed("temp.txt", "origin/main"), "the owner had taken it back");

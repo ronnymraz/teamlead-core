@@ -583,18 +583,27 @@ export const checking = (w, dir) =>
     jobs(w).some((job) => job.status === "running" && job.started && (!dir || job.dir === dir)),
   );
 
-/** Follow go once, only when it asks us to wait for the expected job. */
-export async function continueLanding(w, expected, out) {
-  const pending = out.match(
-    /\n(.+) \((?:starting|waiting for its turn, .*|running since .*)\)\. Run node .* go again to continue\.$/,
-  );
-  if (!pending) return out;
-  assert.equal(pending[1], expected, out);
-  assert.doesNotMatch(out, /NEEDS YOU|MAKE THESE CALLS/);
-  await until("the landing job ends", () => jobs(w).every((job) => job.status !== "running"));
-  // A reset can cancel the old check. Do not let another go retry a real failure.
-  for (const job of jobs(w)) if (job.exit !== null) assert.notEqual(job.status, "failed", job.log);
-  return w.lead.tl("go");
+/** The work that go explicitly asks the lead to follow, including when it hands back calls first. */
+export function landingWait(out) {
+  const pending = out.match(/\n(.+?)\.(?: Run| After the calls above, run) node .* go again to continue\.$/);
+  if (!pending) return null;
+  assert.doesNotMatch(out, /NEEDS YOU/);
+  return pending[1].replace(/ \((?:starting|waiting for its turn, .*|running since .*)\)$/, "");
+}
+
+/** Follow go only when it asks us to wait for the expected job. */
+export async function continueLanding(w, expected, out, limit = 1) {
+  for (let step = 0; step < limit; step++) {
+    const pending = landingWait(out);
+    if (!pending) break;
+    assert.equal(pending, expected, out);
+    assert.doesNotMatch(out, /MAKE THESE CALLS/);
+    await until("the landing job ends", () => jobs(w).every((job) => job.status !== "running"));
+    // A reset can leave an earlier, already handled push failure. Never retry a new failure here.
+    for (const job of jobs(w)) if (!job.reported) assert.notEqual(job.status, "failed", job.log);
+    out = await w.lead.tl("go");
+  }
+  return out;
 }
 
 /** Waits for something that happens in the background. On a busy computer that can take a while. */
