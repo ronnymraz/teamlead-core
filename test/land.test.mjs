@@ -11,7 +11,6 @@ import {
   change,
   checking,
   commit,
-  continueLanding,
   direct,
   free,
   hand,
@@ -33,15 +32,17 @@ const TOGETHER = 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done\nte
 
 describe("landing", { concurrency: 6 }, () => {
   test("a conflicting change goes back to its worker and only the merge is reviewed again", async (t) => {
-    const w = world(t);
+    const w = world(t, { files: HELD });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "base.txt": "ONE from a\ntwo\nthree\nfour\nfive\n" });
     await pass(workers.b, { "base.txt": "ONE from b\ntwo\nthree\nfour\nfive\n" });
-    const out = await w.lead.goThroughChecks();
+    hold(w);
+    const pending = await hurried(w.lead).tl("go");
+    assert.equal(landingWait(pending), "Checking a together with the current main", pending);
+    free(w);
+    const out = await w.lead.goToResult({ out: pending, sendTo: workers.b });
     assert.match(out, /LANDED {2}a/);
-    const [message] = calls(out, "t3_thread_send");
-    assert.equal(message.input.threadId, workers.b.thread);
-    await w.lead.send(message);
+    assert.equal(calls(out, "t3_thread_send").length, 1);
     const order = workers.b.brief.match(/Run "git merge (\w+)"/);
     assert.match(workers.b.brief, /It conflicts with .* in base\.txt/);
     assert.throws(() => w.gitIn(workers.b.dir, "merge", order[1]));
@@ -51,7 +52,7 @@ describe("landing", { concurrency: 6 }, () => {
     assert.match(reviewer.brief, /Why it comes back: It conflicts with/);
     await submit(reviewer, approval());
     await workers.b.tl("finish");
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.match(w.landed("base.txt"), /ONE from a and b/);
   });
 
@@ -60,8 +61,7 @@ describe("landing", { concurrency: 6 }, () => {
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "base.txt": "A\ntwo\nthree\nfour\nfive\n" });
     await pass(b, { "base.txt": "B\ntwo\nthree\nfour\nfive\n" });
-    const [message] = calls(await w.lead.goThroughChecks(), "t3_thread_send");
-    await w.lead.send(message);
+    await w.lead.goToResult({ sendTo: b });
     const asked =
       /conflicts with .* in base\.txt\..*Run "(git merge [0-9a-f]{40})"[\s\S]*Direction from the lead: Put A first\./;
     await direct(w, "b", "Put A first.");
@@ -81,7 +81,7 @@ describe("landing", { concurrency: 6 }, () => {
     await submit(reviewer, approval());
     assert.match(await next.tl("finish"), /is done/);
     assert.equal(w.change("b").task, null);
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("base.txt"), "A\nB\ntwo\nthree\nfour\nfive");
   });
 
@@ -91,7 +91,7 @@ describe("landing", { concurrency: 6 }, () => {
     fs.chmodSync(join(w.root, ".git/hooks/post-checkout"), 0o755);
     const { a } = (await begin(w, [change("a", { risk: "high" })])).workers;
     await pass(a, { "a.txt": "a\n" }); // Its second reviewer works without a branch, and so does the landing.
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("a.txt"), "a");
   });
 
@@ -100,15 +100,14 @@ describe("landing", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
     await pass(workers.b, { "b.txt": "b\n" });
-    const out = await w.lead.goThroughChecks();
+    const out = await w.lead.goToResult({ fails: "check", sendTo: workers.b });
     assert.match(out, /LANDED {2}a/);
-    await w.lead.send(calls(out, "t3_thread_send")[0]);
     assert.match(workers.b.brief, /pass on your branch but fail together with a/);
     w.gitIn(workers.b.dir, "merge", "-q", workers.b.brief.match(/git merge (\w+)/)[1]);
     commit(workers.b, { "both.txt": "ok\n" });
     await submit(await workers.b.send(calls(await workers.b.tl("finish"), "t3_thread_send")[0]), approval());
     await workers.b.tl("finish");
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("both.txt"), "ok");
   });
 
@@ -118,14 +117,14 @@ describe("landing", { concurrency: 6 }, () => {
     w.write({ "base.txt": "my own edit\n" });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.goThroughChecks(), /LANDED {2}a/);
+    assert.match(await w.lead.goToResult(), /LANDED {2}a/);
     assert.equal(w.git("status", "--porcelain", "base.txt"), "M base.txt");
     await pass(workers.b, { "base.txt": "changed\n" });
-    const out = await w.lead.goThroughChecks();
+    const out = await w.lead.goToResult();
     assert.match(out, /would overwrite files there that are not committed[\s\S]*base\.txt[\s\S]*run node .* go again/);
     assert.doesNotMatch(out, /pull request|end your turn/, "nothing would wake the lead");
     w.git("checkout", "-q", "base.txt");
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("base.txt"), "changed");
   });
 
@@ -134,7 +133,7 @@ describe("landing", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "base.txt": "from a\n" });
     await pass(workers.b, { "base.txt": "from b\n" });
-    await w.lead.send(calls(await w.lead.goThroughChecks(), "t3_thread_send")[0]);
+    await w.lead.goToResult({ sendTo: workers.b });
     assert.match(await workers.b.tl("finish"), /FIX {2}It conflicts with/, "nothing was done yet");
     commit(workers.b, { "base.txt": "from b again\n" });
     await workers.b.refuses("finish", /has to build on what it lands with\. Run "git merge \w+"/);
@@ -146,11 +145,10 @@ describe("landing", { concurrency: 6 }, () => {
     assert.equal(calls(out).length, 1);
     await pass(workers.a, { "a.txt": "a\n" });
     w.git("config", "teamlead.check", "test ! -e b.txt || test -e a.txt");
-    const next = await w.lead.goThroughChecks();
-    const { b } = await launchAll(w.lead, next);
+    const { b } = await w.lead.goAndLaunch();
     assert.equal(w.gitIn(b.cwd, "show", "HEAD:a.txt"), "a");
     await pass(b, { "b.txt": "b\n" });
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("a commit made on an unattended local base branch during the check is not overwritten", async (t) => {
@@ -213,7 +211,7 @@ describe("landing", { concurrency: 6 }, () => {
     commit(workers.api, { "api.txt": "api\n" });
     await submit(await workers.api.launch(calls(await workers.api.tl(api))[0]), approval());
     await workers.api.tl(api);
-    const out = await w.lead.goThroughChecks();
+    const out = await w.lead.goToResult();
     assert.match(out, /overwritten|edits in the same files|refused/);
     await pass((await launchAll(w.lead, out)).page, { "page.txt": "page\n" });
     fs.rmSync(join(site, "api.txt"));
@@ -264,7 +262,7 @@ describe("landing", { concurrency: 6 }, () => {
     /** Each is on top of the one before, so the combination is checked in the landing checkout. */
     const landing = async (name, last) => {
       await pass(workers[name], { [`${name}.txt`]: "x\n" });
-      assert.match(await w.lead.goThroughChecks(), last ? /FINISHED/ : new RegExp(`LANDED {2}${name}`));
+      assert.match(await w.lead.goToResult(), last ? /FINISHED/ : new RegExp(`LANDED {2}${name}`));
       const folder = join(w.env.TEAMLEAD_CACHE, "landing");
       const dir = fs.readdirSync(folder).find((entry) => /^[0-9a-f]+$/.test(entry));
       return last || w.gitIn(join(folder, dir), "rev-parse", "--absolute-git-dir");
@@ -282,7 +280,7 @@ describe("landing", { concurrency: 6 }, () => {
     fs.renameSync(drive, drive + "-away");
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     fs.renameSync(drive + "-away", drive);
     assert.equal(w.gitIn(drive, "branch", "--show-current"), "mine");
   });
@@ -292,11 +290,11 @@ describe("landing", { concurrency: 6 }, () => {
     w.write({ "cache/owner.txt": "private\n" });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { ".gitignore": "\n", "cache/owner.txt": "sample\n" });
-    const out = await w.lead.goThroughChecks();
+    const out = await w.lead.goToResult();
     assert.equal(fs.readFileSync(join(w.root, "cache/owner.txt"), "utf8"), "private\n", out);
     assert.match(out, /NEEDS YOU[\s\S]*cache\/owner\.txt/);
     fs.rmSync(join(w.root, "cache"), { recursive: true });
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("a failure that was seen in a worker's checkout is repeated on the commit that would land", async (t) => {
@@ -360,7 +358,7 @@ describe("landing", { concurrency: 6 }, () => {
       const { workers } = await begin(w, [change("a"), change("b")]);
       await pass(workers.a, { "a.txt": "a\n" });
       await pass(workers.b, { "b.txt": "b\n" });
-      const out = await w.lead.goThroughChecks();
+      const out = await w.lead.goToResult({ fails: "check", sendTo: workers.b });
       assert.match(out, /LANDED {2}a\n/);
       assert.throws(() => w.landed("b.txt"), "the two fail together in a clean checkout");
       assert.equal(calls(out, "t3_thread_send").length, 1);
@@ -375,7 +373,7 @@ describe("landing", { concurrency: 6 }, () => {
       commit(workers.a, { "a.txt": "a\n" });
       await workers.a.refuses("finish", /The checks failed/);
       await pass(workers.a, next);
-      const out = await w.lead.goThroughChecks();
+      const out = await w.lead.goToResult({ fails: "check" });
       assert.throws(() => w.landed("a.txt"), "a fresh checkout fails");
       await w.lead.send(calls(out, "t3_thread_send")[0]);
       assert.match(workers.a.brief, ELSEWHERE);
@@ -400,7 +398,7 @@ describe("landing", { concurrency: 6 }, () => {
     w.gitIn(a.dir, "rm", "-q", "src.txt");
     w.gitIn(a.dir, "commit", "-qm", "Remove the source");
     await pass(a); // With the file that its first check built.
-    await w.lead.goThroughChecks();
+    await w.lead.goToResult({ fails: "check" });
     assert.match(w.change("a").next, /checks pass in your checkout but fail in a fresh one/);
   });
 
@@ -421,11 +419,11 @@ describe("landing", { concurrency: 6 }, () => {
     w.git("commit", "-qm", "Add the library");
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await w.lead.goThroughChecks(), /LANDED {2}a/);
+    assert.match(await w.lead.goToResult(), /LANDED {2}a/);
     w.gitIn(b.cwd, "submodule", "-q", "update", "--init");
     b.exec("sh", ["-c", leave]);
     await pass(b, { "b.txt": "b\n" });
-    await w.lead.goThroughChecks();
+    await w.lead.goToResult({ fails: "check" });
     assert.match(w.change("b").next, /checks pass on your branch but fail together with the current main/);
   });
 
@@ -442,7 +440,7 @@ describe("landing", { concurrency: 6 }, () => {
     const { a } = (await begin(w, [change("a")])).workers;
     w.write({ "client.txt": "two\n" }, a.cwd); // The worker has run its generator again.
     await pass(a, { "schema.txt": "two\n" });
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     const landing = join(w.env.TEAMLEAD_CACHE, "landing");
     await until("only one checkout is left", () => fs.readdirSync(landing).length === 1);
   });
@@ -450,31 +448,38 @@ describe("landing", { concurrency: 6 }, () => {
   test("a change that only passes in its own checkout is told apart from those that it was combined with", async (t) => {
     const { w, workers } = await lacking(t);
     await pass(workers.b, { "b.txt": "b\n" });
-    const out = await w.lead.goThroughChecks();
+    const out = await w.lead.goToResult({ fails: "check", sendTo: workers.a });
     assert.match(out, /LANDED {2}b\n/);
-    await w.lead.send(calls(out, "t3_thread_send")[0]);
     assert.match(workers.a.brief, ELSEWHERE);
   });
 
   test("a change that only passes in its own checkout does not land alone either", async (t) => {
     const { w, workers } = await lacking(t);
-    const out = await w.lead.goThroughChecks();
+    const out = await w.lead.goToResult({ fails: "check" });
     assert.throws(() => w.landed("a.txt"), "main would fail everywhere else");
     await w.lead.send(calls(out, "t3_thread_send")[0]);
     assert.match(workers.a.brief, ELSEWHERE);
     commit(workers.a, { ".gitignore": "\n" }); // This brings the file into Git.
     for (const call of calls(await workers.a.tl("finish"))) await submit(await workers.a.send(call), approval());
     await workers.a.tl("finish");
-    assert.match(await w.lead.goThroughChecks(), /LANDED {2}a\n/);
+    assert.match(await w.lead.goToResult(), /LANDED {2}a\n/);
     assert.equal(w.landed("made"), "by hand");
   });
 
   test("a base branch that the owner broke is not blamed on a change", async (t) => {
-    const w = world(t);
+    const w = world(t, { files: HELD });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
+    await until("the original base passes", () =>
+      jobs(w).some((job) => job.dir !== workers.a.dir && job.kind === "check" && job.status === "passed"),
+    );
     w.commitAsOwner({ broken: "x\n" });
-    const out = await w.lead.goThroughChecks();
+    hold(w);
+    const pending = await hurried(w.lead).tl("go");
+    assert.equal(landingWait(pending), "Checking a together with the current main", pending);
+    free(w);
+    await assert.rejects(w.lead.goToResult({ out: pending }), /\.log\n.*sh check\.sh/);
+    const out = await w.lead.goToResult({ out: pending, fails: "check" });
     assert.match(out, /NEEDS YOU\n- The checks fail on main itself/);
     assert.deepEqual(calls(out), []);
   });
@@ -493,17 +498,16 @@ describe("landing", { concurrency: 6 }, () => {
       await built(workers[name], { [`${name}.txt`]: "x\n" });
       await pass(workers[name]);
     }
-    const out = await w.lead.goThroughChecks();
+    const out = await w.lead.goToResult({ sendTo: workers.b });
     assert.match(out, /LANDED {2}a\n/);
     assert.throws(() => w.landed("b.txt"), "list.txt would be outdated");
-    await w.lead.send(calls(out, "t3_thread_send")[0]);
     assert.match(workers.b.brief, /FIX {2}The checks pass together with .* but change list\.txt/);
     assert.doesNotMatch(workers.b.brief, /stamp\.txt/);
     w.gitIn(workers.b.dir, "merge", "-q", "--no-commit", workers.b.brief.match(/git merge (\w+)/)[1]);
     await built(workers.b, {});
     await built(workers.b, { "list.txt": "a.txt\nb.txt\n" });
     await pass(workers.b);
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("list.txt"), "a.txt\nb.txt");
   });
 
@@ -549,13 +553,10 @@ describe("landing", { concurrency: 6 }, () => {
       await pass(workers.a, { "a.txt": "a\n" });
       w.commitAsOwner({ "owner.txt": "mine\n" });
       w.git("-c", "sequence.editor=sed -i.bak s/^pick/edit/", "rebase", "-q", "-i", "HEAD~1");
-      assert.match(
-        await w.lead.goThroughChecks(),
-        /NEEDS YOU\n- Git does not move main now\. A rebase .* has to end first/,
-      );
+      assert.match(await w.lead.goToResult(), /NEEDS YOU\n- Git does not move main now\. A rebase .* has to end first/);
       assert.throws(() => w.landed("a.txt"));
       w.git("-c", "core.editor=true", "rebase", `--${end}`);
-      assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+      assert.match(await w.lead.goToResult(), /FINISHED/);
       assert.deepEqual([w.landed("a.txt"), w.landed("owner.txt")], ["a", "mine"]);
     });
 
@@ -572,7 +573,7 @@ describe("landing", { concurrency: 6 }, () => {
     );
     w.gitIn(a.dir, ...rebase.split(" "));
     await pass(a);
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.git("log", "--oneline", "--full-history", "main", "--", ".env"), "", "also not in its history");
     assert.equal(w.landed("a.txt"), "a");
   });
@@ -602,7 +603,7 @@ describe("landing", { concurrency: 6 }, () => {
       const [, rebase] = a.brief.match(/commits that are not on main any more\. Run "git (rebase --onto \w+ \w+)"/);
       w.gitIn(a.dir, ...rebase.split(" "));
       await pass(a);
-      assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+      assert.match(await w.lead.goToResult(), /FINISHED/);
       if (land === "push") w.git("fetch", "-q");
       const main = land === "push" ? "origin/main" : "main";
       assert.equal(w.landed("base.txt", main), "a");
@@ -629,7 +630,7 @@ describe("landing", { concurrency: 6 }, () => {
       else w.git("reset", "-q", "--hard", before);
       free(w);
       const out = early ? await w.lead.tl("go") : await going;
-      assert.match(await continueLanding(w.lead, "Checking a together with the current main", out), /FINISHED/);
+      assert.match(await w.lead.goToResult({ out }), /FINISHED/);
       if (land === "push") w.git("fetch", "-q");
       const main = land === "push" ? "origin/main" : "main";
       assert.equal(w.landed("a.txt", main), "a");
@@ -651,9 +652,9 @@ describe("landing", { concurrency: 6 }, () => {
     const { bump, c } = (await begin(w, [change("bump"), change("c")])).workers;
     w.gitIn(join(bump.cwd, "lib"), "pull", "-q", "origin", "main");
     await pass(bump, { "uses-new.txt": "x\n" });
-    assert.match(await w.lead.goThroughChecks(), /LANDED {2}bump/);
+    assert.match(await w.lead.goToResult(), /LANDED {2}bump/);
     await pass(c, { "c.txt": "c\n" });
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     const newest = w.gitIn(library, "rev-parse", "HEAD");
     assert.equal(w.git("rev-parse", "main:lib"), newest);
     assert.equal(fs.readFileSync(join(w.dir, "checked"), "utf8").trim().split("\n").at(-1), newest);
@@ -676,15 +677,14 @@ for file in *.use; do test ! -e $file || cmp -s $file api.txt || exit 1; done\n`
       await pass(a, work);
       await pass(b, { "b.txt": "b\n" });
       w.commitAsOwner({ "api.txt": "v2\n", "main.txt": "syntax-error\n" });
-      assert.match(await w.lead.goThroughChecks(), /The checks fail on main itself/);
+      assert.match(await w.lead.goToResult({ fails: "check" }), /The checks fail on main itself/);
       await w.lead.tl("plan", { changes: [change("fix", { after: ["b"] })] });
       const { fix } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
       await pass(fix, { "main.txt": "fine\n", ...more });
-      const out = await w.lead.goThroughChecks();
+      const out = await w.lead.goToResult({ fails: "check", sendTo: a });
       assert.match(out, /LANDED {2}b, fix\n/);
       const [first] = w.run().landings.map((landing) => landing.members.map((member) => member.id));
       assert.deepEqual(first, ["b", "fix"], "everything that lands is named");
-      await w.lead.send(calls(out, "t3_thread_send")[0]);
       assert.match(a.brief, told);
     });
 
@@ -779,7 +779,7 @@ while test -e "$TEAMLEAD_MAIN/../hold" -a ! -e b.txt; do sleep 0.1; done\ntest !
     await pass(b, { "b.txt": "b\n" });
     assert.match(await hurried(w.lead).tl("go"), /Checking a together/, "its check is not wasted");
     free(w);
-    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     const batches = w.run().landings.map((landing) => landing.members.map((member) => member.id));
     assert.deepEqual(batches, [["a"], ["b"]]);
   });

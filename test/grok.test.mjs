@@ -63,14 +63,13 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     await lead.refuses(["approve", "--plan", code, ...VIA, "yes"], /The run is stopped/);
     await lead.tl(["continue", 'Through Grok Bot: "go on"']);
     await pass(a);
-    const landed = await lead.goThroughChecks();
+    const { b } = await lead.goAndLaunch();
     assert.match(
       await lead.tl("progress"),
       /- a: Landed\. https:\/\/github\.com\/acme\/app\/pull\/1\n[\s\S]*1 of 2 changes landed/,
     );
-    const { b } = await launchAll(lead, landed);
     await pass(b, { "b.txt": "b\n" });
-    assert.match(await lead.goThroughChecks(), /FINISHED/);
+    assert.match(await lead.goToResult(), /FINISHED/);
     const end = await lead.tl("progress");
     assert.match(end, /2 of 2 changes landed/);
     assert.match(end, /Change b: landed https:\/\/github\.com\/acme\/app\/pull\/2/, "the links stay after the end");
@@ -103,7 +102,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
       (await lead.tl("plan", plan(change("a"), change("b"))), await lead.tl(["approve", "yes"])),
     );
     await pass(a, { "a.txt": "a\n" });
-    await lead.goThroughChecks();
+    await lead.goToResult();
     await b.tl(["ask", b.first[1], "Which color?"]);
     const out = await lead.tl("progress");
     assert.match(out, /- b: Needs the lead\. .*Which color\?/);
@@ -212,7 +211,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     assert.deepEqual(w.change("a"), before);
     assert.equal(w.run().phase, "active");
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await lead.goThroughChecks(), /LANDED {2}a/);
+    assert.match(await lead.goToResult(), /LANDED {2}a/);
     assert.deepEqual(builds(await lead.tl(["approve", "--plan", second, ...VIA, "only those"])), ["users", "b"]);
   });
 
@@ -297,7 +296,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     await renewed();
     await first.export.tl(first.export.first); // It reads the new direction.
     await pass(first.export, { "export.txt": "x\n" });
-    const { backup } = await launchAll(lead, await lead.goThroughChecks());
+    const { backup } = await lead.goAndLaunch();
     await same(); // It landed, as it was planned.
     await lead.tl(["retry", "backup", "Keep only the newest one."]);
     await renewed();
@@ -356,7 +355,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     const code = codeOf(await lead.tl("plan", plan(change("a"), change("b"))));
     const { a } = await launchAll(lead, await lead.tl(["approve", "--plan", code, ...VIA, "yes, build it"]));
     await pass(a, { "a.txt": "a\n" });
-    await lead.goThroughChecks();
+    await lead.goToResult();
     await lead.tl(["stop", "lunch"]);
     const stopped = await lead.tl("progress");
     assert.match(stopped, /Open pull requests: \S+\/pull\/1\. GitHub can still merge one/);
