@@ -12,6 +12,7 @@ import {
   savedSettings,
   SETTINGS,
   settings,
+  sharedSettings,
   survey,
   unchosen,
 } from "./config.mjs";
@@ -914,7 +915,7 @@ export function config(name, value, { global } = {}) {
   if (name && !(name in SETTINGS))
     fail(`There is no setting "${name}". Settings: ${Object.keys(SETTINGS).join(", ")}.`);
   if (value === undefined) {
-    const saved = savedSettings(dir, { everywhere: global });
+    const saved = global ? sharedSettings(dir) : savedSettings(dir);
     return name ? (saved[name] ?? "not set") : listSettings(global ? { saved } : described(root, saved));
   }
   const agents = ROLES.includes(name);
@@ -1074,7 +1075,7 @@ async function finish(root, id, out) {
     ...(out.notes.length ? [out.notes.join("\n")] : []),
     report(id),
     ...behind,
-    notesStatus(root) === "visible"
+    notesStatus(root) !== "private"
       ? text.NO_NOTES
       : `If this run taught something the next lead must know, for example which model suits which work here, add it to ${notesOf(root)}${shorten}. Skip anything Git or this report already records.`,
   ].join("\n\n");

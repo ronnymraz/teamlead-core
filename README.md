@@ -99,7 +99,7 @@ Linked worktrees share the files in the project's main checkout. A separate clon
     active            IDs of open runs, removed when the last one ends
 ```
 
-`tl` writes `runs/` automatically and puts a `.gitignore` there. With a project's first plan it starts `memory/MEMORY.md` if there is none. It excludes `memory/` through Git's local `info/exclude`. If the project already tracks files there, it leaves the folder alone. If the project's own rules make Git show the folder anyway, no notes are written. Check before sharing either folder. Run records can include local paths, tasks and quoted approvals. Settings live in local or global Git config. Check logs and results live in the [cache](#worktrees-and-cache).
+`tl` writes `runs/` automatically and puts a `.gitignore` there. With a project's first plan it starts `memory/MEMORY.md` if there is none. It excludes `memory/` through Git's local `info/exclude`. If the project tracks files there, or its own rules make Git show the folder, no notes are written and the lead tells you what the next one should know. Check before sharing either folder. Run records can include local paths, tasks and quoted approvals. Settings live in local or global Git config. Check logs and results live in the [cache](#worktrees-and-cache).
 
 ## Review
 

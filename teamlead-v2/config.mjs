@@ -24,17 +24,24 @@ export const ROLES = ["builder", "reviewer", "judge"];
 /** The roles for which nobody has chosen agents yet. */
 export const unchosen = (saved) => ROLES.filter((role) => !saved[role]);
 
+/** What was set, as Git reads it here. That covers files that the owner's settings include. */
+export const savedSettings = (dir) => readSettings(dir);
+/** What the owner's own settings say here, also those that Git includes for some projects only. */
+export const ownSettings = (dir) => readSettings(dir, { scopes: ["system", "global"] });
 /**
- * What was set, with the later value of a name last, as Git reads it. That covers files that the owner's settings
- * include. With `everywhere` only what applies to every project.
+ * What applies to every project. Git is told of a repository that does not exist, in a folder that does, so it leaves
+ * out what it includes for some projects only.
  */
-export function savedSettings(dir, { everywhere } = {}) {
+export const sharedSettings = (dir) =>
+  readSettings(dir, { scopes: ["system", "global"], args: [`--git-dir=${join(dir, "no-repository-here")}`] });
+
+function readSettings(dir, { scopes, args = [] } = {}) {
   const saved = {};
-  const entries = tryGit(dir, "config", "-z", "--show-scope", "--get-regexp", "^teamlead\\.").out.split("\0");
+  const entries = tryGit(dir, ...args, "config", "-z", "--show-scope", "--get-regexp", "^teamlead\\.").out.split("\0");
   for (let index = 0; index + 1 < entries.length; index += 2) {
-    if (everywhere && ["local", "worktree"].includes(entries[index])) continue;
+    if (scopes && !scopes.includes(entries[index])) continue;
     const [key, ...value] = entries[index + 1].split("\n");
-    saved[key.slice("teamlead.".length)] = value.join("\n").trim();
+    saved[key.slice("teamlead.".length)] = value.join("\n").trim(); // The last one counts.
   }
   return saved;
 }

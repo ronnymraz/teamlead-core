@@ -472,7 +472,7 @@ export const newProject = ({ github, base }, { read, ci, review, open }) =>
 
 export const notesPlace = (status) =>
   ({
-    shared: "Notes for later runs are in .teamlead/memory, which this project shares through Git.",
+    shared: "This project keeps .teamlead/memory in Git. TeamLead reads the notes there and writes none.",
     private: "Notes for later runs stay on this machine in .teamlead/memory, which Git ignores here.",
     visible: "No page for notes was made, because Git does not ignore .teamlead/memory here.",
   })[status];

@@ -283,6 +283,30 @@ describe("first use on a machine", { concurrency: 6 }, () => {
     assert.equal(set("builder"), "codex gpt-6.3-astra high", "the included list is copied like any other");
   });
 
+  test("what applies to one project only, or to one command, is not taken for a choice for every project", async (t) => {
+    const w = fresh(t);
+    const shared = { builder: "codex gpt-6.3-astra high", reviewer: "claudeAgent claude-opus-5-6 high" };
+    fs.writeFileSync(join(w.home, "all"), `[teamlead]\n\treviewer = ${shared.reviewer}\n`);
+    fs.writeFileSync(join(w.home, "work-only"), "[teamlead]\n\treviewer = none\n\tjudge = none\n");
+    const set = (...args) => w.gitIn(w.dir, "config", "--global", ...args);
+    set("teamlead.builder", shared.builder);
+    set("include.path", "~/all");
+    set(`includeIf.gitdir:${w.root.replaceAll("\\", "/")}/.git.path`, "~/work-only");
+    const command = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "teamlead.builder", GIT_CONFIG_VALUE_0: "none" };
+    const lead = w.agent("lead-thread", w.root, command);
+    const link = { ...desktop, access: "full-access", servers: {}, providers: [codex, claude] };
+    const found = { providers: [codex, claude], servers: {}, links: [link] };
+    const there = home(w, "desktop");
+    obey(there, await lead.tl(["sync", "Desktop", "Yes"], found));
+    const copied = there.exec("git", ["config", "--global", "--get-regexp", "^teamlead"]).trim().split("\n");
+    assert.deepEqual(copied, [`teamlead.builder ${shared.builder}`, `teamlead.reviewer ${shared.reviewer}`]);
+    for (const [role, list] of Object.entries(shared)) assert.equal(await lead.tl(`config ${role} --global`), list);
+    assert.equal(await w.lead.tl("config reviewer"), "none", "the project keeps its own");
+    const out = await w.lead.tl("setup", found);
+    assert.match(out, /^reviewer: none \(this project only\)\njudge: none \(this project only\)$/m);
+    assert.doesNotMatch(out, /RECOMMENDED/, "a judge for every project could replace the one of this project");
+  });
+
   test("one provider with models of several makers gives an independent review", async (t) => {
     const w = fresh(t, { files: TESTED });
     const out = await w.lead.tl("setup", { providers: [cursor], servers: {}, links: [] });
@@ -389,7 +413,10 @@ describe("first use in a project", { concurrency: 6 }, () => {
     assert.equal(fs.readFileSync(join(mine.root, ".teamlead/memory/MEMORY.md"), "utf8"), "Mine.\n");
 
     const shared = world(t, { files: { ".teamlead/memory/team.md": "Ours.\n" } });
-    assert.match(await shared.lead.tl("plan", plan), /which this project shares through Git/);
+    assert.match(
+      await shared.lead.tl("plan", plan),
+      /keeps \.teamlead\/memory in Git\. TeamLead reads the notes there and writes none/,
+    );
     assert.deepEqual(fs.readdirSync(join(shared.root, ".teamlead/memory")), ["team.md"]);
 
     const visible = world(t, { files: { ".gitignore": "!.teamlead/memory/\n!.teamlead/memory/**\n" } });
@@ -483,9 +510,12 @@ describe("first use in a project", { concurrency: 6 }, () => {
       return w.lead.tl("go");
     };
     assert.match(await ends({}), /FINISHED[\s\S]*add it to .*MEMORY\.md/);
-    const visible = await ends({ ".gitignore": "!.teamlead/memory/\n!.teamlead/memory/**\n" });
-    assert.match(visible, /FINISHED[\s\S]*Write no project notes/);
-    assert.doesNotMatch(visible, /MEMORY\.md/);
+    const inGit = [".gitkeep", "team.md", "MEMORY.md"].map((name) => ({ [`.teamlead/memory/${name}`]: "Ours.\n" }));
+    for (const files of [{ ".gitignore": "!.teamlead/memory/\n!.teamlead/memory/**\n" }, ...inGit]) {
+      const out = await ends(files);
+      assert.match(out, /FINISHED[\s\S]*Write no project notes/);
+      assert.doesNotMatch(out, /MEMORY\.md/);
+    }
   });
 
   test("a project without a known check names the CI that can show it", async (t) => {

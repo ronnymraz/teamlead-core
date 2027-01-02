@@ -2,7 +2,16 @@
 // agent lists for another machine. Changes nothing itself. The lead runs what the owner agrees to.
 import fs from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { agentText, family, parseAgents, ROLES, savedSettings, unchosen } from "./config.mjs";
+import {
+  agentText,
+  family,
+  ownSettings,
+  parseAgents,
+  ROLES,
+  savedSettings,
+  sharedSettings,
+  unchosen,
+} from "./config.mjs";
 import { tryRun } from "./git.mjs";
 import * as installation from "./installation.mjs";
 import { shell } from "./shell.mjs";
@@ -249,9 +258,10 @@ function collected(input) {
 export function setup(input) {
   const found = collected(input);
   const dir = workingFolder();
-  const everywhere = savedSettings(dir, { everywhere: true });
+  const everywhere = sharedSettings(dir);
   const saved = savedSettings(dir);
-  const open = unchosen(everywhere);
+  // A list for every project could take the place of one that the owner's settings include for this one.
+  const open = unchosen({ ...ownSettings(dir), ...everywhere });
   const rows = [...programs(), ...attempt(files)];
   const kept = ROLES.filter((role) => saved[role]).map(
     (role) => `${role}: ${saved[role]}${saved[role] === everywhere[role] ? "" : " (this project only)"}`,
@@ -318,7 +328,7 @@ export function sync(name, words, input) {
     fail(
       `It is not known which models ${name} has. Add what ${text.call("orchestrator_capabilities", { environmentId: link.environmentId })} returns as its "providers".`,
     );
-  const everywhere = savedSettings(workingFolder(), { everywhere: true });
+  const everywhere = sharedSettings(workingFolder());
   const lists = Object.fromEntries(ROLES.filter((role) => everywhere[role]).map((role) => [role, everywhere[role]]));
   if (!Object.keys(lists).length) fail("No agents are saved for every project here, so there is nothing to copy.");
   const wrong = problems(lists, link.providers);
