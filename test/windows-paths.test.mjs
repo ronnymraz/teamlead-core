@@ -204,14 +204,14 @@ test("a linked cache parent works through start, finish and cleanup, but a linke
 });
 
 test(
-  "a busy worktree whose contents Git removed is retried once the parent is writable",
+  "a failed move with a busy file inside the worktree is retried without breaking Git registration",
   { skip: sep === "\\" || process.getuid?.() === 0 },
   async (t) => {
     const w = world(t, quiet);
     const {
       workers: { a },
     } = await begin(w, [change("a")]);
-    await pass(a, { "a.txt": "one" });
+    await pass(a, { "packages/web/a.txt": "one" });
     const env = withFilesystem(
       w,
       `
@@ -219,8 +219,13 @@ test(
     fs.renameSync = (from, to) => {
       if (from === ${JSON.stringify(a.cwd)}) {
         const parent = require("node:path").dirname(from);
+        const inner = require("node:path").join(from, "packages", "web");
         fs.chmodSync(parent, 0o555);
-        setTimeout(() => fs.chmodSync(parent, 0o755), 50);
+        fs.chmodSync(inner, 0o555);
+        setTimeout(() => {
+          fs.chmodSync(parent, 0o755);
+          fs.chmodSync(inner, 0o755);
+        }, 50);
         fs.renameSync = rename;
       }
       return rename(from, to);
@@ -232,28 +237,32 @@ test(
   },
 );
 
-test("a new go completes cleanup interrupted between two tracked repositories", async (t) => {
+test("a new go completes cleanup interrupted between three tracked repositories", async (t) => {
   const w = world(t, quiet);
   const repo = w.secondRepository("site", { tracked: true });
+  w.secondRepository("docs", { tracked: true });
   w.configure(repo, quiet.settings);
   const {
     workers: { a },
   } = await begin(w, [change("a", { repo })]);
   await pass(a, { "a.txt": "one" });
+  const docs = join(a.cwd, "../docs");
   const env = withFilesystem(
     w,
     `
     const rename = fs.renameSync;
     fs.renameSync = (from, to) => {
-      if (from === ${JSON.stringify(a.dir)} && to.includes(".teamlead-old-")) process.exit(27);
+      if (from === ${JSON.stringify(docs)} && to.includes(".teamlead-old-")) process.exit(27);
       return rename(from, to);
     };`,
   );
   assert.equal((await w.agent(w.lead.thread, w.root, env).try("go")).ok, false);
   assert.ok(!fs.existsSync(a.cwd));
   assert.ok(fs.existsSync(a.dir));
+  assert.ok(fs.existsSync(docs));
   assert.doesNotMatch(await w.lead.tl("go"), /not removed/);
   assert.ok(!fs.existsSync(a.dir));
+  assert.ok(!fs.existsSync(docs));
 });
 
 test("an interrupted review resumes after Git created the detached cache checkout", async (t) => {
@@ -345,4 +354,37 @@ test("a run planned in a second repository uses the checkout where T3 started th
   const [call] = calls(await w.lead.tl(["-C", site, "approve", "yes"]), "delegate_task");
   const worker = await w.lead.launch(call);
   assert.ok(worker.brief.includes("WHERE YOU WORK\n  " + worker.cwd + "\n"), worker.brief);
+});
+
+test("a busy worktree stays intact and a retry never removes a different branch or new files", async (t) => {
+  const w = world(t, quiet);
+  const { workers } = await begin(
+    w,
+    ["a", "b", "c"].map((id) => change(id)),
+  );
+  for (const [id, worker] of Object.entries(workers)) await pass(worker, { [id + ".txt"]: id });
+  const { a, b, c } = workers;
+  const env = withFilesystem(
+    w,
+    `
+    const rename = fs.renameSync;
+    const [a,b,c] = ${JSON.stringify([a.cwd, b.cwd, c.cwd])};
+    const tried = new Set();
+    fs.renameSync = (from, to) => {
+      if (from === a || ([b,c].includes(from) && !tried.has(from))) {
+        tried.add(from);
+        if (from === b) fs.writeFileSync(from + "/notes", "keep");
+        if (from === c) require("node:child_process").execFileSync("git", ["switch", "-qc", "mine"], {cwd:from});
+        throw Object.assign(Error("busy"), { code: "EBUSY" });
+      }
+      return rename(from, to);
+    };`,
+  );
+  const out = await w.agent(w.lead.thread, w.root, env).tl("go");
+  assert.match(out, /a: .*busy/);
+  assert.equal(w.gitIn(a.cwd, "rev-parse", "HEAD"), w.change("a").head);
+  assert.match(out, /b: .*not committed/);
+  assert.equal(fs.readFileSync(join(b.cwd, "notes"), "utf8"), "keep");
+  assert.match(out, /c: .*different branch/);
+  assert.equal(w.gitIn(c.cwd, "branch", "--show-current"), "mine");
 });

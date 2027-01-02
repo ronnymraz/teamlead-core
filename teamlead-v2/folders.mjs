@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { detach, git, head, resetTo, tryGit, worktrees } from "./git.mjs";
-import { discard, stopJobs, sweep } from "./jobs.mjs";
+import { stopJobs, sweep } from "./jobs.mjs";
 import {
   aside,
   CACHE,
@@ -243,8 +243,16 @@ function checkOwner(run, change, { dir, thread, branch, scratch }, found, target
     const expected = samePath(repo, change.repo) && here ? target : null;
     const places = expected ? [expected] : thread ? found : [dir];
     const original = known.slice(1).find((tree) => places.some((path) => sameFolder(tree.dir, path)));
-    // A previous go may already have removed the project checkout. Only the recorded target remains.
-    if (!original && !expected && here && found.length === 1 && sameFolder(found[0], target)) continue;
+    // A previous go may already have removed the project checkout. The recorded target and any
+    // siblings still on the branch T3 made for this agent can finish together.
+    if (
+      !original &&
+      !expected &&
+      here &&
+      found.some((path) => sameFolder(path, target)) &&
+      found.every((path) => sameFolder(path, target) || (branch && git(path, "branch", "--show-current") === branch))
+    )
+      continue;
     if (!original) fail(`The checkout of ${repo} is no longer there.`);
     requireCheckout(repo, original.dir, known);
     const allowed = [branch, !scratch && change.branch].filter(Boolean).map((name) => "refs/heads/" + name);
@@ -268,24 +276,14 @@ async function clear(run, change, entry) {
       original ??= current;
       if (current !== original) return "it is no longer the original folder";
       const found = checkoutsIn(folder);
-      if (!seen) {
-        if (!found.length) {
-          // Git may have removed everything but the directory before an earlier go was interrupted.
-          if (entries(folder).length) return "it no longer contains the expected checkout";
-          fs.rmdirSync(folder);
-          return null;
-        }
-        checkOwner(run, change, entry, found, target);
-        seen = new Map(found.map((dir) => [dir, identity(dir)]));
+      if (!found.length) {
+        // An older go may have left an empty directory after Git removed the files.
+        if (entries(folder).length) return "it no longer contains the expected checkout";
+        fs.rmdirSync(folder);
+        return null;
       }
-      // A failed rename falls back to Git, which can remove the files and registration but leave
-      // a busy directory. Only rmdir the same, empty directory. New files must stay.
-      for (const [dir, before] of seen) {
-        if (found.includes(dir)) continue;
-        if (identity(dir) !== before || entries(dir).length) return "it is no longer the original checkout";
-        fs.rmdirSync(dir);
-        seen.delete(dir);
-      }
+      checkOwner(run, change, entry, found, target);
+      seen ??= new Map(found.map((dir) => [dir, identity(dir)]));
       if (found.length !== seen.size || found.some((dir) => seen.get(dir) !== identity(dir)))
         return "it is no longer the original checkout";
       for (const dir of found) await stopJobs(dir);
@@ -302,17 +300,19 @@ async function clear(run, change, entry) {
         if (last >= 0) found.push(...found.splice(last, 1));
       }
       for (const dir of found) {
-        discard(repositoryOf(dir), dir, aside(folder));
-        if (fs.lstatSync(dir, { throwIfNoEntry: false })) break; // A parent must never take a busy child with it.
+        // Move the whole checkout before unregistering it. A forced Git removal after a failed
+        // move can delete the registration and only some files, leaving no way to check the rest.
+        const repo = repositoryOf(dir);
+        const path = physical(dir);
+        fs.renameSync(dir, aside(folder));
         seen.delete(dir);
+        if (fs.lstatSync(dir, { throwIfNoEntry: false })) return "it is no longer the original checkout";
+        git(repo, "worktree", "remove", path);
       }
-      if (!seen.size) {
-        if (branch) catchUp(change, branch);
-        return null;
-      }
-      if (!waits.length) return "it could not be removed";
+      if (branch) catchUp(change, branch);
+      return null;
     } catch (error) {
-      if (!waits.length || !["EBUSY", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code)) throw error;
+      if (!waits.length || !["EBUSY", "EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code)) throw error;
     }
     await sleep(waits.shift());
   }
