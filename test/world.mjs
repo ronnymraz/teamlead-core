@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { said, tail } from "../teamlead-v2/jobs.mjs";
-import { execAsync, execFileSync, linkSystemGit, replace, shell, spawn, spawnSync, WINDOWS } from "./tools.mjs";
+import { execAsync, execFileSync, replace, shell, spawn, spawnSync, systemGit, WINDOWS } from "./tools.mjs";
 
 export const TL = fileURLToPath(new URL("../teamlead-v2/tl.mjs", import.meta.url));
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -39,14 +39,18 @@ let programs;
 function buildPrograms() {
   assert.ok(!TEMP.includes(delimiter), `The tests cannot use ${TEMP}, because a PATH cannot name it.`);
   const dir = temporaryFolder("teamlead-bin-");
-  linkSystemGit(dir);
   const starts = { gh: process.execPath, ssh: shell() };
   if (WINDOWS) compile(dir, starts);
-  else
-    for (const [name, program] of Object.entries(starts)) {
-      const script = `#!/bin/sh\nexec ${quoted(program)} ${quoted(join(here, "bin", name))} "$@"\n`;
+  else {
+    const launch = (name, ...args) => {
+      const script = `#!/bin/sh\nexec ${args.map(quoted).join(" ")} "$@"\n`;
       fs.writeFileSync(join(dir, name), script, { mode: 0o755 });
-    }
+    };
+    for (const [name, program] of Object.entries(starts)) launch(name, program, join(here, "bin", name));
+    // Apple Git locates its helpers and templates from the executable path. A symlink loses that path.
+    const git = systemGit(dir);
+    if (git) launch("git", git);
+  }
   const said = (name, ...args) => execFileSync(join(dir, WINDOWS ? `${name}.exe` : name), args, { encoding: "utf8" });
   assert.equal(said("gh", "--version").trim(), "gh version 2.0.0");
   assert.equal(said("ssh", "-G", "github-test").trim(), "hostname github.com");
@@ -124,7 +128,7 @@ export class Sandbox {
     };
     fs.writeFileSync(
       join(this.home, ".gitconfig"),
-      "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n[maintenance]\n\tauto = false\n",
+      "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n",
     );
   }
   /**

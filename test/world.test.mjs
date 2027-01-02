@@ -47,6 +47,13 @@ describe("the sandbox of a test", { concurrency: 3 }, () => {
     assert.throws(() => w.git("ls-remote", "https://github.com/acme/app"), /transport 'https' not allowed/);
   });
 
+  test("Git finds the same helpers inside the sandbox", (t) => {
+    const w = world(t);
+    const env = { ...w.env, PATH: process.env.PATH };
+    const helpers = execFileSync("git", ["--exec-path"], { env, cwd: w.root, encoding: "utf8" });
+    assert.equal(w.git("--exec-path"), helpers.trim());
+  });
+
   test("concurrent projects have independent checkouts, settings and GitHub repositories", async (t) => {
     const first = world(t, { github: true, settings: { check: "none" } });
     const second = world(t, { github: true });
