@@ -102,7 +102,7 @@ test("setup, check, pre-push and push use Git's shell and utilities with only Gi
 const watcher = {
   "check.sh": "test -f a.txt || exit 0\nnode start.cjs\n",
   "start.cjs": `const {spawn} = require('node:child_process');
-const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {stdio:'ignore',windowsHide:true});
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], {stdio:'ignore',windowsHide:true});
 require('node:fs').writeFileSync(require('node:path').join(process.env.TEAMLEAD_MAIN, '../watcher'), String(child.pid));
 if (require('node:fs').existsSync('leave')) child.unref();\n`,
 };
@@ -117,24 +117,33 @@ function ended(pid) {
 
 for (const how of ["timeout", "success", "stop"])
   test(`${how} ends a native grandchild and frees the slot`, async (t) => {
-    const w = world(t, { files: watcher, settings: { minutes: how === "timeout" ? "0.08" : "1", slots: "1" } });
+    // Allow time for PowerShell, Git's shell and Node to start. The watcher never exits on its own.
+    const w = world(t, { files: watcher, settings: { minutes: "1", slots: "1" } });
     const { a, b } = (await begin(w, [change("b"), change("a")])).workers;
     commit(a, { "a.txt": "a\n", ...(how === "success" && { leave: "" }) });
     const pidFile = join(w.dir, "watcher");
+    const readPid = () => Number(fs.readFileSync(pidFile, "utf8"));
+    if (how === "success") assert.match(await a.tl("finish"), /ready for review/);
+    else {
+      await Promise.all([
+        how === "timeout" ? a.refuses("finish", /stopped after 1 minutes/) : hurried(a).tl("finish"),
+        until("the watcher starts", () => {
+          if (!fs.statSync(pidFile, { throwIfNoEntry: false })?.size) return false;
+          assert.ok(!ended(readPid()), "the watcher should be alive during the check");
+          return true;
+        }),
+      ]);
+    }
     if (how === "stop") {
-      await hurried(a).tl("finish");
-      await until("the watcher starts", () => fs.existsSync(pidFile));
       commit(b, { "b.txt": "b\n" });
       assert.match(await hurried(b).tl("finish"), /waiting for its turn/);
       await w.lead.tl(["stop", "enough"]);
       const stopped = jobs(w);
       assert.ok(!stopped.some((job) => job.status === "running"));
       assert.equal(stopped.find((job) => job.dir === b.dir && job.kind === "check").exit, null);
-    } else if (how === "timeout") await a.refuses("finish", /stopped after 0.08 minutes/);
-    else assert.match(await a.tl("finish"), /ready for review/);
-    const pid = Number(fs.readFileSync(pidFile, "utf8"));
+    }
+    const pid = readPid();
     assert.ok(Number.isSafeInteger(pid) && pid > 0);
-    // A leaked process would exit by itself after a minute.
     const deadline = Date.now() + 10_000;
     await until("the native watcher ends", () => {
       assert.ok(Date.now() < deadline, "the watcher outlived the job");

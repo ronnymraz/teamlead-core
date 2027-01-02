@@ -208,12 +208,19 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(waiting, /Checking a, b together/);
     w.mergePull(1, head);
     free(w);
-    const out = await w.lead.tl("go");
+    let out = await w.lead.tl("go");
+    if (/Checking b together with the current main \(.*\)\. Run node .* go again to continue\.$/.test(out)) {
+      assert.doesNotMatch(out, /NEEDS YOU|MAKE THESE CALLS/);
+      await until("the local check ends", () => jobs(w).every((job) => job.status !== "running"));
+      out = await w.lead.tl("go");
+    }
     w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
     assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
     assert.equal(w.change("a").state, "landed");
     assert.equal(w.change("b").state, "passed", out);
     assert.match(out, /Checks failed on .*pull\/2: e2e/);
+    assert.equal(w.gitIn(bare(w), "show", `${published(w, 2)}:b.txt`), "b");
   });
 
   test("a base branch that moves during the check does not make go loop forever", async (t) => {
