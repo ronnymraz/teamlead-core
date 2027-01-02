@@ -5,6 +5,8 @@ import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { describe, test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { WINDOWS } from "./tools.mjs";
 import { begin, block, calls, change, commit, pass, submit, TL, world } from "./world.mjs";
 
 const program = (name) => join(dirname(TL), name);
@@ -202,15 +204,15 @@ describe("finding a role again", { concurrency: 6 }, () => {
       });
     for (const input of ["", "{", "null"]) assert.equal(raw(input).trim(), "{}", `input: ${input}`);
     const linked = world(t);
-    fs.symlinkSync(w.home, join(linked.root, ".teamlead"));
+    fs.symlinkSync(w.home, join(linked.root, ".teamlead"), "junction");
     const closed = join(w.dir, "closed");
-    fs.mkdirSync(closed, { mode: 0 });
+    fs.mkdirSync(closed);
+    w.forbid(closed, "everything");
     const answers = [closed, linked.root].flatMap((cwd) =>
       ["claude", "codex"].map((host) =>
         hook(w, host, { hook_event_name: "SessionStart", cwd }, { T3CODE_THREAD_ID: "lead-thread" }),
       ),
     );
-    fs.chmodSync(closed, 0o700); // So that it can be removed.
     assert.deepEqual(answers, [{}, {}, {}, {}]);
   });
 
@@ -246,16 +248,17 @@ describe("finding a role again", { concurrency: 6 }, () => {
 const rename = fs.renameSync;
 fs.renameSync = (from, to) => {
   rename(from, to);
-  if (/runs\\/\\d{4}-[^/]+\\.json$/.test(to)) process.kill(process.pid, "SIGKILL");
+  if (/runs[\\\\/]\\d{4}-[^/]+\\.json$/.test(to)) process.kill(process.pid, "SIGKILL");
 };\n`;
     w.write({ "die.mjs": die }, w.dir);
-    const planning = spawn(process.execPath, ["--import", join(w.dir, "die.mjs"), TL, "plan"], {
+    const planning = spawn(process.execPath, ["--import", pathToFileURL(join(w.dir, "die.mjs")).href, TL, "plan"], {
       cwd: w.root,
       env: { ...w.env, T3CODE_THREAD_ID: "lead-thread" },
       stdio: ["pipe", "ignore", "ignore"],
     });
     planning.stdin.end(JSON.stringify({ goal: "Second", changes: [change("b")] }));
-    assert.deepEqual(await once(planning, "exit"), [null, "SIGKILL"]);
+    // Windows has no signals, so a process that ends itself this way has an exit code there.
+    assert.deepEqual(await once(planning, "exit"), WINDOWS ? [1, null] : [null, "SIGKILL"]);
     assert.match(await role(w, "lead-thread"), /You lead .*-second-.* waiting for the owner's OK/);
     assert.match(text(hook(w, "codex", { hook_event_name: "SessionStart", cwd: w.root })), /TeamLead check/);
     assert.ok(fs.existsSync(join(w.root, ".teamlead/runs/active")), "agents that read a rule file look for this");

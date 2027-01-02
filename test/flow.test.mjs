@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { locked } from "../teamlead-v2/store.mjs";
+import { shell, WINDOWS } from "./tools.mjs";
 import {
   approval,
   begin,
@@ -412,7 +412,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
     const out = await w.lead.tl(["approve", "ok"]);
     assert.deepEqual(calls(out), []);
-    const args = out.match(/Build a yourself: node '[^']+' (start \S+)/)[1];
+    const args = out.match(/Build a yourself: node '.*' (start \S+)/)[1];
     w.lead.brief = await w.lead.tl(args);
     commit(w.lead, { "a.txt": "a\n" });
     assert.notEqual(w.lead.dir, w.root);
@@ -587,7 +587,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
 
   test("two reviewers of a change in another repository do not share a folder", async (t) => {
     const w = world(t);
-    const other = `${w.dir}/other`;
+    const other = join(w.dir, "other");
     w.git("clone", "-q", w.root, other);
     w.gitIn(other, "remote", "remove", "origin");
     w.configure(other);
@@ -623,12 +623,12 @@ describe("the way of one change", { concurrency: 6 }, () => {
       free(w);
       delete w.env.TEAMLEAD_WAIT;
       const brief = await reviewer.tl(reviewer.first);
-      const dir = brief.match(/WHAT TO REVIEW\n {2}(.*?) {3}commit/)[1];
+      const dir = resolve(brief.match(/WHAT TO REVIEW\n {2}(.*?) {3}commit/)[1]);
       assert.equal(dir.startsWith(reviewer.cwd), maker === "T3");
       assert.ok(fs.existsSync(join(dir, "tool/part")), "setup lost what it had begun");
       const preparing = jobs(w).filter((job) => job.kind === "setup" && ![worker.dir, repo].includes(job.dir));
       assert.deepEqual(
-        preparing.filter((job) => !job.dir.includes("/landing/")).map((job) => [job.dir, job.number]),
+        preparing.filter((job) => !/[\\/]landing[\\/]/.test(job.dir)).map((job) => [job.dir, job.number]),
         [[dir, 1]],
       );
     });
@@ -677,11 +677,12 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const w = world(t);
     const site = w.secondRepository("site", { tracked: true });
     const { workers } = await begin(w, [change("a", { repo: site, risk: "high" }), change("b")]);
-    assert.match(workers.a.brief, new RegExp(`WHERE YOU WORK\n  ${join(workers.a.cwd, "..", "site")}\n`));
-    assert.match(workers.b.brief, new RegExp(`WHERE YOU WORK\n  ${workers.b.cwd}\n`));
+    const work = (agent) => resolve(agent.brief.match(/WHERE YOU WORK\n {2}(.*)\n/)[1]);
+    assert.equal(work(workers.a), join(workers.a.cwd, "..", "site"));
+    assert.equal(work(workers.b), resolve(workers.b.cwd));
     commit(workers.a, { "a.txt": "a\n" });
     const [, risk] = await hand(workers.a, ["-C", w.root, "finish", `${w.run().id}/a`]);
-    assert.match(risk.brief, new RegExp(`WHAT TO REVIEW\n  ${join(risk.cwd, "..", "site")} `));
+    assert.equal(resolve(place(risk)), join(risk.cwd, "..", "site"));
   });
 
   test("a question about a change that landed does not reopen it", async (t) => {
@@ -995,7 +996,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const closed = { d: join(d.cwd, "private"), e: join(e.cwd, "node_modules") };
     for (const dir of Object.values(closed)) {
       w.write({ "notes.txt": "not committed\n" }, dir);
-      fs.chmodSync(dir, 0);
+      w.forbid(dir, "everything");
     }
     w.gitIn(f.cwd, "switch", "-q", f.branch);
     w.gitIn(f.cwd, "commit", "-q", "--allow-empty", "-m", "On the branch of T3");
@@ -1008,7 +1009,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
       a: "it is locked\n",
       b: "it has files that were not committed\n",
       c: "it has commits that are on no branch\n",
-      d: `it cannot be read completely (EACCES: permission denied, scandir '${closed.d}')\n`,
+      d: `it cannot be read completely (${WINDOWS ? "EPERM: operation not permitted" : "EACCES: permission denied"}, scandir '${closed.d}')\n`,
       e: "it cannot be read completely (warning: could not open directory 'node_modules/'",
     }))
       assert.ok(out.includes(`\n- ${name}: ${workers[name].cwd}, because ${why}`), out);
@@ -1226,12 +1227,12 @@ describe("the way of one change", { concurrency: 6 }, () => {
     // A shell that is in the folder before and after the landing.
     const script = 'read go; "$0" "$1" finish "$2"; "$0" "$1" recover; "$0" "$1" -C "$3" status';
     const words = [process.execPath, TL, `${w.run().id}/a`, w.root];
-    const shell = spawn("sh", ["-c", script, ...words], { cwd: a.cwd, env: a.shell });
+    const session = w.start(shell(), ["-c", script, ...words], { cwd: a.cwd, env: a.shell });
     let said = "";
-    for (const stream of [shell.stdout, shell.stderr]) stream.on("data", (part) => (said += part));
+    for (const stream of [session.stdout, session.stderr]) stream.on("data", (part) => (said += part));
     await w.lead.tl("go");
-    shell.stdin.end("go\n");
-    await once(shell, "close");
+    session.stdin.end("go\n");
+    await once(session, "close");
     assert.match(said, /^(This folder was removed, .* end your turn\.\n){2}Improve the app /);
     assert.doesNotMatch(said, /at .*\.mjs/);
     // A worker that reads a log of TeamLead is in no folder that was removed.
