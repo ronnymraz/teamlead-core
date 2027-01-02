@@ -180,28 +180,37 @@ export async function stand(change, reviewer) {
 /** Where the repository of a checkout is. It does not always have a main checkout, or a folder that is named ".git". */
 const repositoryOf = (dir) =>
   fs.realpathSync.native(nativePath(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")));
+const adminOf = (dir) => fs.realpathSync.native(nativePath(git(dir, "rev-parse", "--absolute-git-dir")));
 
 /**
  * The checkouts in a folder whose repository is somewhere else, the innermost first, also one that an agent made itself.
  * A repository that is in the folder as a whole, such as test data or a package, is a file that Git ignores.
  */
-function checkoutsIn(folder, dir = folder) {
+function checkoutsIn(folder, dir = folder, modules) {
+  const repo = fs.lstatSync(join(dir, ".git"), { throwIfNoEntry: false }) && repositoryOf(dir);
+  const admin = repo && adminOf(dir);
+  // An initialized submodule belongs to its enclosing checkout. A linked worktree of that same
+  // repository has its own admin directory, so it still needs a separate check and removal.
+  const submodule = repo && modules && within(modules, repo) && samePath(repo, admin);
   const below = entries(dir, { withFileTypes: true }).filter(
     (entry) => entry.isDirectory() && ![".git", "node_modules"].includes(entry.name),
   );
-  const found = below.flatMap(({ name }) => checkoutsIn(folder, join(dir, name)));
-  const elsewhere = fs.existsSync(join(dir, ".git")) && !within(physical(folder), repositoryOf(dir));
-  return elsewhere ? [...found, dir] : found;
+  const nested = admin ? join(admin, "modules") : modules;
+  const found = below.flatMap(({ name }) => checkoutsIn(folder, join(dir, name), nested));
+  return repo && !submodule && !within(physical(folder), repo) ? [...found, dir] : found;
 }
 
 /** Why a checkout cannot be removed, or null. What Git ignores in it does not count. */
 function kept(dir, scratch) {
-  const admin = nativePath(git(dir, "rev-parse", "--absolute-git-dir"));
+  const admin = adminOf(dir);
   if (fs.lstatSync(join(admin, "locked"), { throwIfNoEntry: false })) return "is locked";
-  if (scratch) return null;
+  // A separate Git directory alone does not make a repository a linked worktree.
+  const linked = fs.lstatSync(join(admin, "commondir"), { throwIfNoEntry: false })?.isFile();
+  if (scratch && linked) return null;
   const files = tryGit(dir, "status", "--porcelain", "--untracked-files=normal");
   if (files.code || files.err) return `cannot be read completely (${files.err.split("\n")[0]})`;
   if (files.out) return "has files that were not committed";
+  if (!linked) return "is not a linked worktree";
   if (git(dir, "rev-list", "-1", "HEAD", "--not", "--branches", "--tags", "--remotes"))
     return "has commits that are on no branch";
   // Git records one commit of a repository in it, such as a submodule. Its other commits are kept with the worktree,

@@ -388,3 +388,29 @@ test("a busy worktree stays intact and a retry never removes a different branch 
   assert.match(out, /c: .*different branch/);
   assert.equal(w.gitIn(c.cwd, "branch", "--show-current"), "mine");
 });
+
+test("an initialized submodule stays with its builder and goes with its scratch reviewer", async (t) => {
+  const w = world(t, { settings: { check: "none", setup: "none" } });
+  const library = w.secondRepository("library");
+  const local = ["-c", "protocol.file.allow=always", "submodule"];
+  w.git(...local, "add", "-q", library, "vendor/sub");
+  w.git("commit", "-qm", "Use the library");
+  const {
+    workers: { a },
+  } = await begin(w, [change("a", { risk: "high" })]);
+  commit(a, { "a.txt": "done" });
+  const [general, risk] = await hand(a);
+  const sub = (dir) => join(dir, "vendor", "sub");
+  for (const { cwd } of [a, risk]) w.gitIn(cwd, ...local, "update", "--init", "-q");
+  const admin = w.gitIn(risk.cwd, "rev-parse", "--absolute-git-dir");
+  w.write({ "probe.txt": "temporary" }, sub(risk.cwd));
+  for (const reviewer of [general, risk]) await submit(reviewer, approval());
+  assert.match(await a.tl("finish"), /is done/);
+  const out = await w.lead.tl("go");
+  assert.match(out, /FINISHED/);
+  assert.ok(out.includes(a.cwd + ", because it has another repository in it, such as a submodule"), out);
+  assert.equal(w.gitIn(sub(a.cwd), "rev-parse", "HEAD"), w.gitIn(library, "rev-parse", "HEAD"));
+  assert.ok(!out.includes(risk.cwd), out);
+  assert.ok(!fs.existsSync(risk.cwd));
+  assert.ok(!fs.existsSync(admin));
+});
