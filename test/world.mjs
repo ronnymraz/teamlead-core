@@ -1,45 +1,223 @@
 // A throwaway project with real Git repositories, real TeamLead commands and stand-ins for T3 and GitHub.
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { delimiter, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { replace, shell, WINDOWS } from "./tools.mjs";
 
 export const TL = fileURLToPath(new URL("../teamlead-v2/tl.mjs", import.meta.url));
 const here = fileURLToPath(new URL(".", import.meta.url));
+const TEMP = fs.realpathSync.native(tmpdir());
+/** Text as one word for a shell. */
+export const quoted = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+/** A path as one word for a shell, in which Windows also takes "/". */
+export const word = (path) => quoted(WINDOWS ? path.replaceAll("\\", "/") : path);
+/**
+ * A command that links a folder of the main checkout into the working folder. On Windows it makes a junction, for which
+ * nobody needs special rights.
+ */
+export const linkFolder = (name) =>
+  `node -e 'fs.rmSync(process.argv[1], { force: true }); fs.symlinkSync(path.join(process.env.TEAMLEAD_MAIN, process.argv[1]), process.argv[1], "junction")' ${name}`;
+
+/**
+ * A folder with programs that start the stand-ins for gh and ssh, made once for all tests of a file. The stand-ins
+ * themselves can be in a folder that a PATH cannot name, or may not be executable there. Where these programs do not
+ * work either no test begins, because a shell would go on to the real ones.
+ */
+const standIns = () => (programs ??= buildPrograms());
+let programs;
+function buildPrograms() {
+  assert.ok(!TEMP.includes(delimiter), `The tests cannot use ${TEMP}, because a PATH cannot name it.`);
+  const dir = fs.mkdtempSync(join(TEMP, "teamlead-bin-"));
+  process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 }));
+  const starts = { gh: process.execPath, ssh: shell() };
+  if (WINDOWS) compile(dir, starts);
+  else
+    for (const [name, program] of Object.entries(starts)) {
+      const script = `#!/bin/sh\nexec ${quoted(program)} ${quoted(join(here, "bin", name))} "$@"\n`;
+      fs.writeFileSync(join(dir, name), script, { mode: 0o755 });
+    }
+  const said = (name, ...args) => execFileSync(join(dir, WINDOWS ? `${name}.exe` : name), args, { encoding: "utf8" });
+  assert.equal(said("gh", "--version").trim(), "gh version 2.0.0");
+  assert.equal(said("ssh", "-G", "github-test").trim(), "hostname github.com");
+  return dir;
+}
+/** Builds the programs for Windows with the compiler that is part of it. */
+function compile(dir, starts) {
+  const compiler = ["FrameworkArm64", "Framework64", "Framework"]
+    .map((name) => join(process.env.SystemRoot, "Microsoft.NET", name, "v4.0.30319/csc.exe"))
+    .find((path) => fs.existsSync(path));
+  assert.ok(compiler, "The tests need csc.exe of the .NET Framework 4, which is a part of Windows.");
+  const gh = join(dir, "gh.exe");
+  execFileSync(compiler, ["/nologo", "/target:exe", `/out:${gh}`, join(here, "bin", "launch.cs")], { stdio: "pipe" });
+  fs.copyFileSync(gh, join(dir, "ssh.exe"));
+  for (const [name, program] of Object.entries(starts))
+    fs.writeFileSync(join(dir, `${name}.txt`), `${program}\n${join(here, "bin", name)}\n`);
+}
+
+/** When a process began, or null when it has ended. A process id can belong to another program by now. */
+function beginning(pid) {
+  const [command, ...args] = WINDOWS
+    ? ["powershell", "-NoProfile", "-Command", `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString("o")`]
+    : ["ps", "-o", "lstart=", "-p", pid];
+  const { stdout } = spawnSync(command, args, { env: { ...process.env, LC_ALL: "C" }, encoding: "utf8" });
+  return stdout?.trim() ? Date.parse(stdout.trim()) : null;
+}
+const alive = (pid) => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
+
+/** Ends a process on Windows and everything that it started. It can have ended by itself. */
+const endTree = (pid) => promisify(execFile)("taskkill", ["/PID", pid, "/T", "/F"]).catch(() => {});
+
+/**
+ * A folder for one test, with an empty home folder in it, and the environment for every program that the test starts.
+ * Nothing in there leads to the settings and accounts of whoever runs the tests, or to GitHub.
+ */
+export class Sandbox {
+  constructor(options) {
+    this.dir = fs.mkdtempSync(join(TEMP, "teamlead-test-"));
+    try {
+      this.setUp(options);
+    } catch (error) {
+      fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 20 }); // Nobody gets it, so nobody can close it.
+      throw error;
+    }
+  }
+  setUp() {
+    this.home = join(this.dir, "home");
+    this.processes = join(this.dir, "processes");
+    this.forbidden = [];
+    this.started = [];
+    for (const dir of [this.home, this.processes]) fs.mkdirSync(dir);
+    this.env = {
+      ...(WINDOWS ? this.windows() : {}),
+      PATH: [standIns(), process.env.PATH].join(delimiter),
+      HOME: this.home,
+      TMPDIR: this.dir,
+      TEAMLEAD_CACHE: join(this.dir, "cache"),
+      TEAMLEAD_WAIT: "120", // Long enough for a computer that does a lot besides. Only what hangs takes this long.
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_SSH_COMMAND: word(WINDOWS ? join(here, "bin", "ssh") : join(standIns(), "ssh")),
+      GIT_ALLOW_PROTOCOL: "file:ssh", // Git reaches servers by itself through the others.
+      GH_TOKEN: "none", // The real gh would look for one in the keychain.
+      npm_config_offline: "true",
+      npm_config_audit: "false",
+      npm_config_update_notifier: "false", // It asks the registry for a newer npm, also when npm is offline.
+      FAKE_GITHUB: join(this.dir, "github"),
+      TEST_PROCESSES: this.processes,
+      NODE_OPTIONS: `--require ${JSON.stringify(join(here, "enlist.cjs"))}`,
+    };
+    fs.writeFileSync(
+      join(this.home, ".gitconfig"),
+      "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n",
+    );
+  }
+  /**
+   * What programs need on Windows, and where they look for a person's files there. Node fills in HOMEDRIVE, HOMEPATH,
+   * USERPROFILE and TEMP from its own environment when they are missing.
+   */
+  windows() {
+    const system = [
+      ...["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "OS", "ProgramData", "ProgramFiles"],
+      ...["ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"],
+    ];
+    const drive = parse(this.home).root.slice(0, 2);
+    return {
+      ...Object.fromEntries(system.flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : []))),
+      USERPROFILE: this.home,
+      HOMEDRIVE: drive,
+      HOMEPATH: this.home.slice(drive.length),
+      APPDATA: join(this.home, "AppData", "Roaming"),
+      LOCALAPPDATA: join(this.home, "AppData", "Local"),
+      TEMP: this.dir,
+      TMP: this.dir,
+    };
+  }
+  /** Takes away the right to write in a folder, or to see what is in it at all, until the test ends. */
+  forbid(dir, what) {
+    if (!WINDOWS) return fs.chmodSync(dir, what === "writing" ? 0o500 : 0);
+    this.forbidden.push(dir);
+    const rights = what === "writing" ? "(WD,AD)" : "(RD,WD,AD)";
+    execFileSync("icacls", [dir, "/deny", `*S-1-1-0:${rights}`], { stdio: "pipe" }); // Everyone, in every language.
+  }
+  /** Starts a program that is not Node in the background. Such a program does not note itself. */
+  start(command, args, options) {
+    const child = spawn(command, args, options);
+    this.started.push(child);
+    return child;
+  }
+  /** Stops the processes that were started for the test and still run, and waits until they have ended. */
+  async stop() {
+    fs.writeFileSync(join(this.processes, "closed"), ""); // From now on a new one ends by itself.
+    const left = () =>
+      fs.readdirSync(this.processes).filter((pid) => {
+        if (!/^\d+$/.test(pid) || !alive(Number(pid))) return false;
+        const note = join(this.processes, pid);
+        const began = beginning(pid);
+        // One that was killed leaves its note, and what has its process id now began later.
+        return began !== null && began <= (fs.statSync(note, { throwIfNoEntry: false })?.mtimeMs ?? 0);
+      });
+    for (const child of this.started)
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        const ended = once(child, "exit");
+        if (WINDOWS) await endTree(child.pid);
+        child.kill("SIGKILL");
+        await ended;
+      }
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+      for (const pid of left())
+        if (WINDOWS) await endTree(pid);
+        else if (alive(Number(pid))) process.kill(Number(pid), signal); // A check takes what it started along.
+      for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((done) => setTimeout(done, 50)))
+        if (!left().length) return;
+    }
+    assert.fail(`The test left processes behind that do not end: ${left().join(", ")}`);
+  }
+  async close() {
+    if (!fs.existsSync(this.dir)) return; // The test has done it already.
+    await this.stop();
+    const calls = join(this.processes, "connections");
+    const tried = fs.existsSync(calls) ? fs.readFileSync(calls, "utf8") : "";
+    if (WINDOWS) for (const dir of this.forbidden) spawnSync("icacls", [dir, "/remove:d", "*S-1-1-0"]);
+    // One by one, because find can only go into an unreadable folder once it was changed.
+    else spawnSync("find", [this.dir, "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", ";"]);
+    // Git or a shell that such a process had started can still write here for a moment.
+    await fs.promises.rm(this.dir, { recursive: true, force: true, maxRetries: 20 });
+    assert.equal(tried, "", "these programs wanted to connect to a server");
+  }
+}
+
+/** A sandbox that is removed when the test ends. */
+export function sandbox(t) {
+  const made = new Sandbox();
+  t.after(() => made.close());
+  return made;
+}
+
 const AGENTS = {
   builder: "codex gpt-6.3-astra high",
   reviewer: "claudeAgent claude-opus-5-6 high, antigravity gemini-4-neon high",
   judge: "antigravity gemini-4-neon high, cursor grok-4.7 high",
 };
 
-export class World {
-  constructor({ files = {}, github = false, settings = {} } = {}) {
-    this.dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "teamlead-test-")));
+export class World extends Sandbox {
+  setUp({ files = {}, github = false, settings = {} } = {}) {
+    super.setUp();
     this.root = join(this.dir, "app");
-    this.home = join(this.dir, "home");
     this.requests = new Map();
     this.tracked = [];
     this.prefix = "t3"; // People can set another one for the branches that T3 makes.
     fs.mkdirSync(this.root);
-    fs.mkdirSync(this.home);
-    this.env = {
-      PATH: `${join(here, "bin")}:${process.env.PATH}`,
-      HOME: this.home,
-      TEAMLEAD_CACHE: join(this.dir, "cache"),
-      TEAMLEAD_WAIT: "120", // Long enough for a computer that does a lot besides. Only what hangs takes this long.
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_SSH_COMMAND: join(here, "bin", "ssh"),
-      FAKE_GITHUB: join(this.dir, "github"),
-      TMPDIR: this.dir,
-    };
-    fs.writeFileSync(
-      join(this.home, ".gitconfig"),
-      "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n",
-    );
     this.git("init", "-q", "-b", "main");
     this.write({
       "package.json": '{"name":"app"}\n',
@@ -127,7 +305,7 @@ export class World {
     if (edit) {
       edit(state);
       fs.writeFileSync(`${file}.test`, JSON.stringify(state));
-      fs.renameSync(`${file}.test`, file); // In one step, because the stand-in can read it at any moment.
+      replace(`${file}.test`, file); // In one step, because the stand-in can read it at any moment.
     }
     return state;
   }
@@ -141,12 +319,6 @@ export class World {
   /** The file as the base branch has it after landing. */
   landed(file, branch = "main") {
     return this.git("show", `${branch}:${file}`);
-  }
-  close() {
-    // One by one, because find can only go into an unreadable folder once it was changed.
-    spawnSync("find", [this.dir, "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", ";"]);
-    // Checks in the background can still write here for a moment.
-    fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 20 });
   }
   /** Lets this shell script run before every push from the project. */
   beforePush(script) {
@@ -202,7 +374,7 @@ export class Agent {
     return result.out;
   }
   exec(command, args, cwd = this.cwd) {
-    return execFileSync(command, args, { cwd, env: this.shell, encoding: "utf8" });
+    return execFileSync(command === "sh" ? shell() : command, args, { cwd, env: this.shell, encoding: "utf8" });
   }
   async refuses(args, pattern, input) {
     const result = await this.try(args, input);
@@ -275,10 +447,15 @@ const PROVIDERS = {
 /** The TeamLead command in a task or message, as arguments. */
 function command(text) {
   const line =
-    text.match(/Run node '[^']+' (.*?)(?: and (?:follow|continue)| again\.|$)/i)?.[1] ??
+    text.match(/Run node '.*?tl\.mjs' (.*?)(?: and (?:follow|continue)| again\.|$)/i)?.[1] ??
     assert.fail(`no command in: ${text}`);
-  return [...line.matchAll(/'([^']*)'|(\S+)/g)].map((match) => match[1] ?? match[2]);
+  return words(line);
 }
+/** The words of a printed command, some of them in quotes. */
+export const words = (text) =>
+  text
+    .match(/(?:'[^']*'|\\'|[^\s'])+/g)
+    .map((word) => word.replace(/'([^']*)'|\\(')/g, (_, inside, quote) => inside ?? quote));
 
 /** The T3 calls in a command's output. */
 export const calls = (out, tool) =>
@@ -335,7 +512,7 @@ export async function launchAll(agent, out) {
 
 /** Writes files in the worker's checkout and commits them. */
 export function commit(worker, files, message = "Work") {
-  const dir = worker.brief.match(/WHERE YOU WORK\n {2}(.*)/)?.[1] ?? worker.cwd;
+  const dir = resolve(worker.brief.match(/WHERE YOU WORK\n {2}(.*)/)?.[1] ?? worker.cwd);
   worker.dir = dir;
   worker.world.write(files, dir);
   worker.world.gitIn(dir, "add", "-A");
@@ -382,7 +559,8 @@ export const hurried = (agent) => agent.world.agent(agent.thread, agent.cwd, { .
 export function jobs(w) {
   const dir = join(w.env.TEAMLEAD_CACHE, "jobs");
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /^[0-9a-f]{32}\.json$/.test(name)) : [];
-  return files.map((name) => JSON.parse(fs.readFileSync(join(dir, name), "utf8")));
+  const read = (name) => JSON.parse(fs.readFileSync(join(dir, name), "utf8"));
+  return files.map(read).map((job) => ({ ...job, dir: resolve(job.dir) })); // Git writes paths with "/" on Windows.
 }
 
 /** Files for a check that waits while "hold" exists beside the project, so a test decides what happens during it. */

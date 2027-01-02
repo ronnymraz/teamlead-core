@@ -1,0 +1,2 @@
+# Shell scripts and the files that the tests compare need these line endings on Windows as well.
+* text=auto eol=lf
