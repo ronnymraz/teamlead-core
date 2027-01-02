@@ -3,6 +3,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { schedule } from "../.github/schedule.mjs";
 import { describe, test } from "./suite.mjs";
 import { execAsync, execFileSync, shell, spawn, spawnSync } from "./tools.mjs";
 import { begin, change, checking, commit, HELD, hold, jobs, sandbox, until, words, world } from "./world.mjs";
@@ -45,6 +46,35 @@ describe("the sandbox of a test", { concurrency: 3 }, () => {
     assert.equal(w.lead.exec("gh", ["--version"]).trim(), "gh version 2.0.0");
     assert.equal(w.lead.exec("ssh", ["-G", "github-work"]).trim(), "hostname github.com");
     assert.throws(() => w.git("ls-remote", "https://github.com/acme/app"), /transport 'https' not allowed/);
+  });
+
+  test("Git finds the same helpers inside the sandbox", (t) => {
+    const w = world(t);
+    const env = { ...w.env, PATH: process.env.PATH };
+    const helpers = execFileSync("git", ["--exec-path"], { env, cwd: w.root, encoding: "utf8" });
+    assert.equal(w.git("--exec-path"), helpers.trim());
+  });
+
+  test("concurrent projects have independent checkouts, settings and GitHub repositories", async (t) => {
+    const first = world(t, { github: true, settings: { check: "none" } });
+    const second = world(t, { github: true });
+    const push = async (w, text) => {
+      w.commitAsOwner({ "base.txt": text });
+      w.github((state) => (state.title = text));
+      const child = w.start("git", ["push", "-q"], { cwd: w.root, env: w.env });
+      assert.deepEqual(await once(child, "close"), [0, null]);
+      assert.equal(w.gitIn(join(w.env.FAKE_GITHUB, "acme/app.git"), "show", "main:base.txt"), text);
+      assert.equal(w.github().title, text);
+    };
+    await Promise.all([push(first, "one"), push(second, "two")]);
+    await first.close();
+    assert.equal(second.git("config", "--local", "teamlead.check"), "sh check.sh");
+    assert.equal(second.git("status", "--porcelain"), "");
+    const fresh = world(t, { github: true });
+    assert.equal(fresh.git("diff-files", "--name-only"), "");
+    fresh.git("fetch", "-q");
+    assert.equal(fresh.landed("base.txt", "@{upstream}"), "one\ntwo\nthree\nfour\nfive");
+    assert.deepEqual(fresh.github(), { pulls: [] });
   });
 
   test("the GitHub stand-in receives stdin unchanged through EOF and can ignore an open pipe", async (t) => {
@@ -162,30 +192,96 @@ await w.close();\n`,
     assert.ok(alive(other.pid));
   });
 
-  test("Windows shards run each case once and report an early failure even after a passing file", (t) => {
+  test("the hosted schedules partition the suite and balance the measured case times", () => {
+    const files = fs
+      .readdirSync(join(project, "test"))
+      .filter((file) => file.endsWith(".test.mjs"))
+      .sort();
+    for (const [os, count, parallel] of [
+      ["macos", 3, 3],
+      ["windows", 16, 3],
+    ]) {
+      const runners = schedule(files, os, count);
+      assert.equal(runners.length, count);
+      assert.ok(runners.every((runner) => runner.length === parallel));
+      const lanes = runners.flat();
+      const times = lanes.map((lane) => lane.seconds);
+      assert.ok(Math.max(...times) <= 1.1 * Math.min(...times), `${os} estimates: ${times}`);
+      for (const file of files) {
+        const masks = lanes.map((lane) => lane.files.get(file)).filter(Boolean);
+        assert.ok(masks.length, file);
+        if (masks.length > 1) {
+          const source = fs.readFileSync(join(project, "test", file), "utf8");
+          assert.match(source, /import .*\btest\b.* from "\.\/suite\.mjs"/, file);
+        }
+        for (const index of masks[0].keys()) {
+          assert.equal(masks.filter((mask) => mask[index]).length, 1, `${os} ${file} case ${index}`);
+        }
+      }
+    }
+  });
+
+  test("CI runs generated cases and new files exactly once and keeps failures from any process", (t) => {
     const w = world(t);
-    const runner = join(project, ".github/windows-tests.mjs");
+    const runner = join(project, ".github/tests.mjs");
     w.write({
       "test/suite.mjs": fs.readFileSync(join(project, "test/suite.mjs")),
       "test/flow.test.mjs": `
         import { describe, test } from "./suite.mjs";
         describe("generated", { concurrency: 6 }, () => {
-          for (let i = 0; i < 5; i++) test("case-" + i, () => {
+          for (let i = 0; i < 90; i++) test("case-" + i, () => {
             if (i === 0) throw new Error("first case failed");
           });
         });`,
-      "test/new.test.mjs": 'import { test } from "node:test"; test("case-5", () => {});',
-      "test/other.test.mjs": 'import { test } from "node:test"; test("case-6", () => {});',
+      "test/new.test.mjs": 'import { test } from "node:test"; test("case-90", () => {});',
+      "test/other.test.mjs": 'import { test } from "./suite.mjs"; test("case-91", () => {});',
     });
-    const run = (n) => spawnSync(process.execPath, [runner, n, "2"], { cwd: w.root, env: w.env, encoding: "utf8" });
-    const first = run("1");
-    const second = run("2");
-    assert.equal(first.status, 1, first.stderr);
-    assert.equal(second.status, 0, second.stderr);
-    assert.match(first.stdout, /first case failed[\s\S]*ok 1 - case-6/);
-    const cases = (result) => Array.from(result.stdout.matchAll(/# Subtest: case-(\d+)/g), (match) => Number(match[1]));
-    assert.deepEqual(cases(first), [0, 2, 4, 6]);
-    assert.deepEqual(cases(second), [1, 3, 5]);
-    assert.notEqual(run("0").status, 0);
+    const run = (...args) =>
+      spawnSync(process.execPath, [runner, ...args], { cwd: w.root, env: w.env, encoding: "utf8" });
+    for (const os of ["macos", "windows"]) {
+      const results = ["1", "2"].map((n) => run(os, n, "2"));
+      for (const { status, stdout, stderr } of results) {
+        assert.match(stdout, /# Subtest: case-/, stderr);
+        assert.equal(status, stdout.includes("first case failed") ? 1 : 0, stdout + stderr);
+      }
+      const output = results.map((r) => r.stdout).join("");
+      assert.match(output, /first case failed/);
+      const cases = Array.from(output.matchAll(/# Subtest: case-(\d+)/g), (match) => Number(match[1]));
+      assert.deepEqual(
+        cases.sort((a, b) => a - b),
+        Array.from({ length: 92 }, (_, i) => i),
+      );
+    }
+    assert.notEqual(run("windows", "0", "2").status, 0);
+    assert.notEqual(run("macos", "3", "2").status, 0);
+  });
+
+  test("an idle CI process can run a file queued behind a busy one", (t) => {
+    const w = world(t);
+    // Equal estimates put d behind a. Once b and c finish, one must take d to release a.
+    for (const [here, other] of [
+      ["a", "d"],
+      ["b", "c"],
+      ["c", "b"],
+      ["d", "a"],
+    ]) {
+      w.write({
+        [`test/${here}.test.mjs`]: `
+        import fs from "node:fs";
+        import { test } from "node:test";
+        test("wait for the other file", { timeout: 15000 }, async (t) => {
+          fs.writeFileSync("${here}", "");
+          while (!fs.existsSync("${other}") && !t.signal.aborted) await new Promise(done => setTimeout(done, 20));
+        });`,
+      });
+    }
+    const run = spawnSync(process.execPath, [join(project, ".github/windows-tests.mjs"), "1", "1"], {
+      cwd: w.root,
+      env: w.env,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    for (const file of ["a", "b", "c", "d"]) assert.ok(fs.existsSync(join(w.root, file)));
   });
 });

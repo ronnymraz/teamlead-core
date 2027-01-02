@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { said, tail } from "../teamlead-v2/jobs.mjs";
-import { execAsync, execFileSync, replace, shell, spawn, spawnSync, WINDOWS } from "./tools.mjs";
+import { execAsync, execFileSync, replace, shell, spawn, spawnSync, systemGit, WINDOWS } from "./tools.mjs";
 
 export const TL = fileURLToPath(new URL("../teamlead-v2/tl.mjs", import.meta.url));
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -23,6 +23,12 @@ export const word = (path) => quoted(WINDOWS ? path.replaceAll("\\", "/") : path
 export const linkFolder = (name) =>
   `node -e 'fs.rmSync(process.argv[1], { force: true }); fs.symlinkSync(path.join(process.env.TEAMLEAD_MAIN, process.argv[1]), process.argv[1], "junction")' ${name}`;
 
+function temporaryFolder(prefix) {
+  const dir = fs.mkdtempSync(join(TEMP, prefix));
+  process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 }));
+  return dir;
+}
+
 /**
  * A folder with programs that start the stand-ins for gh and ssh, made once for all tests of a file. The stand-ins
  * themselves can be in a folder that a PATH cannot name, or may not be executable there. Where these programs do not
@@ -32,15 +38,19 @@ const standIns = () => (programs ??= buildPrograms());
 let programs;
 function buildPrograms() {
   assert.ok(!TEMP.includes(delimiter), `The tests cannot use ${TEMP}, because a PATH cannot name it.`);
-  const dir = fs.mkdtempSync(join(TEMP, "teamlead-bin-"));
-  process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 }));
+  const dir = temporaryFolder("teamlead-bin-");
   const starts = { gh: process.execPath, ssh: shell() };
   if (WINDOWS) compile(dir, starts);
-  else
-    for (const [name, program] of Object.entries(starts)) {
-      const script = `#!/bin/sh\nexec ${quoted(program)} ${quoted(join(here, "bin", name))} "$@"\n`;
+  else {
+    const launch = (name, ...args) => {
+      const script = `#!/bin/sh\nexec ${args.map(quoted).join(" ")} "$@"\n`;
       fs.writeFileSync(join(dir, name), script, { mode: 0o755 });
-    }
+    };
+    for (const [name, program] of Object.entries(starts)) launch(name, program, join(here, "bin", name));
+    // Apple Git locates its helpers and templates from the executable path. A symlink loses that path.
+    const git = systemGit(dir);
+    if (git) launch("git", git);
+  }
   const said = (name, ...args) => execFileSync(join(dir, WINDOWS ? `${name}.exe` : name), args, { encoding: "utf8" });
   assert.equal(said("gh", "--version").trim(), "gh version 2.0.0");
   assert.equal(said("ssh", "-G", "github-test").trim(), "hostname github.com");
@@ -209,6 +219,10 @@ const AGENTS = {
   judge: "antigravity gemini-4-neon high, cursor grok-4.7 high",
 };
 
+// One pristine copy per test file for each kind of project. Only Git repositories go in here, never a test's home,
+// cache, processes or GitHub state. cpSync gives every test its own files, including Git objects.
+const originals = new Map();
+
 export class World extends Sandbox {
   setUp({ files = {}, github = false, settings = {} } = {}) {
     super.setUp();
@@ -217,6 +231,27 @@ export class World extends Sandbox {
     this.expectedFailures = new Set();
     this.tracked = [];
     this.prefix = "t3"; // People can set another one for the branches that T3 makes.
+    if (Object.keys(files).length) this.createProject(files, github, settings);
+    else {
+      this.copyProject(github);
+      this.applySettings(this.root, settings);
+    }
+    this.lead = this.agent("lead-thread", this.root);
+  }
+  copyProject(github) {
+    const original = originals.get(github);
+    if (original) {
+      fs.cpSync(original, this.dir, { recursive: true });
+      this.git("update-index", "--refresh"); // The index still has the original files' timestamps and inode numbers.
+      return;
+    }
+    this.createProject({}, github);
+    const dir = temporaryFolder("teamlead-original-");
+    fs.cpSync(this.root, join(dir, "app"), { recursive: true });
+    if (github) fs.cpSync(this.env.FAKE_GITHUB, join(dir, "github"), { recursive: true });
+    originals.set(github, dir);
+  }
+  createProject(files, github, settings) {
     fs.mkdirSync(this.root);
     this.git("init", "-q", "-b", "main");
     this.write({
@@ -229,14 +264,13 @@ export class World extends Sandbox {
     this.git("commit", "-qm", "Start");
     if (github) {
       const bare = join(this.env.FAKE_GITHUB, "acme", "app.git");
-      fs.mkdirSync(join(this.env.FAKE_GITHUB, "acme"), { recursive: true });
-      this.git("clone", "-q", "--bare", this.root, bare);
+      // A bare clone would remember the absolute path of the first test's checkout as its origin.
+      this.git("init", "-q", "--bare", "-b", "main", bare);
       this.git("remote", "add", "origin", "git@github.com:acme/app.git");
+      this.git("push", "-qu", "origin", "main");
       this.git("fetch", "-q", "origin");
-      this.git("branch", "-q", "--set-upstream-to=origin/main");
     }
     this.configure(this.root, settings);
-    this.lead = this.agent("lead-thread", this.root);
   }
   git(...args) {
     return this.gitIn(this.root, ...args);
@@ -251,8 +285,10 @@ export class World extends Sandbox {
   }
   /** Gives a repository the settings that the tests expect. */
   configure(dir, settings = {}) {
-    for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
-      this.gitIn(dir, "config", `teamlead.${name}`, value);
+    this.applySettings(dir, { check: "sh check.sh", ...AGENTS, ...settings });
+  }
+  applySettings(dir, settings) {
+    for (const [name, value] of Object.entries(settings)) this.gitIn(dir, "config", `teamlead.${name}`, value);
   }
   /**
    * Another repository, beside this one or at a path in it. A tracked one belongs to the T3 project, so T3 gives each
@@ -380,6 +416,27 @@ export class Agent {
     assert.ok(result.ok, `tl ${args} failed:\n${result.out}`);
     return result.out;
   }
+  /** Follow an explicit request to repeat start or finish, once for setup and once for the check. */
+  async throughChecks(args) {
+    let out = await this.tl(args);
+    for (const pending of [
+      /^(Still running|The checkout is still being prepared)\./,
+      /^The checks are not done yet:/,
+    ]) {
+      if (!pending.test(out.split("\n").at(-1)) || !out.endsWith("Run the same command again.")) continue;
+      // TeamLead can make a worker checkout outside the directory where T3 launched it.
+      let dir = this.dir;
+      if (!dir) {
+        const [run, id] = this.first[this.first.indexOf("start") + 1].split("/");
+        dir = resolve(this.world.run(run).changes.find((change) => change.id === id).dir);
+      }
+      await until("the worker's job ends", () =>
+        jobs(this.world).every((job) => job.dir !== dir || job.status !== "running"),
+      );
+      out = await this.tl(args);
+    }
+    return out;
+  }
   /** For tests that need the landing result. Use tl("go") to observe a single invocation. */
   async goToResult({ out, fails, limit = 12, workers, sendTo, waitingForOK } = {}) {
     let sent = false;
@@ -470,7 +527,7 @@ export class Agent {
     Object.assign(child, { target, branch, parent: this });
     child.first = command(task);
     this.children[thread] = child;
-    child.brief = await child.tl(child.first);
+    child.brief = await child.throughChecks(child.first);
     return child;
   }
   /** Before a turn begins, T3 makes the checkouts again that were removed, here on the branch that it made for them. */
@@ -582,7 +639,8 @@ export function commit(worker, files, message = "Work") {
 /** Runs finish and launches or messages whoever it names. */
 export async function hand(worker, args = "finish") {
   const agents = [];
-  for (const call of calls(await worker.tl(args)))
+  const out = await worker.throughChecks(args);
+  for (const call of calls(out))
     agents.push(call.tool === "delegate_task" ? await worker.launch(call) : await worker.send(call));
   return agents;
 }
@@ -651,7 +709,8 @@ export function landingWait(out, waitingForOK) {
 }
 
 /** Names reported by go, in order, without the optional pull request URLs. */
-export const landedIds = (out) => out.match(/^LANDED  (.+?)(?: \(.*\))?$/m)?.[1].split(", ") ?? [];
+export const landedIds = (out) =>
+  Array.from(out.matchAll(/^LANDED  (.+?)(?: \(.*\))?$/gm), (match) => match[1].split(", ")).flat();
 
 // A reviewer can still be preparing its checkout until landing itself ends it.
 const landingJobs = (w) =>

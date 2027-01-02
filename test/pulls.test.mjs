@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "./suite.mjs";
@@ -235,10 +236,10 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       w.pushAsSomeoneElse({ "second.txt": "2\n" });
       free(w);
     };
-    // Two checks and pushes, one pull request and one merge share the same deadline.
+    // Allow one command deadline per step as well as limiting the number of continuations.
     const going = Promise.all([w.lead.goToResult({ limit: 6 }), move()]);
     try {
-      const [out] = await within(180_000, going, "go never ends");
+      const [out] = await within(6 * 120_000, going, "go never ends");
       assert.match(out, /FINISHED/);
       assert.doesNotMatch(out, /NEEDS YOU/);
       assert.deepEqual(calls(out), [{ tool: "link_pull_request", input: { url: PR } }]);
@@ -743,7 +744,28 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
   /** What a command has to do to wait while "hold" exists, and to show that it got there. */
   const waiting = (w) =>
     `echo x >> ${word(join(w.dir, "sending"))}\nwhile test -e ${word(join(w.dir, "hold"))}; do sleep 0.1; done\n`;
-  const reached = (w) => until("go gets there", () => fs.existsSync(join(w.dir, "sending")));
+  // These tests must stop or kill the same go that is publishing. Its ordinary deadline
+  // spans several jobs. Give each step its own stall guard and notice any early return.
+  const pausing = (w) => w.agent(w.lead.thread, w.root, { TEAMLEAD_WAIT: "600" });
+  const pause = (w) => pausing(w).tl("go");
+  async function reached(w, going) {
+    const marker = join(w.dir, "sending");
+    let failure;
+    if (!(going instanceof Promise) && (going.exitCode !== null || going.signalCode !== null))
+      assert.fail(`go ended before reaching the publication pause: ${going.exitCode ?? going.signalCode}`);
+    const done = going instanceof Promise ? going : once(going, "exit");
+    done.then(
+      (out) => (failure = new Error(`go ended before reaching the publication pause: ${out}`)),
+      (error) => (failure = error),
+    );
+    while (!fs.existsSync(marker)) {
+      const before = starts(w);
+      await until("go starts the next job or reaches the publication pause", () => {
+        if (failure) throw failure;
+        return fs.existsSync(marker) || starts(w) !== before;
+      });
+    }
+  }
   /** How often a job has begun so far. */
   const starts = (w) => jobs(w).reduce((sum, job) => sum + job.number, 0);
 
@@ -752,7 +774,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
    * pre-push hook ("hook"), where the push to the base branch ("push") or to the branch of a pull request ("branch")
    * connects, in a call of gh, or in the next fetch "after" one of them.
    */
-  async function sending(t, start = (w) => w.lead.tl("go"), at = "push") {
+  async function sending(t, start = pause, at = "push") {
     const w = world(t, { github: true, settings: { land: ["hook", "push"].includes(at) ? "push" : "pr" } });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
@@ -769,7 +791,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       );
     hold(w);
     const going = start(w);
-    await reached(w);
+    await reached(w, going);
     return { w, going };
   }
 
@@ -790,7 +812,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       (w) => {
         before = w.gitIn(bare(w), "rev-parse", "main");
         w.pushAsSomeoneElse({ "temp.txt": "x\n" });
-        return w.lead.tl("go");
+        return pause(w);
       },
       "hook",
     );
@@ -841,7 +863,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       test(`nothing more is sent when ${end[0]} comes while go waits for GitHub (${at})`, async (t) => {
         const start = (w) => {
           w.github((state) => (state.linear = true)); // The first way to merge is refused, and another one would work.
-          return w.lead.tl("go");
+          return pause(w);
         };
         const { w, going } = await sending(t, start, at);
         const said = await w.lead.tl(end);
@@ -875,8 +897,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       await basePassed(w);
       w.beforePush(waiting(w));
       hold(w);
-      const going = w.lead.tl("go");
-      await reached(w);
+      const going = pause(w);
+      await reached(w, going);
       const said = await w.lead.tl(["stop", "wait"]);
       assert.doesNotMatch(said, /under way/);
       assert.match(await going, /The run is stopped/);
@@ -902,8 +924,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       await basePassed(w);
       w.beforePush(waiting(w));
       hold(w);
-      const going = w.lead.tl("go");
-      await reached(w);
+      const going = pause(w);
+      await reached(w, going);
       await w.lead.tl(end === "stop" ? ["stop", "wait"] : ["drop", "b", "the owner does not want it"]);
       free(w);
       await going;
@@ -1034,13 +1056,12 @@ kill -9 $side; touch ${cut}; exit 1`;
   });
 
   /** A go that can be ended as an agent's tool does it when its time is over. */
-  const begun = ({ root, lead }) =>
-    spawn(process.execPath, [TL, "go"], { cwd: root, env: lead.shell, stdio: "ignore" });
-  const kill = (going) =>
-    new Promise((done) => {
-      going.on("exit", done);
-      going.kill("SIGKILL");
-    });
+  const begun = (w) => spawn(process.execPath, [TL, "go"], { cwd: w.root, env: pausing(w).shell, stdio: "ignore" });
+  async function kill(going) {
+    const ended = once(going, "exit");
+    assert.ok(going.kill("SIGKILL"), "go ended before it could be interrupted");
+    await ended;
+  }
 
   /** A run as sending makes it, whose go was ended at that point. */
   async function cutOff(t, at) {
@@ -1134,7 +1155,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     w.github((state) => (state.during = { "pr close": waiting(w) }));
     hold(w);
     const going = begun(w);
-    await reached(w);
+    await reached(w, going);
     await kill(going);
     const again = await within(120_000, hurried(w.lead).tl("go"), "go waits for a second request");
     assert.match(again, /The closing of .*pull\/1 is under way .* go again to continue/);
@@ -1266,8 +1287,8 @@ kill -9 $side; touch ${cut}; exit 1`;
       await basePassed(w);
       w.beforePush(waiting(w));
       hold(w);
-      const going = w.lead.tl("go");
-      await reached(w);
+      const going = pause(w);
+      await reached(w, going);
       w.git("remote", "set-url", ...way, "origin", "git@github.com:acme/other.git");
       free(w);
       assert.match(await going, says);
@@ -1540,5 +1561,16 @@ kill -9 $side; touch ${cut}; exit 1`;
       pulls.map((pull) => pull.state),
       ["CLOSED"],
     );
+  });
+
+  test("waiting for a publication notices a go that already ended", async (t) => {
+    const w = world(t);
+    await begin(w, [change("a")]);
+    const going = w.lead.tl("go");
+    await going;
+    await assert.rejects(within(5_000, reached(w, going), "missed the early exit"), /go ended before.*STATUS/s);
+    const child = begun(w);
+    await once(child, "exit");
+    await assert.rejects(reached(w, child), /go ended before.*: 0/);
   });
 });

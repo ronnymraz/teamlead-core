@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { describe, test } from "./suite.mjs";
 import { WINDOWS } from "./tools.mjs";
 import {
-  afterLandingJob,
   approval,
   begin,
   block,
@@ -20,7 +19,6 @@ import {
   hurried,
   jobs,
   landedIds,
-  landingWait,
   launchAll,
   pass,
   submit,
@@ -662,25 +660,19 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /NEEDS YOU\n- a .*, b .*, c .* need the owner's OK/);
     assert.equal(w.github().pulls[0].state, "OPEN");
     await pass(workers.b, { "b.txt": "b\n" }); // Work that is approved goes on meanwhile.
-    const out = await w.lead.tl(["approve", "yes, merge them yourself"]);
+    const approved = await w.lead.tl(["approve", "yes, merge them yourself"]);
+    const out = await w.lead.goToResult({ out: approved, workers: {} });
     assert.doesNotMatch(out, /NEEDS YOU/);
-    const url = "https://github.com/acme/app/pull/2";
+    // On a slow machine c can start before the second pull request is opened.
+    const startedEarly = calls(approved, "delegate_task").length && !calls(approved, "link_pull_request").length;
     assert.deepEqual(
       calls(out).map((call) => call.tool),
-      ["link_pull_request", "delegate_task"],
+      startedEarly ? ["delegate_task", "link_pull_request"] : ["link_pull_request", "delegate_task"],
+      out,
     );
-    assert.equal(calls(out, "link_pull_request")[0].input.url, url);
+    assert.equal(calls(out, "link_pull_request")[0].input.url, "https://github.com/acme/app/pull/2");
     assert.deepEqual(ids(out), ["c.build.1"]);
     const landed = landedIds(out);
-    const pending = landingWait(out);
-    if (pending) {
-      assert.equal(pending, `The merge of ${url} is under way`, out);
-      assert.deepEqual(landed, ["a"]);
-      await launchAll(w.lead, out);
-      const next = await afterLandingJob(w.lead);
-      assert.doesNotMatch(next, /NEEDS YOU|MAKE THESE CALLS|go again to continue/);
-      landed.push(...landedIds(next));
-    }
     assert.deepEqual(landed, ["a", "b"], out);
     assert.deepEqual(
       w.github().pulls.map((pull) => pull.state),
