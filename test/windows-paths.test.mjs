@@ -35,7 +35,7 @@ test("background checks, Git and cleanup launch without a console", { timeout: 9
     workers: { a },
   } = await begin(w, [change("a")]);
   await pass(a, { "a.txt": "one" });
-  assert.match(await w.lead.tl("go"), /FINISHED/);
+  assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   const launches = fs.readFileSync(record, "utf8").split("\n");
   for (const name of ["git", "check-base", "run-job", "cleanup"]) assert.ok(launches.includes(name), name);
   assert.ok(launches.some((name) => /(?:powershell\.exe|^sh)$/i.test(name)));

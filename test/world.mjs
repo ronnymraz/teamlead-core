@@ -378,6 +378,11 @@ export class Agent {
     assert.ok(result.ok, `tl ${args} failed:\n${result.out}`);
     return result.out;
   }
+  /** For tests that need the landing result. Use tl("go") to observe a single invocation. */
+  async goThroughChecks(out) {
+    // Setup and check of the base, then setup and check of the combined tree.
+    return continueLanding(this, isLandingCheck, out ?? (await this.tl("go")), 4);
+  }
   exec(command, args, cwd = this.cwd) {
     return execFileSync(command === "sh" ? shell() : command, args, { cwd, env: this.shell, encoding: "utf8" });
   }
@@ -595,22 +600,33 @@ export function landingWait(out) {
 export const landedIds = (out) => out.match(/^LANDED  (.+?)(?: \(.*\))?$/m)?.[1].split(", ") ?? [];
 
 /** Resume after a job that must succeed. A reset can leave an earlier, already handled push failure. */
-export async function afterLandingJob(w) {
+export async function afterLandingJob(lead) {
+  const w = lead.world;
   await until("the landing job ends", () => jobs(w).every((job) => job.status !== "running"));
   for (const job of jobs(w)) if (!job.reported) assert.notEqual(job.status, "failed", job.log);
-  return w.lead.tl("go");
+  return lead.tl("go");
 }
 
+const isLandingCheck = (pending) =>
+  /^Checking \S+(, \S+)* together with the current \S+$/.test(pending) ||
+  /^Checking \S+ after the landing, because it also received other changes$/.test(pending) ||
+  /^Preparing the checkout for the pre-push hook of .+$/.test(pending);
+
 /** Follow go only when it asks us to wait for the expected job. */
-export async function continueLanding(w, expected, out, limit = 1) {
-  for (let step = 0; step < limit; step++) {
+export async function continueLanding(lead, expected, out, limit = 1) {
+  const landed = [];
+  for (let step = 0; ; step++) {
     const pending = landingWait(out);
     if (!pending) break;
-    assert.equal(pending, expected, out);
-    assert.doesNotMatch(out, /MAKE THESE CALLS/);
-    out = await afterLandingJob(w);
+    if (typeof expected === "string") assert.equal(pending, expected, out);
+    else if (!expected(pending)) break;
+    assert.doesNotMatch(out, /MAKE THESE CALLS|^You build |After the calls above, run/m);
+    assert.ok(step < limit, out);
+    // Each go names only what it landed itself. Keep those lines, including any pull request URLs.
+    landed.push(...(out.match(/^LANDED  .+$/gm) ?? []));
+    out = await afterLandingJob(lead);
   }
-  return out;
+  return [...landed, out].join("\n\n");
 }
 
 /** Waits for something that happens in the background. On a busy computer that can take a while. */

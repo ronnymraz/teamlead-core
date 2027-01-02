@@ -394,7 +394,7 @@ describe("project settings", { concurrency: 6 }, () => {
     w.git("config", "branch.their-branch.remote", "contributor");
     w.git("config", "branch.their-branch.merge", "refs/heads/fix");
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     assert.equal(w.github().pulls[0].base, "main");
   });
 

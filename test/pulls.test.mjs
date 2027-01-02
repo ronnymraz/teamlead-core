@@ -52,7 +52,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await Promise.all([pass(workers.a, { "a.txt": "a\n" }), pass(workers.b, { "b.txt": "b\n" })]);
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goThroughChecks();
     assert.match(out, /FINISHED/);
     assert.deepEqual(
       calls(out).map((call) => [call.tool, call.input.url]),
@@ -73,7 +73,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.squash = true));
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+    assert.match(await w.lead.goThroughChecks(), /1 of 1 changes landed/);
     assert.equal(w.change("a").landed, w.github().pulls[0].merged);
   });
 
@@ -81,7 +81,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goThroughChecks();
     assert.match(out, /Ready for the owner: .*pull\/1/);
     assert.deepEqual(
       calls(out).map((call) => call.tool),
@@ -105,11 +105,11 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
-    const waiting = await w.lead.tl("go");
+    const waiting = await w.lead.goThroughChecks();
     assert.match(waiting, /Waiting for checks on .*pull\/1: ci\./);
     w.pushAsSomeoneElse({ "other.txt": "other\n" });
     w.github((state) => (state.checks = [{ name: "ci", conclusion: "SUCCESS" }]));
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     w.git("fetch", "-q");
     assert.equal(w.landed("other.txt", "origin/main"), "other");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
@@ -121,7 +121,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
     w.github((state) => (state.checks = [{ name: "windows", conclusion: "FAILURE" }]));
-    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: windows/);
+    assert.match(await w.lead.goThroughChecks(), /Checks failed on .*pull\/1: windows/);
     const [message] = calls(await w.lead.tl(["retry", "a", "The windows check needs CRLF."]), "t3_thread_send");
     await w.lead.send(message);
     assert.match(workers.a.brief, /The windows check needs CRLF/);
@@ -130,7 +130,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => Object.assign(state, { checks: [], behind }));
     await submit(await workers.a.send(calls(await workers.a.tl("finish"), "t3_thread_send")[0]), approval());
     await workers.a.tl("finish");
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     assert.equal(w.github().pulls.length, 1, "the same pull request is used");
   });
 
@@ -139,14 +139,14 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
     w.github((state) => (state.loseReply = true));
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   });
 
   test("a closed pull request hands its changes to the lead", async (t) => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     w.github((state) => Object.assign(state.pulls[0], { state: "CLOSED" }));
     assert.match(await w.lead.tl("go"), /a: Its pull request was closed without merging/);
     const out = await w.lead.tl(["drop", "a", "the owner does not want it"]);
@@ -158,7 +158,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await w.lead.tl(["drop", "a", "changed my mind"]);
     assert.match(await w.lead.tl("go"), /FINISHED[\s\S]*Closed .*pull\/1/);
     assert.equal(w.github().pulls[0].state, "CLOSED");
@@ -168,7 +168,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "first\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     const head = w.change("a").head;
     await w.lead.send(calls(await w.lead.tl(["retry", "a", "Say second."]), "t3_thread_send")[0]);
     w.mergePull(1, head);
@@ -176,7 +176,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     commit(workers.a, { "a.txt": "second\n" });
     await submit(await workers.a.send(calls(await workers.a.tl("finish"), "t3_thread_send")[0]), approval());
     await workers.a.tl("finish");
-    assert.match(await w.lead.tl("go"), /pull\/2/);
+    assert.match(await w.lead.goThroughChecks(), /pull\/2/);
     w.mergePull(2);
     assert.match(await w.lead.tl("go"), /FINISHED/);
     w.git("fetch", "-q");
@@ -187,7 +187,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     const { head } = w.github().pulls[0];
     const extra = w.git("commit-tree", `origin/${"main"}^{tree}`, "-p", "origin/main", "-m", "theirs");
     w.git("push", "-q", "-f", "origin", `${extra}:refs/heads/${head}`);
@@ -201,7 +201,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     failing(w);
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e/);
+    assert.match(await w.lead.goThroughChecks(), /Checks failed on .*pull\/1: e2e/);
     const { commit: head } = w.run().landings[0];
     await pass(workers.b, { "b.txt": "b\n" });
     hold(w);
@@ -209,7 +209,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(waiting, /Checking a, b together/);
     w.mergePull(1, head);
     free(w);
-    const out = await continueLanding(w, "Checking b together with the current main", await w.lead.tl("go"));
+    const out = await continueLanding(w.lead, "Checking b together with the current main", await w.lead.tl("go"));
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
     assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
@@ -243,7 +243,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.linear = true));
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   });
 
   test("a conflict that only GitHub sees is solved by the merge that was already checked", async (t) => {
@@ -254,10 +254,10 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "NOTES.md": "# Notes\n- a\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner/);
     w.pushAsSomeoneElse({ "NOTES.md": "# Notes\n- other\n" });
     w.github((state) => (state.plainMerge = true));
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goThroughChecks();
     assert.doesNotMatch(out, /keeps moving/);
     assert.match(out, /Ready for the owner/);
   });
@@ -268,11 +268,11 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
     await pass(workers.a, { "a.txt": "one\ntwo\n" });
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
-    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    const { b } = await launchAll(w.lead, await w.lead.goThroughChecks());
     w.github((state) => (state.checks = []));
     assert.match(await w.lead.tl("go"), /LANDED {2}a/);
     await pass(b, { "a.txt": "one\nTWO\n" });
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goThroughChecks();
     assert.doesNotMatch(out, /conflicts/);
     assert.match(out, /FINISHED/);
     w.git("fetch", "-q");
@@ -285,7 +285,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "a\n" });
     w.beforePush("exec sh check.sh");
     w.write({ broken: "the owner is in the middle of something\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   });
 
   test("a pre-push hook finds what the check built, and behaves as it does for the owner", async (t) => {
@@ -294,7 +294,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
     w.beforePush('test -e built || echo "no build"\ntest -z "$CI" || echo "on a server"\ntest -e built -a -z "$CI"');
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   });
 
   test("setup installs the hooks that a push from the landing checkout needs, as it does for the owner", async (t) => {
@@ -309,7 +309,11 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.git("config", "core.hooksPath", "hooks");
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    const out = await continueLanding(w, "A new pull request in acme/app is under way", await w.lead.tl("go"));
+    const out = await continueLanding(
+      w.lead,
+      "A new pull request in acme/app is under way",
+      await w.lead.goThroughChecks(),
+    );
     assert.match(out, /FINISHED/);
     assert.equal(w.github().log.filter((entry) => entry === "pr create").length, 1);
     assert.ok(fs.existsSync(join(w.dir, "pushes")), "the hook did not run");
@@ -321,11 +325,11 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     await pass(a, { "a.txt": "a\n" });
     w.beforePush("test -e tool || { echo 'no tool'; exit 1; }");
     assert.match(
-      await w.lead.tl("go"),
+      await w.lead.goThroughChecks(),
       /NEEDS YOU\n- Running the pre-push hook of .*app for origin\/teamlead\/.* failed:\nno tool[\s\S]*new checkout[\s\S]*add that to setup: .*config setup/,
     );
     await w.lead.tl(["config", "setup", "touch tool"]);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   });
 
   test("a pre-push hook does not run while setup still prepares the checkout for it", async (t) => {
@@ -346,7 +350,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     }
     free(w);
     await until("setup ends", () => jobs(w).every((job) => job.status !== "running"));
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   });
 
   for (const land of ["push", "pr"])
@@ -358,9 +362,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       w.beforePush(
         `test -e built || { echo 'no build'; exit 1; }\nmkdir lock && test -e ${word(join(w.dir, "repaired"))}`,
       );
-      assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Running the pre-push hook .* failed/);
+      assert.match(await w.lead.goThroughChecks(), /NEEDS YOU\n- Running the pre-push hook .* failed/);
       fs.writeFileSync(join(w.dir, "repaired"), "");
-      assert.match(await w.lead.tl("go"), /FINISHED/);
+      assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     });
 
   test("a push that is tried again waits when the checks fail this time", async (t) => {
@@ -369,7 +373,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
     w.beforePush("exit 1");
-    assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Running the pre-push hook .* failed/);
+    assert.match(await w.lead.goThroughChecks(), /NEEDS YOU\n- Running the pre-push hook .* failed/);
     fs.writeFileSync(join(w.dir, "outage"), "");
     w.beforePush("exit 0");
     await within(180_000, w.lead.tl("go"), "go does not end");
@@ -381,7 +385,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
     w.beforePush(`if ${forced(w)}; then echo "never with force"; exit 1; fi`);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
   });
 
   test("a pull request does not bring back what the owner took off the base branch", async (t) => {
@@ -390,9 +394,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     await pass(a, { "a.txt": "a\n" });
     const before = w.gitIn(bare(w), "rev-parse", "main");
     w.pushAsSomeoneElse({ "temp.txt": "x\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/1/);
     w.gitIn(bare(w), "update-ref", "refs/heads/main", before);
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/2/);
     assert.equal(w.github().pulls[0].state, "CLOSED");
     w.mergePull(2);
     assert.match(await w.lead.tl("go"), /FINISHED/);
@@ -422,17 +426,17 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
     await pass(workers.a, { "a.txt": "a\n" });
-    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    const { b } = await launchAll(w.lead, await w.lead.goThroughChecks());
     await w.lead.tl(["drop", "a", "the owner does not want it"]);
     await pass(b, { "b.txt": "b\n" });
-    let out = await w.lead.tl("go");
+    let out = await w.lead.goThroughChecks();
     for (let tries = 0; w.change("b").state !== "passed"; tries++) {
       assert.ok(tries < 2, `b comes back every time: ${w.change("b").why}`);
       await w.lead.send(calls(out, "t3_thread_send")[0]);
       const rebase = b.brief.match(/"git (rebase --onto \w+ \w+)"/)?.[1];
       if (rebase) w.gitIn(b.dir, ...rebase.split(" "));
       await pass(b, rebase ? null : { "b.txt": `b${tries}\n` });
-      out = await w.lead.tl("go");
+      out = await w.lead.goThroughChecks();
     }
     assert.equal(w.gitIn(b.dir, "diff", "--name-only", w.change("b").reviewBase, w.change("b").head), "b.txt");
     w.mergePull(w.github().pulls.length, out.match(/expectedHeadSha":"(\w+)/)[1]);
@@ -448,7 +452,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
       const before = w.gitIn(bare(w), "rev-parse", "main");
       await pass(workers.a, { "a.txt": "a\n" });
-      const { b } = await launchAll(w.lead, await w.lead.tl("go")); // While a waits for the owner.
+      const { b } = await launchAll(w.lead, await w.lead.goThroughChecks()); // While a waits for the owner.
       w.mergePull(1, undefined, how);
       assert.match(await w.lead.tl("go"), /LANDED {2}a/);
       w.gitIn(bare(w), "update-ref", "refs/heads/main", before);
@@ -460,7 +464,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       );
       w.gitIn(b.dir, ...rebase.split(" "));
       await pass(b);
-      assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2/);
+      assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/2/);
       const files = w.gitIn(bare(w), "ls-tree", "--name-only", published(w, 2)).split("\n");
       assert.deepEqual([files.includes("a.txt"), files.includes("b.txt")], [false, true]);
     });
@@ -470,14 +474,14 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.git("push", "-q", "origin", "main:release");
     const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
     await pass(workers.a, { "a.txt": "a\n" });
-    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    const { b } = await launchAll(w.lead, await w.lead.goThroughChecks());
     w.mergePull(1);
     assert.match(await w.lead.tl("go"), /LANDED {2}a/);
     await w.lead.tl("config base release");
     await w.lead.tl("plan", { land: "ask" });
     await w.lead.tl(["approve", "into release"]);
     await pass(b, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/2/);
     const files = w.gitIn(bare(w), "ls-tree", "--name-only", published(w, 2)).split("\n");
     assert.ok(files.includes("a.txt") && files.includes("b.txt"), "it needs a to work");
   });
@@ -487,7 +491,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "ask" }, files: { ".github/workflows/wiki.yml": workflow } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner/);
     const started = Date.now();
     assert.match(await w.lead.tl("go"), /Ready for the owner/);
     assert.ok(Date.now() - started < 12_000, `took ${Date.now() - started} ms`);
@@ -516,7 +520,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
-    assert.equal(calls(await w.lead.tl("go"), "watch_pull_request").length, 1); // T3 stops before this call is made.
+    assert.equal(calls(await w.lead.goThroughChecks(), "watch_pull_request").length, 1); // T3 stops before this call is made.
     const again = await w.lead.tl("go");
     assert.match(again, /Waiting for checks on .*pull\/1: ci\./);
     assert.match(again, /watch_pull_request \{/, "nothing else wakes the lead");
@@ -527,12 +531,12 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
     failing(w);
-    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e/);
+    assert.match(await w.lead.goThroughChecks(), /Checks failed on .*pull\/1: e2e/);
     await w.lead.tl("plan", { changes: [change("repair")] });
     const { repair } = await launchAll(w.lead, await w.lead.tl("go"));
     await pass(repair, { "repair.txt": "ok\n" });
     passing(w);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     assert.equal(w.github().pulls.length, 1);
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main") + w.landed("repair.txt", "origin/main"), "aok");
@@ -544,7 +548,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "a\n" });
     w.git("push", "-q", "origin", "main:release");
     w.github((state) => (state.status = "BLOCKED"));
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     w.github((state) => {
       state.pulls[0].base = "release";
       state.status = "CLEAN";
@@ -556,7 +560,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const message = await w.lead.tl(["retry", "a", "Nothing to change. It only has to go into main."]);
     await w.lead.send(calls(message, "t3_thread_send")[0]);
     assert.match(await workers.a.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
   });
@@ -566,10 +570,10 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
     await pass(workers.b, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/1/);
     const before = published(w, 1);
     await w.lead.tl(["drop", "b", "not now"]);
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goThroughChecks();
     assert.equal(published(w, 1), before, "what was published stays as it was");
     assert.match(
       out,
@@ -590,12 +594,12 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.strict = true));
     failing(w);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     const before = published(w, 1);
     w.pushAsSomeoneElse({ "two.txt": "2\n" });
     await pass(workers.b, { "b.txt": "b\n" });
     assert.equal(w.change("b").next, "Lands next");
-    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e\. .* If one of a, b caused it/);
+    assert.match(await w.lead.goThroughChecks(), /Checks failed on .*pull\/1: e2e\. .* If one of a, b caused it/);
     assert.equal(w.github().pulls.length, 1);
     w.gitIn(bare(w), "merge-base", "--is-ancestor", before, published(w, 1)); // Fails when history was rewritten.
   });
@@ -605,7 +609,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
     const { workers } = await begin(w, [change("a"), change("b", { after: ["a"] })]);
     await pass(workers.a, { "a.txt": "a\n" });
-    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    const { b } = await launchAll(w.lead, await w.lead.goThroughChecks());
     await direct(w, "a", "The review found a typo.");
     await pass(b, { "b.txt": "b\n" });
     assert.equal(w.change("b").next, "Lands after a");
@@ -616,7 +620,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { a, b, c } = (await begin(w, [change("a"), change("b"), change("c")])).workers;
     await pass(a, { "a.txt": "a\n" });
     await pass(b, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
     const before = published(w, 1);
     await pass(c, { "c.txt": "c\n" });
     await w.lead.tl("go");
@@ -628,11 +632,11 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.deepEqual([published(w, 1), w.github().pulls.map((pull) => pull.state)], [before, ["OPEN"]]);
     passing(w);
     await pass(a, { "a.txt": "better\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/1 \(Change a; Change b\)/);
     w.gitIn(bare(w), "merge-base", "--is-ancestor", before, published(w, 1)); // Fails when history was rewritten.
     assert.equal(w.gitIn(bare(w), "show", `${published(w, 1)}:a.txt`), "better");
     w.mergePull(1);
-    assert.match(await w.lead.tl("go"), /LANDED {2}a, b [\s\S]*Ready for the owner: .*pull\/2 \(Change c\)/);
+    assert.match(await w.lead.goThroughChecks(), /LANDED {2}a, b [\s\S]*Ready for the owner: .*pull\/2 \(Change c\)/);
   });
 
   /** A run whose change a has an open pull request when somebody breaks the base branch. Returns what repairs that. */
@@ -641,10 +645,10 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     passing(w);
     w.pushAsSomeoneElse({ broken: "x\n" });
-    assert.match(await w.lead.tl("go"), /The checks fail on main itself, so nothing can land/);
+    assert.match(await w.lead.goThroughChecks(), /The checks fail on main itself, so nothing can land/);
     const repair = async () => {
       await w.lead.tl("plan", { changes: [change("repair")] });
       const { repair } = await launchAll(w.lead, await w.lead.tl("go --anyway"));
@@ -659,7 +663,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
   test("a repair of the base branch joins a pull request that cannot merge without it", async (t) => {
     const { w, repair } = await broken(t, "pr");
     await repair();
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     assert.deepEqual(titles(w), ["Improve the app: MERGED"]);
   });
 
@@ -668,7 +672,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "base.txt": "a\n" });
     w.github((state) => (state.checks = [{ name: "ci", status: "IN_PROGRESS" }]));
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await pass(b, { "b.txt": "b\n" });
     w.pushAsSomeoneElse({ broken: "x\n" });
     await w.lead.tl("plan", { changes: [change("fix", { after: ["b"] })] });
@@ -688,7 +692,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
   test("with ask, a new pull request with the repair takes the place of one that cannot merge without it", async (t) => {
     const { w, repair } = await broken(t, "ask");
     await repair();
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2 \(Change a; Change repair\)/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/2 \(Change a; Change repair\)/);
     assert.deepEqual(titles(w), ["Change a: CLOSED", "Improve the app: OPEN"]);
     w.mergePull(2);
     assert.match(await w.lead.tl("go"), /FINISHED/);
@@ -700,13 +704,13 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.gitIn(a.cwd, "merge", "-q", "origin/main");
     assert.match((await a.try("finish")).out, /The checks failed/);
     await repair();
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2 \(Change repair\)/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/2 \(Change repair\)/);
     w.mergePull(2);
     assert.match(await w.lead.tl("go"), /LANDED {2}repair/);
     w.gitIn(a.cwd, "fetch", "-q");
     w.gitIn(a.cwd, "merge", "-q", "origin/main");
     await pass(a);
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/3 \(Change a\)/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/3 \(Change a\)/);
   });
 
   /** Runs a shell script before Git's side on GitHub answers. It finds the command of that side in $*. */
@@ -799,7 +803,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       const ran = `echo ran >> ${word(join(w.dir, "hooks"))}\n`;
       if (hook !== "no hook") w.beforePush(ran + (hook === "a hook" ? "" : forbids));
       let out = await w.lead.tl("go");
-      if (hook !== "no hook") out = await continueLanding(w, `The pre-push hook of ${w.root} is at work`, out, 2);
+      if (hook !== "no hook") out = await continueLanding(w.lead, `The pre-push hook of ${w.root} is at work`, out, 2);
       assert.match(out, /FINISHED/);
       w.git("fetch", "-q");
       assert.equal(w.landed("a.txt", "origin/main"), "a");
@@ -867,7 +871,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       failing(w);
       const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
       await pass(a, { "a.txt": "a\n" });
-      await w.lead.tl("go");
+      await w.lead.goThroughChecks();
       const before = published(w, 1);
       await pass(b, { "b.txt": "b\n" });
       w.beforePush(waiting(w));
@@ -886,10 +890,10 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     failing(w);
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await pass(b, { "b.txt": "b\n" });
     w.github((state) => (state.failOnce = { "pr edit": "HTTP 502: Bad Gateway" }));
-    assert.match(await w.lead.tl("go"), /Checks failed on .*pull\/1: e2e\. .* If one of a, b caused it/);
+    assert.match(await w.lead.goThroughChecks(), /Checks failed on .*pull\/1: e2e\. .* If one of a, b caused it/);
     assert.equal(w.github().pulls[0].title, "Change a");
     await w.lead.tl("go");
     const [pull] = w.github().pulls;
@@ -905,7 +909,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.github((state) => (state.queue = true));
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /It can be in a merge queue/);
+    assert.match(await w.lead.goThroughChecks(), /It can be in a merge queue/);
     assert.match(await w.lead.tl(["stop", "not now"]), /pull\/1 stays open\..*merge queue/);
     w.github((state) => delete state.queue);
     w.mergePull(1);
@@ -919,7 +923,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
       await pass(a, { "a.txt": "a\n" });
       if (both) await pass(b, { "b.txt": "b\n" });
-      await w.lead.tl("go");
+      await w.lead.goThroughChecks();
       const out = await w.lead.tl(["retry", "a", "The owner does not want this text."]);
       assert.equal(/pull\/1 stays open\..*merge queue/.test(out), !both, out);
       assert.equal(w.github().pulls[0].state, both ? "CLOSED" : "OPEN");
@@ -930,7 +934,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const plan = [change("a"), change("b", { repo: w.secondRepository("site"), after: ["a"] })];
     const { a } = (await begin(w, plan)).workers;
     await pass(a, { "a.txt": "a\n" });
-    const { b } = await launchAll(w.lead, await w.lead.tl("go"));
+    const { b } = await launchAll(w.lead, await w.lead.goThroughChecks());
     await pass(b, { "b.txt": "b\n" });
     assert.match(await w.lead.tl(["drop", "a", "not now"]), /b was planned after it and will go on without it/);
   });
@@ -939,7 +943,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const w = world(t, { github: true, files: HELD, settings: { land: "ask" } });
     const { a } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     w.mergePull(1);
     w.pushAsSomeoneElse({ "other.txt": "x\n" });
     hold(w);
@@ -961,7 +965,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       commit(a, { "a.txt": "a\n" });
       w.gitIn(a.dir, "tag", "-a", "v9", "-m", "made by the worker");
       await pass(a);
-      assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+      assert.match(await w.lead.goThroughChecks(), /1 of 1 changes landed/);
       assert.equal(w.gitIn(bare(w), "tag"), "");
     });
 
@@ -978,7 +982,7 @@ while test ! -e ${arrived} && kill -0 $side 2>/dev/null; do sleep 0.1; done
 test -e ${arrived} || { wait $side; exit; }
 kill -9 $side; touch ${cut}; exit 1`;
     whenConnecting(w, `case "$*" in *receive-pack*) ${side} ;; esac`);
-    assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+    assert.match(await w.lead.goThroughChecks(), /1 of 1 changes landed/);
   });
 
   test("a landing that was stopped while its branch was being pushed goes on from there", async (t) => {
@@ -1096,7 +1100,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
     await pass(b, { "b.txt": "b\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await w.lead.tl(["drop", "b", "not now"]);
     w.github((state) => (state.during = { "pr close": waiting(w) }));
     hold(w);
@@ -1129,7 +1133,7 @@ kill -9 $side; touch ${cut}; exit 1`;
       await pass(a, { "a.txt": "a\n" });
       w.beforePush("exit 0");
       const accept = refusing(w, "not now");
-      assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Pushing .* was refused:[\s\S]*not now/);
+      assert.match(await w.lead.goThroughChecks(), /NEEDS YOU\n- Pushing .* was refused:[\s\S]*not now/);
       const checks = () => jobs(w).filter((job) => job.kind === "check");
       const before = checks();
       accept();
@@ -1188,7 +1192,7 @@ kill -9 $side; touch ${cut}; exit 1`;
       const w = world(t, { github: true, settings: { land: "ask" } });
       const { workers } = await begin(w, [change("a")]);
       await pass(workers.a, { "a.txt": "a\n" });
-      await w.lead.tl("go");
+      await w.lead.goThroughChecks();
       await w.lead.tl(["stop", "wait"]);
       if (moved) {
         w.git("clone", "-q", "--bare", w.root, join(w.env.FAKE_GITHUB, "acme/next.git"));
@@ -1241,7 +1245,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const w = world(t, { github: true, settings: { land: "push" } });
     const { a } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    assert.match(await w.lead.goThroughChecks(), /LANDED {2}a/);
     w.git("remote", "set-url", "--push", "origin", "git@github.com:acme/other.git");
     await w.lead.tl(["drop", "b", "not needed"]);
     assert.match(await w.lead.tl("go"), /^FINISHED[\s\S]*1 of 2 changes landed[\s\S]*behind origin\/main/);
@@ -1251,7 +1255,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     const before = w.gitIn(bare(w), "rev-parse", "main");
     w.mergePull(1);
     w.gitIn(bare(w), "update-ref", "refs/heads/main", before);
@@ -1264,14 +1268,14 @@ kill -9 $side; touch ${cut}; exit 1`;
     w.git("push", "-q", "origin", "main:release");
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     w.mergePull(1);
     await w.lead.tl("config base release");
     await w.lead.tl("plan", { land: "ask" });
     assert.match(await w.lead.tl(["approve", "into release"]), /Ready for the owner: .*pull\/2/);
     assert.equal(w.github().pulls[1].base, "release");
     w.mergePull(2);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/release"), "a");
   });
@@ -1280,7 +1284,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await w.lead.tl("plan", { land: "local" });
     assert.match(await w.lead.tl(["approve", "keep it on this Mac"]), /FINISHED[\s\S]*Closed .*pull\/1/);
     assert.equal(w.github().pulls[0].state, "CLOSED");
@@ -1295,7 +1299,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const hook = `#!/bin/sh\necho x >> ${word(join(w.dir, "pushes"))}\ngit update-ref refs/heads/main ${main}\n`;
     fs.writeFileSync(join(bare(w), "hooks/post-receive"), hook, { mode: 0o755 });
     assert.match(
-      await w.lead.tl("go"),
+      await w.lead.goThroughChecks(),
       /NEEDS YOU\n- .*was pushed to origin\/main, but fetching main .* does not show it/,
     );
     assert.equal(fs.readFileSync(join(w.dir, "pushes"), "utf8"), "x\n");
@@ -1328,12 +1332,12 @@ kill -9 $side; touch ${cut}; exit 1`;
     w.github((state) => (state.squash = true));
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n", "base.txt": "one\ntwo\nTHREE\nfour\nfive\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await direct(w, "a", "Leave three as it was.");
     w.mergePull(1, undefined, "--squash");
     await w.lead.tl("go");
     await pass(a, { "base.txt": "one\ntwo\nthree\nfour\nfive\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     w.mergePull(2, undefined, "--squash");
     assert.match(await w.lead.tl("go"), /FINISHED/);
     w.git("fetch", "-q");
@@ -1351,7 +1355,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const merge = b.brief.match(/"git (merge \w+)"/)[1].split(" ");
     assert.throws(() => w.gitIn(b.dir, ...merge));
     await pass(b, { "base.txt": lines(10, "a") }); // It needs the limit that it started with.
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     w.git("fetch", "-q");
     assert.equal(w.landed("base.txt", "origin/main"), lines(10, "a").trim());
   });
@@ -1365,7 +1369,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     assert.match(await w.lead.tl("go"), AGAIN);
     fs.renameSync(join(w.dir, "away"), bare(w));
     w.github((state) => (state.failOnce = { "pr view": "HTTP 502: Bad Gateway" }));
-    assert.match(await w.lead.tl("go"), AGAIN);
+    assert.match(await w.lead.goThroughChecks(), AGAIN);
     const moved = "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)";
     w.github((state) => (state.failOnce = { "pr merge": moved }));
     assert.match(await w.lead.tl("go"), /FINISHED/, "this one is tried again at once");
@@ -1376,13 +1380,13 @@ kill -9 $side; touch ${cut}; exit 1`;
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
     await pass(b, { "b.txt": "b\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await w.lead.tl(["drop", "b", "not now"]);
     w.github((state) => (state.failOnce = { "pr close": "HTTP 502: Bad Gateway" }));
     const out = await w.lead.tl("go");
     assert.match(out, /NEEDS YOU\n- Could not close .*pull\/1\. Dropped: b\.[\s\S]*go again/);
     assert.equal(w.change("a").next, "A new pull request takes the place of the open one");
-    assert.match(await w.lead.tl("go"), /Ready for the owner: .*pull\/2/);
+    assert.match(await w.lead.goThroughChecks(), /Ready for the owner: .*pull\/2/);
     assert.equal(w.github().pulls[0].state, "CLOSED");
   });
 
@@ -1390,7 +1394,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await direct(w, "a", "Say it nicer.");
     w.mergePull(1);
     assert.match(
@@ -1409,7 +1413,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const w = world(t, { github: true, settings: { land: "ask" } });
     const { a } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goThroughChecks();
     await w.lead.tl(["retry", "a", "Say it nicer.", "--fresh"]); // Its next worker never starts.
     await w.lead.tl(["drop", "a", "good enough"]);
     w.mergePull(1);
@@ -1430,7 +1434,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     w.gitIn(b.dir, "add", "base.txt");
     w.gitIn(b.dir, "-c", "core.editor=true", "rebase", "--continue");
     await pass(b);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     w.git("fetch", "-q");
     assert.equal(w.landed("base.txt", "origin/main"), "from a and b");
   });
@@ -1445,7 +1449,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     assert.throws(() => w.gitIn(a.dir, "merge", "origin/main"));
     await pass(a, { "base.txt": "from both\n" });
     assert.match(
-      await w.lead.tl("go"),
+      await w.lead.goThroughChecks(),
       /NEEDS YOU\n- GitHub did not merge .*pull\/1: [\s\S]*only allows rebase merging, .*a merge resolved conflicts\. The owner can/,
     );
   });
@@ -1456,7 +1460,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     await pass(a, { "a.txt": "a\n" });
     const checks = [{ context: "ci/circleci: test", state: "PENDING" }];
     w.github((state) => (state.late = { looks: 1, checks }));
-    assert.match(await w.lead.tl("go"), /Waiting for checks on .*pull\/1: ci\/circleci: test\./);
+    assert.match(await w.lead.goThroughChecks(), /Waiting for checks on .*pull\/1: ci\/circleci: test\./);
     assert.equal(w.github().pulls[0].state, "OPEN");
   });
 
@@ -1466,7 +1470,7 @@ kill -9 $side; touch ${cut}; exit 1`;
       const { a } = (await begin(w, [change("a")])).workers;
       await pass(a, { "a.txt": "a\n" });
       w.beforePush("echo 'lint: a.txt line 1 is bad'\nexit 1");
-      const out = await w.lead.tl("go");
+      const out = await w.lead.goThroughChecks();
       assert.match(out, /NEEDS YOU\n- Running the pre-push hook .* failed:\nlint: a\.txt line 1 is bad/);
       assert.match(out, /Then run .* go again/);
     });

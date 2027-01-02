@@ -48,7 +48,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
     assert.deepEqual(checks(w), []);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     assert.equal(checks(w).length, 1);
     assert.match(w.github().pulls[0].body, /touch built.*passed on/);
   });
@@ -59,7 +59,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     const { guide } = (await begin(w, [prose])).workers;
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /Running the pre-push hook .* failed:\nrelease frozen/);
+    assert.match(await w.lead.goThroughChecks(), /Running the pre-push hook .* failed:\nrelease frozen/);
     assert.equal(checks(w).length, 1);
     assert.equal(jobs(w).find((entry) => entry.kind === "hook").number, 2);
     assert.equal(w.change("guide").state, "passed");
@@ -103,7 +103,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     w.commitAsOwner({ "new.js": "code\n" });
     w.git("push", "-q", "origin", "HEAD:refs/heads/other");
     w.github((state) => Object.assign(state, { status: "CLEAN", beforeMerge: w.git("rev-parse", "HEAD") }));
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     assert.equal(checks(w).length, 1);
   });
 
@@ -128,7 +128,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     await pass(other, { "docs/help.md": "Hello\n", "app.js": "code\n" });
     assert.ok(w.change("other").checked);
     assert.equal(checks(w).length, 1);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goThroughChecks(), /FINISHED/);
     assert.equal(checks(w).length, 2);
     const [pull] = w.github().pulls;
     assert.match(pull.body, /Change other.*reviewed by/);
