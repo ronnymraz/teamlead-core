@@ -260,6 +260,50 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     assert.throws(() => w.landed("a.txt", "origin/main"));
   });
 
+  test("new direction for what waits needs a new answer, and waking its worker does not", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { lead } = outside(w).launch(start);
+    await lead.tl("plan", plan(change("a")));
+    await launchAll(lead, await lead.tl(["approve", "yes"]));
+    const first = codeOf(await lead.tl("plan", { land: "push" }));
+    await lead.tl(["allow", "Grok Bot", "--plan", first, "Grok Bot can decide on this exact plan"]);
+    await lead.tl(["retry", "a"]);
+    assert.equal(codeOf(await lead.tl("status")), first);
+    await lead.tl(["retry", "a", "Put all records into it, not only the newest."]);
+    const second = codeOf(await lead.tl("status"));
+    for (const how of [VIA, BY])
+      await lead.refuses(["approve", "--plan", first, ...how, "yes"], new RegExp(`plan ${second} waits now`));
+    assert.equal(w.run().agreed[w.root].land, "ask");
+  });
+
+  test("whatever changes in the work that an addition builds on, its code changes as well", async (t) => {
+    const w = world(t);
+    const { lead } = outside(w).launch(start);
+    await lead.tl("plan", plan(change("export"), change("backup", { after: ["export"] })));
+    const first = await launchAll(lead, await lead.tl(["approve", "yes"]));
+    let code = codeOf(await lead.tl("plan", { changes: [change("purge", { risk: "high", after: ["backup"] })] }));
+    const same = async () => assert.equal(codeOf(await lead.tl("status")), code);
+    const renewed = async () => {
+      const old = code;
+      code = codeOf(await lead.tl("status"));
+      await lead.refuses(["approve", "--plan", old, ...VIA, "yes"], new RegExp(`plan ${code} waits now`));
+    };
+    await lead.tl(["retry", "export"]);
+    await same();
+    await lead.tl(["retry", "export", "Leave out the invoices."]); // Two steps before the purge.
+    await renewed();
+    await first.export.tl(first.export.first); // It reads the new direction.
+    await pass(first.export, { "export.txt": "x\n" });
+    const { backup } = await launchAll(lead, await lead.tl("go"));
+    await same(); // It landed, as it was planned.
+    await lead.tl(["retry", "backup", "Keep only the newest one."]);
+    await renewed();
+    await backup.tl(backup.first);
+    await pass(backup, { "src/auth/backup.txt": "b\n" }); // Its files turn out to be risky.
+    await renewed();
+    assert.equal(w.change("purge").state, "planned");
+  });
+
   test("an answer from before a stop starts nothing after it", async (t) => {
     const w = world(t);
     const { lead } = outside(w).launch(start);
