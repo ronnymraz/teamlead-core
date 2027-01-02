@@ -11,6 +11,7 @@ import {
   mainCheckout,
   nativePath,
   openRuns,
+  projectsOf,
   samePath,
   sleep,
   startedIn,
@@ -37,6 +38,9 @@ const nameOf = (run, { id, attempt }) => `${run.id}_${id}${attempt > 1 ? `.${att
 // An interrupted start may reuse a branch. Only a branch we created has this first reflog entry.
 const created = (run, branch) => `TeamLead created ${branch} for the run started at ${run.createdAt}`;
 
+// A secondary repository can also have runs of its own or belong to another project.
+const relatedRuns = (run, change) => [...new Set([run.root, ...projectsOf(change.repo)])].flatMap(openRuns);
+
 /**
  * The folder that T3 made for this agent. Its name ends with a hash, and in a project with several repositories it holds
  * a checkout of each. Null for a chat that TeamLead did not launch for this change, and for an agent that was put in
@@ -54,7 +58,7 @@ function home(run, change) {
     folder = dirname(folder);
   }
   if (within(folder, run.root) || within(folder, change.repo)) return null;
-  for (const other of openRuns(run.root)) {
+  for (const other of relatedRuns(run, change)) {
     if (other.leadDir && encloses(folder, other.leadDir)) return null;
     for (const item of other.changes) {
       const taken = [item, ...item.reviewers, ...(item.folders ?? []).filter(({ thread }) => thread !== thisThread())];
@@ -289,7 +293,7 @@ async function clear(run, change, entry) {
   const waits = [100, 300, 700, 1200];
   for (;;) {
     try {
-      if (openRuns(run.root).some(leads)) return "a chat in it leads a run";
+      if (relatedRuns(run, change).some(leads)) return "a chat in it leads a run";
       const current = identity(folder);
       if (!current) return null;
       original ??= current;
@@ -306,7 +310,7 @@ async function clear(run, change, entry) {
       if (found.length !== seen.size || found.some((dir) => seen.get(dir) !== identity(dir)))
         return "it is no longer the original checkout";
       for (const dir of found) await stopJobs(dir);
-      if (openRuns(run.root).some(leads)) return "a chat in it leads a run";
+      if (relatedRuns(run, change).some(leads)) return "a chat in it leads a run";
       for (const dir of found) {
         if (seen.get(dir) !== identity(dir)) return "it is no longer the original checkout";
         const why = kept(dir, scratch);
@@ -355,12 +359,12 @@ function removeBranch(run, change) {
   if (matches.length !== 1) return;
   const [{ remote, base }] = matches;
   if (!base || base === branch) return;
-  for (const other of openRuns(run.root)) {
+  for (const other of relatedRuns(run, change)) {
     if (other.places?.[repo]?.base === branch) return;
     for (const item of other.changes) {
       if (item.repo !== repo) continue;
       if (item.folders?.some((entry) => entry.branch === branch)) return;
-      if (item.branch === branch && (other.id !== run.id || item.id !== change.id)) return;
+      if (item.branch === branch && (other.root !== run.root || other.id !== run.id || item.id !== change.id)) return;
     }
   }
   const ref = `refs/heads/${branch}`;

@@ -33,6 +33,24 @@ describe("local change branches after landing", { concurrency: 4 }, () => {
     }
   });
 
+  for (const secondary of [false, true])
+    test(`another project can still use the change branch as its base in the ${secondary ? "secondary" : "main"} repository`, async (t) => {
+      const w = world(t, { settings });
+      const site = w.secondRepository("site", { tracked: true });
+      w.configure(site, settings);
+      const repo = secondary ? site : w.root;
+      const { a } = (await begin(w, [change("a", { repo })])).workers;
+      await pass(a, { "a.txt": "a\n" });
+      const { branch, head } = w.change("a");
+      const other = w.agent("another-lead", site);
+      w.gitIn(repo, "config", "teamlead.base", branch);
+      await other.tl("plan", { goal: "Build on a", changes: [change("b", { repo })] });
+      await other.tl(["approve", "yes"]);
+      assert.match(await w.lead.goToResult(), /FINISHED/);
+      assert.doesNotMatch(await other.tl("go"), /NEEDS YOU/);
+      assert.equal(w.gitIn(repo, "rev-parse", branch), head);
+    });
+
   test("a branch that moved, is in use, predates the worker or belongs to a kept folder stays", async (t) => {
     const w = world(t, { settings });
     const ids = ["moved", "busy", "existing", "dirty", "missing", "alias", "shared"];
