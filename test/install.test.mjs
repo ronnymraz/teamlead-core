@@ -6,7 +6,7 @@ import { delimiter, dirname, join, sep } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { shell, WINDOWS } from "./tools.mjs";
-import { sandbox } from "./world.mjs";
+import { quoted, sandbox } from "./world.mjs";
 
 const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
 const SKILL = ".agents/skills/teamlead-v2";
@@ -89,7 +89,7 @@ describe("installing", { concurrency: 6 }, () => {
     const before = me.all();
     assert.match(me.run(), /TeamLead is installed[\s\S]*t3_mcp_server_update and \{"name":"teamlead"/);
     for (const folder of [SKILL, ".claude/skills/teamlead-v2", ".gemini/config/skills/teamlead-v2"])
-      assert.ok(me.read(`${folder}/SKILL.md`).includes(`node '${me.at(`${SKILL}/tl.mjs`)}'`), folder);
+      assert.ok(me.read(`${folder}/SKILL.md`).includes(`node ${quoted(me.at(`${SKILL}/tl.mjs`))}`), folder);
     assert.match(me.read(".gemini/config/rules/teamlead-v2.md"), /^---\ntrigger: always_on\n---\n\nTeamLead check/);
     assert.match(
       execFileSync(process.execPath, [me.at(SKILL + "/tl.mjs"), "help"], { env: me.env, encoding: "utf8" }),
@@ -170,7 +170,8 @@ describe("installing", { concurrency: 6 }, () => {
   test("rollback also brings back the hook commands of the old version", (t) => {
     const me = person(t);
     me.run();
-    for (const path of SETTINGS) me.write(path, me.read(path).replaceAll(inJson(process.execPath), "/old/node"));
+    for (const path of SETTINGS)
+      me.write(path, me.read(path).replaceAll(inJson(quoted(process.execPath)), "'/old/node'"));
     const old = older(me);
     me.run();
     for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /\/old\/node/);
@@ -240,8 +241,8 @@ describe("installing", { concurrency: 6 }, () => {
     me.env.PATH = [dirname(link), me.env.PATH].join(delimiter);
     me.run();
     for (const path of SETTINGS) {
-      assert.ok(me.read(path).includes(`'${inJson(link)}' `), path);
-      me.write(path, me.read(path).replaceAll(inJson(link), "/Cellar/node/24.1.0/bin/node"));
+      assert.ok(me.read(path).includes(`${inJson(quoted(link))} `), path);
+      me.write(path, me.read(path).replaceAll(inJson(quoted(link)), "'/Cellar/node/24.1.0/bin/node'"));
     }
     const files = [...SETTINGS].reverse().map(me.at).join("\n");
     assert.ok(me.run("status").includes(`start a Node that was removed:\n${files}\nRepair them with`));

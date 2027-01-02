@@ -5,7 +5,7 @@ import { after, describe, test } from "node:test";
 import { detect, family, parseAgents, settings } from "../teamlead-v2/config.mjs";
 import { destinationOf } from "../teamlead-v2/git.mjs";
 import { riskyPaths } from "../teamlead-v2/plan.mjs";
-import { begin, change, commit, pass, Sandbox, world } from "./world.mjs";
+import { begin, change, commit, pass, Sandbox, word, world } from "./world.mjs";
 
 // These tests call the modules directly, so keep this machine's own settings and GitHub out of them.
 const own = new Sandbox();
@@ -295,7 +295,7 @@ describe("project settings", { concurrency: 6 }, () => {
     const advice = (await w.lead.tl("config")) && (await w.agent("other", w.root).tl([]));
     const command = advice.match(/config setup '(.*)'/)[1].replaceAll("'\\''", "'");
     const fresh = fs.mkdtempSync(join(w.dir, "fresh-"));
-    w.lead.exec("sh", ["-ec", `cd '${fresh}' && export TEAMLEAD_MAIN='${w.root}' && ${command}`]);
+    w.lead.exec("sh", ["-ec", `cd ${word(fresh)} && export TEAMLEAD_MAIN=${word(w.root)} && ${command}`]);
     assert.ok(fs.existsSync(join(fresh, ".venv/bin/python")));
   });
 

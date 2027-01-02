@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { locked } from "../teamlead-v2/store.mjs";
-import { shell } from "./tools.mjs";
+import { shell, WINDOWS } from "./tools.mjs";
 import {
   approval,
   begin,
@@ -413,7 +412,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
     const out = await w.lead.tl(["approve", "ok"]);
     assert.deepEqual(calls(out), []);
-    const args = out.match(/Build a yourself: node '[^']+' (start \S+)/)[1];
+    const args = out.match(/Build a yourself: node .* (start \S+)/)[1];
     w.lead.brief = await w.lead.tl(args);
     commit(w.lead, { "a.txt": "a\n" });
     assert.notEqual(w.lead.dir, w.root);
@@ -1010,7 +1009,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
       a: "it is locked\n",
       b: "it has files that were not committed\n",
       c: "it has commits that are on no branch\n",
-      d: `it cannot be read completely (EACCES: permission denied, scandir '${closed.d}')\n`,
+      d: `it cannot be read completely (${WINDOWS ? "EPERM: operation not permitted" : "EACCES: permission denied"}, scandir '${closed.d}')\n`,
       e: "it cannot be read completely (warning: could not open directory 'node_modules/'",
     }))
       assert.ok(out.includes(`\n- ${name}: ${workers[name].cwd}, because ${why}`), out);
@@ -1228,7 +1227,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     // A shell that is in the folder before and after the landing.
     const script = 'read go; "$0" "$1" finish "$2"; "$0" "$1" recover; "$0" "$1" -C "$3" status';
     const words = [process.execPath, TL, `${w.run().id}/a`, w.root];
-    const session = spawn(shell(), ["-c", script, ...words], { cwd: a.cwd, env: a.shell });
+    const session = w.start(shell(), ["-c", script, ...words], { cwd: a.cwd, env: a.shell });
     let said = "";
     for (const stream of [session.stdout, session.stderr]) stream.on("data", (part) => (said += part));
     await w.lead.tl("go");

@@ -349,7 +349,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       const w = world(t, { github: true, files, settings: { land } });
       const { a } = (await begin(w, [change("a")])).workers;
       await pass(a, { "a.txt": "a\n" });
-      w.beforePush(`test -e built || { echo 'no build'; exit 1; }\nmkdir lock && test -e '${w.dir}/repaired'`);
+      w.beforePush(
+        `test -e built || { echo 'no build'; exit 1; }\nmkdir lock && test -e ${word(join(w.dir, "repaired"))}`,
+      );
       assert.match(await w.lead.tl("go"), /NEEDS YOU\n- Running the pre-push hook .* failed/);
       fs.writeFileSync(join(w.dir, "repaired"), "");
       assert.match(await w.lead.tl("go"), /FINISHED/);
@@ -716,7 +718,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
   }
 
   /** What a command has to do to wait while "hold" exists, and to show that it got there. */
-  const waiting = (w) => `echo x >> '${w.dir}/sending'\nwhile test -e '${w.dir}/hold'; do sleep 0.1; done\n`;
+  const waiting = (w) =>
+    `echo x >> ${word(join(w.dir, "sending"))}\nwhile test -e ${word(join(w.dir, "hold"))}; do sleep 0.1; done\n`;
   const reached = (w) => until("go gets there", () => fs.existsSync(join(w.dir, "sending")));
   /** How often a job has begun so far. */
   const starts = (w) => jobs(w).reduce((sum, job) => sum + job.number, 0);
@@ -731,12 +734,15 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
     const point = at.replace("after ", "");
-    const then = at === point ? waiting(w) : `touch '${w.dir}/called'\n`;
+    const then = at === point ? waiting(w) : `touch ${word(join(w.dir, "called"))}\n`;
     if (point === "hook") w.beforePush(then);
     else if (["push", "branch"].includes(point)) whenConnecting(w, `case "$*" in *receive-pack*) ${then} ;; esac`);
     else w.github((state) => (state.during = { [point]: then }));
     if (at !== point)
-      whenConnecting(w, `case "$*" in *upload-pack*) test ! -e '${w.dir}/called' || { ${waiting(w)}} ;; esac`);
+      whenConnecting(
+        w,
+        `case "$*" in *upload-pack*) test ! -e ${word(join(w.dir, "called"))} || { ${waiting(w)}} ;; esac`,
+      );
     hold(w);
     const going = start(w);
     await reached(w);
@@ -781,10 +787,10 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       w.pushAsSomeoneElse({ "temp.txt": "x\n" });
       whenConnecting(
         w,
-        `case "$*" in *receive-pack*) git -C '${bare(w)}' update-ref refs/heads/main ${before} ;; esac`,
+        `case "$*" in *receive-pack*) git -C ${word(bare(w))} update-ref refs/heads/main ${before} ;; esac`,
       );
       const forbids = `if ${forced(w)}; then echo 'no force pushes'; exit 1; fi\n`;
-      const ran = `echo ran >> '${w.dir}/hooks'\n`;
+      const ran = `echo ran >> ${word(join(w.dir, "hooks"))}\n`;
       if (hook !== "no hook") w.beforePush(ran + (hook === "a hook" ? "" : forbids));
       assert.match(await w.lead.tl("go"), /FINISHED/);
       w.git("fetch", "-q");
@@ -1278,7 +1284,7 @@ kill -9 $side; touch ${cut}; exit 1`;
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" });
     const main = w.gitIn(bare(w), "rev-parse", "main");
-    const hook = `#!/bin/sh\necho x >> '${w.dir}/pushes'\ngit update-ref refs/heads/main ${main}\n`;
+    const hook = `#!/bin/sh\necho x >> ${word(join(w.dir, "pushes"))}\ngit update-ref refs/heads/main ${main}\n`;
     fs.writeFileSync(join(bare(w), "hooks/post-receive"), hook, { mode: 0o755 });
     assert.match(
       await w.lead.tl("go"),

@@ -22,6 +22,7 @@ import {
   pass,
   submit,
   TL,
+  quoted,
   until,
   words,
   world,
@@ -266,7 +267,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     const { b } = await launchAll(w.lead, await w.lead.tl("go"));
     commit(b, { "b.txt": "b\n" });
     assert.match(b.brief, /finish \S+\/b/);
-    const finish = words(b.brief.match(/(-C '[^']+' finish \S+)/)[1]);
+    const finish = words(b.brief.match(/(-C '.*' finish \S+)/)[1]);
     const [call] = calls(await b.tl(finish), "delegate_task");
     const reviewer = await b.launch(call);
     w.write({ "probe.txt": "x\n" }, b.dir);
@@ -281,7 +282,7 @@ describe("leading a run", { concurrency: 6 }, () => {
   test("a command that names its project works from a folder that T3 has removed", (t) => {
     const w = world(t);
     const leave = WINDOWS ? "true" : 'rmdir "$PWD"'; // Windows does not remove a folder that somebody is in.
-    const status = `cd "$(mktemp -d)" && ${leave} && '${process.execPath}' '${TL}' -C '${w.root}' status`;
+    const status = `cd "$(mktemp -d)" && ${leave} && ${[process.execPath, TL, "-C", w.root, "status"].map(quoted).join(" ")}`;
     assert.match(w.lead.exec("sh", ["-c", status]), /No open run/);
   });
 
@@ -339,7 +340,7 @@ describe("leading a run", { concurrency: 6 }, () => {
   test("go tells a lead that builds a change itself how to continue it", async (t) => {
     const w = world(t);
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
-    const args = (await w.lead.tl(["approve", "ok"])).match(/Build a yourself: node '[^']+' (start \S+ \d)/)[1];
+    const args = (await w.lead.tl(["approve", "ok"])).match(/Build a yourself: node .* (start \S+ \d)/)[1];
     assert.match(await w.lead.tl("go"), /start \S+\/a/, "before it started");
     await w.lead.tl(args);
     // After a restart the recovery hook says: run go and follow it.
@@ -398,7 +399,7 @@ describe("leading a run", { concurrency: 6 }, () => {
   test("after take, a passed change of the old lead that comes back is built by the new one", async (t) => {
     const w = world(t);
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
-    const own = /Build a yourself: node '[^']+' (start \S+ \d)/;
+    const own = /Build a yourself: node .* (start \S+ \d)/;
     const [, start] = (await w.lead.tl(["approve", "ok"])).match(own);
     w.lead.brief = await w.lead.tl(start);
     commit(w.lead, { "base.txt": "from a\n" });
@@ -850,7 +851,10 @@ describe("leading a run", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "a\n" });
     const out = await w.lead.tl("plan", { land: "local", changes: [change("c", { repo: site })] });
     for (const repo of [w.root, site])
-      assert.match(out, new RegExp(`^${repo}: .*Landing merges into the local branch main`, "m"));
+      assert.ok(
+        out.split("\n").some((line) => line.startsWith(`${repo}: `) && /Landing merges into the local/.test(line)),
+        out,
+      );
     assert.match(out, /a \(Change a\) needs the owner's OK: the way or place of landing/);
     assert.doesNotMatch(await w.lead.tl("go"), /LANDED/);
     assert.match(await w.lead.tl(["approve", "yes, on this Mac"]), /LANDED {2}a/);
@@ -862,7 +866,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     await old.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
     await old.tl(["approve", "ok"]);
     const lead = w.agent("lead-two", w.root, { CLAUDECODE: "1" });
-    const [, start] = (await lead.tl("take")).match(/Build a yourself: node '[^']+' (start \S+ \d)/);
+    const [, start] = (await lead.tl("take")).match(/Build a yourself: node .* (start \S+ \d)/);
     lead.brief = await lead.tl(start);
     commit(lead, { "a.txt": "a\n" });
     const [reviewer] = await hand(lead, start.replace("start", "finish").replace(/ \d$/, ""));
@@ -892,7 +896,7 @@ describe("leading a run", { concurrency: 6 }, () => {
   test("a lead that asks about a change it builds itself is sent on to go", async (t) => {
     const w = world(t);
     await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a", { build: "lead" })] });
-    const [, ref] = (await w.lead.tl(["approve", "ok"])).match(/Build a yourself: node '[^']+' start (\S+) 1/);
+    const [, ref] = (await w.lead.tl(["approve", "ok"])).match(/Build a yourself: node .* start (\S+) 1/);
     await w.lead.tl(["start", ref, "1"]);
     const out = await w.lead.tl(["ask", ref, "It exists already. Leave it?"]);
     assert.match(out, /The lead has a now \(It exists already\. Leave it\?\)\. Now run node .* go$/);

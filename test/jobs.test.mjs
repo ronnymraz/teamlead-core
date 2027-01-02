@@ -19,6 +19,7 @@ import {
   linkFolder,
   pass,
   until,
+  word,
   world,
 } from "./world.mjs";
 
@@ -512,10 +513,9 @@ test ! -e a.txt || test ! -e b.txt\n`;
       },
       settings: { setup: `npm ci && { test -e node_modules || ${linkFolder("node_modules")}; }` },
     });
-    Object.assign(w.env, { npm_config_offline: "true", npm_config_audit: "false" });
     w.write({ "node_modules/tool/index.js": "\n" });
     // T3 or a hook of the project can have linked them before.
-    const hook = `#!/bin/sh\nexport TEAMLEAD_MAIN='${w.root}'\ntest -e node_modules || ${linkFolder("node_modules")}\n`;
+    const hook = `#!/bin/sh\nexport TEAMLEAD_MAIN=${word(w.root)}\ntest -e node_modules || ${linkFolder("node_modules")}\n`;
     w.write({ "post-checkout": hook }, join(w.root, ".git/hooks"));
     fs.chmodSync(join(w.root, ".git/hooks/post-checkout"), 0o755);
     const { workers } = await begin(w, [change("a")]);
@@ -533,7 +533,6 @@ test ! -e a.txt || test ! -e b.txt\n`;
         "check.sh": "test ! -e uses-tool.txt || test -e node_modules/tool/index.js\n",
       },
     });
-    Object.assign(w.env, { npm_config_offline: "true", npm_config_audit: "false" });
     const { workers } = await begin(w, [change("a")]);
     const manifest = { name: "app", dependencies: { tool: "file:./tool" } };
     await pass(workers.a, { "package.json": JSON.stringify(manifest), "uses-tool.txt": "x\n" });
