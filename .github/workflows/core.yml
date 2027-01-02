@@ -35,11 +35,15 @@ jobs:
         run: node .github/docs-only.mjs
 
   macos:
-    name: Core (macOS)
+    name: macOS shard ${{ matrix.shard }}
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs != 'true') }}
     runs-on: macos-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -48,10 +52,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - if: needs.changes.result != 'success' || needs.changes.outputs.docs != 'true'
-        run: npm test
-        env:
-          NODE_OPTIONS: --test-reporter=tap
+      - run: node .github/tests.mjs macos ${{ matrix.shard }} ${{ strategy.job-total }}
 
   windows:
     name: Windows shard ${{ matrix.shard }}
@@ -71,17 +72,30 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node .github/windows-tests.mjs ${{ matrix.shard }} ${{ strategy.job-total }}
+      - run: node .github/tests.mjs windows ${{ matrix.shard }} ${{ strategy.job-total }}
         env:
           # Keep nested test worktrees under a short path on Windows.
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
 
+  macos-result:
+    name: Core (macOS)
+    needs: [changes, macos]
+    if: always()
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Require all macOS shards unless the PR only changes documentation
+        env:
+          DOCS: ${{ needs.changes.result == 'success' && needs.changes.outputs.docs == 'true' }}
+          RESULT: ${{ needs.macos.result }}
+        run: test "$RESULT" = success || { test "$DOCS" = true && test "$RESULT" = skipped; }
+
   windows-result:
     name: Core (Windows)
     needs: [changes, windows]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - name: Require all Windows shards unless the PR only changes documentation

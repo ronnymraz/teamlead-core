@@ -183,26 +183,36 @@ test("both Core jobs skip only for verified documentation in the branch and the 
   const workflow = fs.readFileSync(new URL("../.github/workflows/core.yml", import.meta.url), "utf8");
   assert.match(workflow, /pull_request:/);
   assert.doesNotMatch(workflow, /paths|branches/);
-  const [changes, mac, windows, result] = workflow.split(/^  (?:macos|windows|windows-result):$/m);
+  const [changes, mac, windows, macResult, windowsResult] = workflow.split(/^  (?:macos|windows)(?:-result)?:$/m);
   assert.match(changes, /fetch-depth: 0/);
   assert.match(changes, /run: node \.github\/docs-only.mjs/);
   assert.ok(changes.includes("steps.docs.outcome == 'success' && steps.docs.outputs.only == 'true'"));
   const full = "needs.changes.result != 'success' || needs.changes.outputs.docs != 'true'";
-  assert.match(mac, /name: Core \(macOS\)\s+needs: changes/);
-  assert.ok(mac.includes(`if: ${full}\n        run: npm test`));
-  assert.ok(windows.includes(`needs: changes\n    if: \${{ !cancelled() && (${full}) }}`));
-  assert.match(windows, /run: node \.github\/windows-tests.mjs/);
-  assert.match(result, /name: Core \(Windows\)\s+needs: \[changes, windows\]\s+if: always\(\)/);
-  assert.ok(result.includes("needs.changes.result == 'success' && needs.changes.outputs.docs == 'true'"));
-  assert.ok(result.includes("RESULT: ${{ needs.windows.result }}"));
-
   const w = world(t);
-  const gate = result.match(/run: (.+)/)[1];
-  for (const DOCS of ["true", "false", ""]) {
-    for (const RESULT of ["success", "skipped", "failure", "cancelled", ""]) {
-      const check = () => w.agent(null, w.root, { DOCS, RESULT }).exec("sh", ["-c", gate]);
-      if (RESULT === "success" || (DOCS === "true" && RESULT === "skipped")) assert.doesNotThrow(check);
-      else assert.throws(check);
+  for (const [os, job, result, count] of [
+    ["macOS", mac, macResult, 3],
+    ["Windows", windows, windowsResult, 16],
+  ]) {
+    const id = os.toLowerCase();
+    assert.ok(job.includes(`needs: changes\n    if: \${{ !cancelled() && (${full}) }}`));
+    assert.ok(job.includes(`runs-on: ${id}-latest`));
+    assert.ok(job.includes("fail-fast: false"));
+    assert.deepEqual(
+      JSON.parse(job.match(/shard: (\[.*\])/)[1]),
+      Array.from({ length: count }, (_, i) => i + 1),
+    );
+    assert.ok(job.includes(`run: node .github/tests.mjs ${id} \${{ matrix.shard }} \${{ strategy.job-total }}`));
+    assert.ok(result.includes(`name: Core (${os})\n    needs: [changes, ${id}]\n    if: always()`));
+    assert.doesNotMatch(result, /uses:/);
+    assert.ok(result.includes("needs.changes.result == 'success' && needs.changes.outputs.docs == 'true'"));
+    assert.ok(result.includes(`RESULT: \${{ needs.${id}.result }}`));
+    const gate = result.match(/run: (.+)/)[1];
+    for (const DOCS of ["true", "false", ""]) {
+      for (const RESULT of ["success", "skipped", "failure", "cancelled", ""]) {
+        const check = () => w.agent(null, w.root, { DOCS, RESULT }).exec("sh", ["-c", gate]);
+        if (RESULT === "success" || (DOCS === "true" && RESULT === "skipped")) assert.doesNotThrow(check);
+        else assert.throws(check);
+      }
     }
   }
   const script = fileURLToPath(new URL("../.github/docs-only.mjs", import.meta.url));
