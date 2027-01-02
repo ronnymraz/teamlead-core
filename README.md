@@ -121,9 +121,11 @@ The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/t
 
 ## Development
 
-For every pull request to `main`, [GitHub Actions](.github/workflows/core.yml) tests the proposed merge on macOS and Windows in parallel. Require both **Core (macOS)** and **Core (Windows)** to pass before merging. If one fails, the other finishes. Open the failed job's `npm test` step in Actions for the test output. Pushing another commit cancels the previous run for that pull request.
+For every pull request to `main`, [GitHub Actions](.github/workflows/core.yml) tests the proposed merge on macOS and Windows in parallel. Require both **Core (macOS)** and **Core (Windows)** to pass before merging. The Windows check waits for all 16 shards to pass. A failure leaves the other jobs running. Pushing another commit cancels the previous run for that pull request.
 
-To reproduce a check, run `npm test` from the repository root with Node.js 24 and Git 2.40 or later. On Windows use native Node.js, Git for Windows with its Unix tools, and Windows PowerShell 5.1. No dependency install, accounts or network access are needed.
+Run `npm test` from the repository root with Node.js 24 and Git 2.40 or later for the full suite. On Windows use native Node.js, Git for Windows with its Unix tools, and Windows PowerShell 5.1. No dependency install, accounts or network access are needed.
+
+Open **Core (macOS)** or the failed **Windows shard** in Actions for the test output. To reproduce Windows shard 3, for example, run `node .github/windows-tests.mjs 3 16`. Each runner executes its cases one at a time to limit the number of Git and PowerShell processes. New `test/*.test.mjs` files run whole on one shard by default.
 
 The suite uses temporary homes, real Git repositories and stand-ins for T3 and GitHub. It tests installation, updates, rollback, removal, hooks and the command line from planning through review and landing. Manually verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live pull request.
 

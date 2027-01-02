@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { delimiter, dirname, join, sep } from "node:path";
-import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { describe, test } from "./suite.mjs";
 import { execFileSync, shell, spawnSync, WINDOWS } from "./tools.mjs";
 import { change, sandbox, word, words, world } from "./world.mjs";
 

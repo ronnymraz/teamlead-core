@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, join } from "node:path";
-import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { execAsync, execFileSync, shell, spawn } from "./tools.mjs";
+import { describe, test } from "./suite.mjs";
+import { execAsync, execFileSync, shell, spawn, spawnSync } from "./tools.mjs";
 import { begin, change, checking, commit, HELD, hold, jobs, sandbox, until, words, world } from "./world.mjs";
 
 const alive = (pid) => {
@@ -153,5 +153,32 @@ await w.close();\n`,
     fs.utimesSync(note, before, before);
     await place.close();
     assert.ok(alive(other.pid));
+  });
+
+  test("Windows shards run each case once and report an early failure even after a passing file", (t) => {
+    const w = world(t);
+    const runner = join(project, ".github/windows-tests.mjs");
+    w.write({
+      "test/suite.mjs": fs.readFileSync(join(project, "test/suite.mjs")),
+      "test/flow.test.mjs": `
+        import { describe, test } from "./suite.mjs";
+        describe("generated", { concurrency: 6 }, () => {
+          for (let i = 0; i < 5; i++) test("case-" + i, () => {
+            if (i === 0) throw new Error("first case failed");
+          });
+        });`,
+      "test/new.test.mjs": 'import { test } from "node:test"; test("case-5", () => {});',
+      "test/other.test.mjs": 'import { test } from "node:test"; test("case-6", () => {});',
+    });
+    const run = (n) => spawnSync(process.execPath, [runner, n, "2"], { cwd: w.root, env: w.env, encoding: "utf8" });
+    const first = run("1");
+    const second = run("2");
+    assert.equal(first.status, 1, first.stderr);
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(first.stdout, /first case failed[\s\S]*ok 1 - case-6/);
+    const cases = (result) => Array.from(result.stdout.matchAll(/# Subtest: case-(\d+)/g), (match) => Number(match[1]));
+    assert.deepEqual(cases(first), [0, 2, 4, 6]);
+    assert.deepEqual(cases(second), [1, 3, 5]);
+    assert.notEqual(run("0").status, 0);
   });
 });

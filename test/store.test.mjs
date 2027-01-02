@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { listRuns, locked, mainCheckout } from "../teamlead-v2/store.mjs";
 import { execAsync, spawn } from "./tools.mjs";
 import { begin, change, sandbox, world } from "./world.mjs";

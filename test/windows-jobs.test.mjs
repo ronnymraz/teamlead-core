@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { test } from "node:test";
+import { test } from "./suite.mjs";
 import { spawn } from "./tools.mjs";
 import { locked } from "../teamlead-v2/store.mjs";
 import {
