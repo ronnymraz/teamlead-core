@@ -5,6 +5,7 @@ import { after, describe, test } from "node:test";
 import { detect, family, parseAgents, settings } from "../teamlead-v2/config.mjs";
 import { destinationOf } from "../teamlead-v2/git.mjs";
 import { riskyPaths } from "../teamlead-v2/plan.mjs";
+import { WINDOWS } from "./tools.mjs";
 import { begin, change, commit, pass, Sandbox, word, world } from "./world.mjs";
 
 // These tests call the modules directly, so keep this machine's own settings and GitHub out of them.
@@ -67,8 +68,10 @@ describe("project settings", { concurrency: 6 }, () => {
     uv: [{ "uv.lock": '[[package]]\nname = "pytest"\n', "pyproject.toml": "" }, "uv sync --frozen", "uv run pytest -q"],
     "plain pytest": [
       { "requirements.txt": "", "tests/test_a.py": "def test_a():\n    pass\n" },
-      'python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest -r requirements.txt',
-      ".venv/bin/python -m pytest -q",
+      WINDOWS
+        ? 'python -m venv .venv && echo "*" > .venv/.gitignore && .venv/Scripts/pip install -q pytest -r requirements.txt'
+        : 'python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest -r requirements.txt',
+      WINDOWS ? ".venv/Scripts/python -m pytest -q" : ".venv/bin/python -m pytest -q",
     ],
     "cargo and go": [{ "Cargo.toml": "", "go.mod": "" }, null, "cargo test --workspace && go test ./..."],
     make: [{ Makefile: "build:\n\ttrue\ntest:\n\ttrue\n" }, null, "make test"],
@@ -130,7 +133,7 @@ describe("project settings", { concurrency: 6 }, () => {
     const w = world(t, { files: { ".gitignore": "prepared\n", "bin/setup a worktree": script } });
     w.git("add", "--chmod=+x", "bin/setup a worktree");
     w.git("commit", "-qm", "Executable");
-    w.lead.exec("sh", ["-c", (await w.lead.tl([])).match(/To use it: (.*)/)[1]]);
+    w.lead.exec("sh", ["-c", (await w.lead.tl([])).match(/To use it(?: in Git Bash)?: (.*)/)[1]]);
     const { workers } = await begin(w, [change("a")]);
     assert.equal(resolve(fs.readFileSync(join(workers.a.cwd, "prepared"), "utf8").trim()), w.root);
   });

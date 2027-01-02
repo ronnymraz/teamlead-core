@@ -3,16 +3,78 @@ import fs from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { ASIDE, mainCheckout, within } from "../teamlead-v2/store.mjs";
-import { approval, begin, block, calls, change, commit, hand, pass, submit, world } from "./world.mjs";
+import { approval, begin, block, calls, change, commit, hand, pass, submit, withFilesystem, world } from "./world.mjs";
 
 const quiet = { settings: { check: "none", setup: "none", reviewer: "none" } };
 
-// Exercise Windows filesystem errors even on machines where an open directory can be renamed.
-function withFilesystem(w, script) {
-  const file = join(w.dir, "filesystem.cjs");
-  w.write({ "filesystem.cjs": 'const fs = require("node:fs");\n' + script }, w.dir);
-  return { NODE_OPTIONS: `${w.env.NODE_OPTIONS} --require ${JSON.stringify(file)}` };
-}
+test("background checks, Git and cleanup launch without a console", { timeout: 90_000 }, async (t) => {
+  const w = world(t);
+  const record = join(w.dir, "launches");
+  Object.assign(
+    w.env,
+    withFilesystem(
+      w,
+      `
+    const child = require("node:child_process");
+    for (const method of ["spawn", "spawnSync"]) {
+      const run = child[method];
+      child[method] = (program, args, options) => {
+        const command = program !== process.execPath ? program : args[0].endsWith("cleanup.mjs") ? "cleanup" : args[1];
+        const stdio = [options?.stdio].flat();
+        const unsafe = !options?.windowsHide || (process.platform === "win32" && !options.detached &&
+          stdio.some((fd) => Number.isInteger(fd) || fd === "inherit"));
+        fs.appendFileSync(${JSON.stringify(record)}, (unsafe ? "visible " : "") + command + "\\n");
+        if (unsafe) throw new Error("would launch with a console: " + program);
+        return run(program, args, options);
+      };
+    }
+    require("node:module").syncBuiltinESMExports();`,
+    ),
+  );
+  const {
+    workers: { a },
+  } = await begin(w, [change("a")]);
+  await pass(a, { "a.txt": "one" });
+  assert.match(await w.lead.tl("go"), /FINISHED/);
+  const launches = fs.readFileSync(record, "utf8").split("\n");
+  for (const name of ["git", "check-base", "run-job", "cleanup"]) assert.ok(launches.includes(name), name);
+  assert.ok(launches.some((name) => /(?:powershell\.exe|^sh)$/i.test(name)));
+  assert.ok(!launches.some((name) => name.startsWith("visible ")));
+});
+
+test("a busy JSON replacement retries without losing the previous run or leaving temporary files", async (t) => {
+  const w = world(t, quiet);
+  await w.lead.tl("plan", { goal: "Keep this plan", changes: [change("a")] });
+  const dir = join(w.root, ".teamlead/runs");
+  const file = join(dir, w.run().id + ".json");
+  const previous = w.run();
+  const before = fs.readdirSync(dir).sort();
+  const busy = (always) =>
+    w.agent(
+      w.lead.thread,
+      w.root,
+      withFilesystem(
+        w,
+        `
+    const rename = fs.renameSync;
+    let tried = 0;
+    fs.renameSync = (from, to) => {
+      if (to === ${JSON.stringify(file)} && (tried++ < 3 || ${always})) {
+        if (tried > 120 || !fs.existsSync(to)) throw Error("replacement was not bounded and atomic");
+        const code = process.platform === "win32" ? ["EBUSY","EPERM","EACCES"][tried % 3] : "EBUSY";
+        throw Object.assign(Error("file is open"), {code});
+      }
+      return rename(from, to);
+    };`,
+      ),
+    );
+  await busy(true).refuses(["stop", "pause"], /file is open/);
+  assert.deepEqual(w.run(), previous);
+  assert.deepEqual(fs.readdirSync(dir).sort(), before);
+  await busy(false).tl(["stop", "pause"]);
+  assert.equal(w.run().revision, (previous.revision ?? 1) + 1);
+  assert.deepEqual(fs.readdirSync(dir).sort(), before);
+});
 
 test("concurrent commands take an empty Windows lock, recover a dead owner and keep every plan", async (t) => {
   const w = world(t, quiet);
@@ -234,35 +296,48 @@ test("a linked cache parent works through start, finish and cleanup, but a linke
 
 test(
   "a failed move with a busy file inside the worktree is retried without breaking Git registration",
-  { skip: sep === "\\" || process.getuid?.() === 0 },
+  { skip: process.getuid?.() === 0 },
   async (t) => {
     const w = world(t, quiet);
     const {
       workers: { a },
     } = await begin(w, [change("a")]);
     await pass(a, { "packages/web/a.txt": "one" });
+    const failure = join(w.dir, "move-error");
     const env = withFilesystem(
       w,
       `
     const rename = fs.renameSync;
     fs.renameSync = (from, to) => {
-      if (from === ${JSON.stringify(a.cwd)}) {
-        const parent = require("node:path").dirname(from);
-        const inner = require("node:path").join(from, "packages", "web");
+      if (from !== ${JSON.stringify(a.cwd)}) return rename(from, to);
+      fs.renameSync = rename;
+      const parent = require("node:path").dirname(from);
+      const inner = require("node:path").join(from, "packages", "web");
+      const cwd = process.cwd();
+      if (process.platform === "win32") process.chdir(from);
+      else {
         fs.chmodSync(parent, 0o555);
         fs.chmodSync(inner, 0o555);
-        setTimeout(() => {
+      }
+      try {
+        return rename(from, to);
+      } catch (error) {
+        fs.writeFileSync(${JSON.stringify(failure)}, error.code);
+        throw error;
+      } finally {
+        if (process.platform === "win32") process.chdir(cwd);
+        else setTimeout(() => {
           fs.chmodSync(parent, 0o755);
           fs.chmodSync(inner, 0o755);
         }, 50);
-        fs.renameSync = rename;
       }
-      return rename(from, to);
     };`,
     );
     const out = await w.agent(w.lead.thread, w.root, env).tl("go");
+    assert.match(fs.readFileSync(failure, "utf8"), sep === "\\" ? /^EBUSY$/ : /^(EACCES|EPERM)$/);
     assert.doesNotMatch(out, /not removed/);
     assert.ok(!fs.existsSync(a.cwd));
+    assert.equal(w.git("worktree", "list").split("\n").length, 1, "only the main checkout remains registered");
   },
 );
 
@@ -404,14 +479,14 @@ test("a busy worktree stays intact and a retry never removes a different branch 
       if (from === a || ([b,c].includes(from) && !tried.has(from))) {
         tried.add(from);
         if (from === b) fs.writeFileSync(from + "/notes", "keep");
-        if (from === c) require("node:child_process").execFileSync("git", ["switch", "-qc", "mine"], {cwd:from});
-        throw Object.assign(Error("busy"), { code: "EBUSY" });
+        if (from === c) require("node:child_process").execFileSync("git", ["switch", "-qc", "mine"], {cwd:from,windowsHide:true});
+        throw Object.assign(Error("EBUSY: resource busy or locked, rename"), { code: "EBUSY", syscall: "rename" });
       }
       return rename(from, to);
     };`,
   );
   const out = await w.agent(w.lead.thread, w.root, env).tl("go");
-  assert.match(out, /a: .*busy/);
+  assert.match(out, /a: .*because it could not be moved \(EBUSY: resource busy or locked, rename/);
   assert.equal(w.gitIn(a.cwd, "rev-parse", "HEAD"), w.change("a").head);
   assert.match(out, /b: .*not committed/);
   assert.equal(fs.readFileSync(join(b.cwd, "notes"), "utf8"), "keep");

@@ -1,24 +1,50 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
+import { spawn } from "./tools.mjs";
 import { locked } from "../teamlead-v2/store.mjs";
-import { begin, calls, change, commit, free, hold, hurried, jobs, pass, until, world } from "./world.mjs";
+import {
+  begin,
+  calls,
+  change,
+  commit,
+  free,
+  hold,
+  hurried,
+  jobs,
+  pass,
+  until,
+  withFilesystem,
+  world,
+} from "./world.mjs";
 
 const windows = process.platform === "win32";
 
-test("a missing shell explains what to repair and the same check can run again", { skip: windows }, async (t) => {
+test("a missing shell explains what to repair and the same check can run again", async (t) => {
   const w = world(t);
   const { a } = (await begin(w, [change("a")])).workers;
   commit(a, { "a.txt": "a\n" });
-  const bin = join(w.dir, "only git");
-  fs.mkdirSync(bin);
-  fs.symlinkSync(w.lead.exec("which", ["git"]).trim(), join(bin, "git"));
-  a.env = { ...a.env, PATH: bin };
-  await a.refuses("finish", /cannot start sh.*PATH/i);
-  delete a.env.PATH;
+  const original = a.env;
+  if (windows) {
+    // The runner finds sh beside Git even when it is absent from PATH.
+    const missing = withFilesystem(
+      w,
+      `
+      const exists = fs.existsSync;
+      fs.existsSync = file => require("node:path").basename(String(file)) !== "sh.exe" && exists(file);`,
+    );
+    a.env = { ...original, ...missing };
+    await a.refuses("finish", /Cannot find Git for Windows sh\.exe.*PATH/);
+  } else {
+    const bin = join(w.dir, "only git");
+    fs.mkdirSync(bin);
+    fs.symlinkSync(w.lead.exec("which", ["git"]).trim(), join(bin, "git"));
+    a.env = { ...original, PATH: bin };
+    await a.refuses("finish", /cannot start sh.*PATH/i);
+  }
+  a.env = original;
   assert.match(await a.tl("finish"), /ready for review/);
 });
 
@@ -76,7 +102,7 @@ test("setup, check, pre-push and push use Git's shell and utilities with only Gi
 const watcher = {
   "check.sh": "test -f a.txt || exit 0\nnode start.cjs\n",
   "start.cjs": `const {spawn} = require('node:child_process');
-const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {stdio:'ignore'});
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {stdio:'ignore',windowsHide:true});
 require('node:fs').writeFileSync(require('node:path').join(process.env.TEAMLEAD_MAIN, '../watcher'), String(child.pid));
 if (require('node:fs').existsSync('leave')) child.unref();\n`,
 };

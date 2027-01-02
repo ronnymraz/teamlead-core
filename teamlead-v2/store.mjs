@@ -40,14 +40,24 @@ export function within(folder, path) {
   const rest = relative(nativePath(folder), nativePath(path));
   return !isAbsolute(rest) && rest !== ".." && !rest.startsWith(".." + sep);
 }
-/** Text as one word for a shell. */
+/** One word for a POSIX job or a Git Bash hook, also on Windows. */
 export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 
-const cli = `node ${quote(fileURLToPath(new URL("tl.mjs", import.meta.url)))}`;
+/** Interactive commands can be copied between agents with different shells. Both take single
+ * quotes literally. For an apostrophe prefer double quotes when neither shell can expand the word. */
+export const powershell = (text) => `'${text.replaceAll("'", "''")}'`;
+export function argument(text) {
+  if (sep !== "\\") return quote(text);
+  if (text.includes("'") && !/["$`!]/.test(text)) return `"${text}"`;
+  return process.env.MSYSTEM ? quote(text) : powershell(text);
+}
+
+export const commandIn = (dir) => `node ${argument(join(dir, "tl.mjs"))}`;
+export const cli = commandIn(dirname(fileURLToPath(import.meta.url)));
 /** A TeamLead command as the reader should type it. */
 export const tl = (rest) => `${cli} ${rest}`;
 /** The command that changes a setting. It names the repository, because a run can include several. */
-export const tlConfig = (repo, rest) => tl(`-C ${quote(repo)} config ${rest}`);
+export const tlConfig = (repo, rest) => tl(`-C ${argument(repo)} config ${rest}`);
 
 /** This agent's T3 thread, or null. Cursor's shell does not carry it, so its own conversation id stands in. */
 export function thisThread() {
@@ -64,12 +74,26 @@ export function read(file) {
   }
 }
 
+// A Windows reader can briefly deny replacement. Retry only the atomic rename, never
+// unlink the old file or expose an incomplete write, even on persistent failure.
+export function replace(from, to) {
+  for (let tries = 0; ; tries++) {
+    try {
+      return fs.renameSync(from, to);
+    } catch (error) {
+      const busy = error.code === "EBUSY" || (process.platform === "win32" && ["EACCES", "EPERM"].includes(error.code));
+      if (!busy || tries === 100) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 export function atomic(file, text) {
   fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}`;
   try {
     fs.writeFileSync(temp, text, { flag: "wx", mode: 0o600, flush: true });
-    fs.renameSync(temp, file);
+    replace(temp, file);
   } finally {
     fs.rmSync(temp, { force: true });
   }

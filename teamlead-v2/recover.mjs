@@ -1,8 +1,8 @@
 // Gives an agent its TeamLead role back after a restart or compaction. Reads state only, never runs Git,
 // and answers with fixed text and names, never with text written in a project.
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { listRuns, mainCheckout, openRuns, projectsOf } from "./store.mjs";
+import { commandIn, listRuns, mainCheckout, openRuns, projectsOf } from "./store.mjs";
 import { inProgress } from "./status.mjs";
 import { skill, tlFor, tlFrom } from "./text.mjs";
 
@@ -12,7 +12,7 @@ const MAIN_ONLY =
 
 const here = dirname(fileURLToPath(import.meta.url));
 const check = (when, dir) =>
-  `TeamLead check, ${when}: before answering a new message, and after a restart or compaction, call the teamlead_recover tool once, or run node '${join(dir, "tl.mjs")}' recover. ${MAIN_ONLY} If it gives this thread a role, follow it. Otherwise continue normally without mentioning the check. Never start a run because of it.`;
+  `TeamLead check, ${when}: before answering a new message, and after a restart or compaction, call the teamlead_recover tool once, or run ${commandIn(dir)} recover. ${MAIN_ONLY} If it gives this thread a role, follow it. Otherwise continue normally without mentioning the check. Never start a run because of it.`;
 /** What an agent is told by a hook that has found an open run, but cannot see which thread is asking. */
 export const openGuard = () => check("because a TeamLead run is open in this project", here);
 /** What agents are told all the time, by a rule file or the tool. Their checkout can be another one than the run's. */

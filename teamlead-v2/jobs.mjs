@@ -322,6 +322,8 @@ async function start(job, seen) {
   atomic(log, `$ ${job.command}\n`);
   const output = fs.openSync(log, "a");
   try {
+    // Windows needs DETACHED_PROCESS here. Otherwise libuv kills the runner when the caller
+    // exits. Its log descriptors are files, and every program it starts must hide its own console.
     const child = spawn(process.execPath, [fileURLToPath(new URL("tl.mjs", import.meta.url)), "run-job", job.key], {
       detached: true,
       stdio: ["ignore", output, output],
@@ -421,8 +423,13 @@ async function execute(job) {
     env,
     detached: !windows,
     windowsHide: true,
-    stdio: ["ignore", 1, 2],
+    // libuv omits CREATE_NO_WINDOW if any descriptor is inherited, even a log file.
+    stdio: windows ? ["ignore", "pipe", "pipe"] : ["ignore", 1, 2],
   });
+  if (windows) {
+    child.stdout.pipe(process.stdout, { end: false });
+    child.stderr.pipe(process.stderr, { end: false });
+  }
   const stop = () => {
     if (!child.pid) return;
     try {
@@ -452,7 +459,8 @@ async function execute(job) {
         else console.error(`TeamLead cannot start ${program}. Check the installation and PATH. ${error.message}`);
         done(127);
       });
-      child.on("exit", (code, signal) => done(code ?? signal));
+      // On Windows drain the last of the log before reporting the result.
+      child.on(windows ? "close" : "exit", (code, signal) => done(code ?? signal));
     });
     return { exit, late };
   } finally {

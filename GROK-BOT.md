@@ -18,7 +18,7 @@ Standard T3 Code works without the dashboard. You can use another compatible MCP
 
 Only connect a bot you trust with the whole T3 environment. Picking a project doesn't limit its access. TeamLead records who approved a plan and what the bot quoted, but it can't verify that you said it.
 
-1. Open your project in T3 Code. On that computer, [install TeamLead and choose your agents](README.md#install).
+1. Open your project in T3 Code. On that computer, [install TeamLead and choose your agents](README.md#install). On Windows, use [PowerShell or Git Bash](README.md#windows-examples). Keep the lead, workers and project folders on the same computer throughout the run.
 2. For a cloud bot, enable T3 Connect. In T3 Code, copy the **MCP URL** from **Settings → Sharing & access**.
 3. Add that URL to Grok Bot as an MCP server. Choose **OAuth** and sign in with **Full access**. You can revoke the 30-day sign-in in **Sharing & access**.
 4. Give your bot the [instructions below](#instructions-to-give-your-mcp-assistant), then try a request like the one above.
@@ -36,7 +36,8 @@ The lead chooses what goes into these local notes. TeamLead saves a separate rec
 Replace `PROJECT NAME` and `COMPUTER` with your project and either “this computer” or the linked computer's name. If you use another assistant, replace “Grok Bot” throughout the block with its name.
 
 ```text
-Use T3 Code MCP for PROJECT NAME on COMPUTER. Keep one T3 chat per run.
+Use T3 Code MCP for PROJECT NAME on COMPUTER. Keep the same environment
+and T3 chat throughout the run.
 The lead there plans, starts agents and merges. Relay the owner's words,
 including project preferences. Never run TeamLead commands or start other agents.
 Separate your suggestions from quotes. Add no goals, deadlines or limits.

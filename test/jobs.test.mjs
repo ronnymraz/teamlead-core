@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { tail } from "../teamlead-v2/jobs.mjs";
-import { WINDOWS } from "./tools.mjs";
+import { execFileSync, WINDOWS } from "./tools.mjs";
 import {
   begin,
   calls,
@@ -229,7 +228,10 @@ describe("checks and setup", { concurrency: 6 }, () => {
     await until("the base branch is checked", () => jobs(w).some(passedCheck));
     await until("the landing checkout is free", () => fs.readdirSync(landing).length === 1);
     w.git("config", "teamlead.check", "true"); // Nothing is known about this one yet.
-    w.write({ ".git": "gitdir: /not/there/yet\n" }, join(landing, fs.readdirSync(landing)[0]));
+    const pointer = join(landing, fs.readdirSync(landing)[0], ".git");
+    // Git hides this file on Windows. Replace the disposable pointer without opening it for writing.
+    fs.unlinkSync(pointer);
+    fs.writeFileSync(pointer, "gitdir: ./not/there/yet\n", { flag: "wx" });
     assert.match(await w.lead.tl(["approve", "ok"]), /delegate_task/);
   });
 
@@ -397,13 +399,15 @@ test ! -e a.txt || test ! -e b.txt\n`;
     });
     // Python before 3.13, such as the one macOS has, puts no .gitignore into a new environment.
     const bin = join(w.dir, "old-python");
+    const python = WINDOWS ? "python" : "python3";
+    const tools = WINDOWS ? ".venv/Scripts" : ".venv/bin";
     w.write(
       {
-        python3: `#!/bin/sh\nmkdir -p .venv/bin\nprintf '#!/bin/sh\\n' > .venv/bin/pip\nprintf '#!/bin/sh\\n' > .venv/bin/python\nchmod +x .venv/bin/*\n`,
+        [python]: `#!/bin/sh\nmkdir -p ${tools}\nprintf '#!/bin/sh\\n' > ${tools}/pip\nprintf '#!/bin/sh\\n' > ${tools}/python\nchmod +x ${tools}/*\n`,
       },
       bin,
     );
-    fs.chmodSync(join(bin, "python3"), 0o755);
+    fs.chmodSync(join(bin, python), 0o755);
     w.env.PATH = [bin, w.env.PATH].join(delimiter);
     w.git("config", "--unset", "teamlead.check");
     const { a } = (await begin(w, [change("a")])).workers;

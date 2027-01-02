@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { WINDOWS } from "./tools.mjs";
+import { execFileSync, spawn, WINDOWS } from "./tools.mjs";
 import { begin, block, calls, change, commit, pass, submit, TL, world } from "./world.mjs";
 
 const program = (name) => join(dirname(TL), name);
@@ -144,7 +143,7 @@ describe("finding a role again", { concurrency: 6 }, () => {
     const event = { hook_event_name: "SessionStart", cwd: dir };
     assert.match(text(hook(w, "claude", event, { T3CODE_THREAD_ID: workers.a.thread })), /You are the worker/);
     assert.match(text(hook(w, "codex", event)), /TeamLead check/);
-    const [, go] = (await role(w, "lead-thread", api)).match(/run (node '[^']+'(?: -C '[^']+')? go) now/);
+    const [, go] = (await role(w, "lead-thread", api)).match(/woke you, run (node .* -C .* go) now/);
     assert.match(w.lead.exec("sh", ["-c", go], api), /STATUS/);
     await w.lead.tl(["drop", "a", "not needed"]);
     await w.lead.tl("go");

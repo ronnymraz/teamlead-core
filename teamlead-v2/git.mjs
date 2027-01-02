@@ -14,6 +14,7 @@ export function cleanEnv(extra = {}) {
 
 export function tryRun(command, args, { cwd, input, env, minutes = 2 } = {}) {
   const result = spawnSync(command, args, {
+    windowsHide: true,
     cwd,
     input,
     env: cleanEnv(env),
@@ -160,6 +161,7 @@ const GITHUB = "github.com";
 
 /** Host and path of a remote's address, also behind a host alias from the owner's SSH settings. A folder has no host. */
 function addressOf(url) {
+  if (process.platform === "win32" && /^[a-z]:/i.test(url)) return { host: null, path: url };
   const [, host, path] =
     url.match(/^[\w+]+:\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/+(.*)$/) ??
     url.match(/^(?:[^@/]*@)?([^/:]+):(?!\/\/)(.*)$/) ??

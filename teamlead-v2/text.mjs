@@ -1,5 +1,7 @@
 // Everything agents are told. Each brief is printed by the command that starts that role, so nobody has to
 // paste instructions between agents.
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,14 +9,14 @@ import { agentName, delegateTarget } from "./config.mjs";
 import { short, tryGit } from "./git.mjs";
 import { judgeOf, nextReviewer } from "./plan.mjs";
 import { age, planCode, unapproved } from "./status.mjs";
-import { quote, tl, tlConfig } from "./store.mjs";
+import { argument, tl, tlConfig } from "./store.mjs";
 
 export { tl, tlConfig };
 export const skill = fileURLToPath(new URL("SKILL.md", import.meta.url));
 
 const ref = (run, change) => `${run.id}/${change.id}`;
 /** A command for a reader who may stand in another repository than the one that holds the run. */
-export const tlFrom = (run, away, rest) => tl(`${away ? `-C ${quote(run.root)} ` : ""}${rest}`);
+export const tlFrom = (run, away, rest) => tl(`${away ? `-C ${argument(run.root)} ` : ""}${rest}`);
 /** A command for someone who works on one change, so maybe in its repository. */
 export const tlFor = (run, change, command, rest = "", away = false) =>
   tlFrom(run, away || change.repo !== run.root, `${command} ${ref(run, change)}${rest}`);
@@ -214,6 +216,15 @@ export const waitForJudge = (run, change) =>
 
 // Reviewer
 
+function submission(command, form) {
+  if (process.platform !== "win32") return `${command} <<'JSON'\n${form}\nJSON`;
+  const file = join(tmpdir(), `teamlead-${randomUUID()}.json`);
+  return `Fill in this form and save it as UTF-8 JSON in ${file}. Remove it after submission.
+${form}
+Run this command:
+  ${command} ${argument(file)}`;
+}
+
 const VERDICT = `{
   "verdict": "approve or block",
   "summary": "one or two sentences",
@@ -234,9 +245,7 @@ const VERDICT = `{
 }`;
 
 const submit = (run, change, reviewer) => `SUBMIT ONCE
-  ${tlFor(run, change, "verdict", risk(reviewer))} <<'JSON'
-${VERDICT}
-JSON
+  ${submission(tlFor(run, change, "verdict", risk(reviewer)), VERDICT)}
 An approval has an empty findings list. Afterwards reply with the single line that command gives you.`;
 
 const RISK_FOCUS = `YOUR FOCUS
@@ -367,9 +376,7 @@ When two findings have one cause, rule fix on one and dismiss the other, naming 
 A finding that is "still open after the last fix" was confirmed before and has been worked on. Judge only what is left of it: is that worth another round of fixing and review?
 
 SUBMIT ONCE
-  ${tlFor(run, change, "ruling")} <<'JSON'
-{ "rulings": [ { "id": "F1", "decision": "fix, defer or dismiss", "reason": "what you ran and saw", "outcome": "required for fix" } ] }
-JSON
+  ${submission(tlFor(run, change, "ruling"), '{ "rulings": [ { "id": "F1", "decision": "fix, defer or dismiss", "reason": "what you ran and saw", "outcome": "required for fix" } ] }')}
 Afterwards reply with the single line that command gives you.`;
 
 // Lead
@@ -386,7 +393,7 @@ Correct the command (${tlConfig(repo, 'check "..."')}) or the preparation (${tlC
 export const pullRules = ({ base }) =>
   `What the project's rules ask for on a pull request, such as another review or a label, is yours to do. Its commits are not. Send what a review finds to the change's worker: ${tl('retry ID "what it found"')}. When that is done, go adds the fix to this pull request. It also merges ${base} into it when GitHub requires that.`;
 
-export const PLAN_FORM = `{
+const PLAN_FORM = `{
   "goal": "one sentence the owner will recognize",
   "changes": [
     {
@@ -400,7 +407,9 @@ export const PLAN_FORM = `{
   ]
 }`;
 
-export const PLAN_HELP = `Optional per change: "build": "provider model effort", the builder that suits this work best (otherwise the first one), or "lead" when you build a small one yourself, "risk": "high" or "normal" (otherwise judged from the text and the files), "repo": "/path" for another repository. Optional for the run: "land": "ask", "pr", "push" or "local".`;
+const PLAN_HELP = `Optional per change: "build": "provider model effort", the builder that suits this work best (otherwise the first one), or "lead" when you build a small one yourself, "risk": "high" or "normal" (otherwise judged from the text and the files), "repo": "${process.platform === "win32" ? "C:/Projects/App" : "/path"}" for another repository. Optional for the run: "land": "ask", "pr", "push" or "local".`;
+
+export const planExample = () => `${submission(tl("plan"), PLAN_FORM)}\n${PLAN_HELP}`;
 
 const cell = (text) => text.replaceAll("|", "/").replaceAll("\n", " ");
 const or = (names) => [...names].join(" or ");

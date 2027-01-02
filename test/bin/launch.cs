@@ -16,8 +16,13 @@ static class Launch
         string rest = end > 0 ? all.Substring(end) : "";
         ProcessStartInfo start = new ProcessStartInfo(lines[0], "\"" + lines[1] + "\"" + rest);
         start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        // Redirecting one stream makes .NET pass all three handles even without a console.
+        // Inherit stdin directly so binary input and EOF reach the child, even if it never reads.
+        start.RedirectStandardError = true;
         using (Process child = Process.Start(start))
         {
+            child.StandardError.BaseStream.CopyTo(Console.OpenStandardError());
             child.WaitForExit();
             return child.ExitCode;
         }

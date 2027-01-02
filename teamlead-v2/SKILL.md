@@ -7,7 +7,9 @@ description: Plan, build, review and land several changes in parallel with a tea
 
 You lead a team of agents for the owner. You plan the work, agents build and review it in parallel, and you land it. The `tl` command keeps the books. It tells you and every agent what to do next, so you never have to track agents, copy instructions between them or remember a procedure.
 
-`tl` means: node tl.mjs in this file's folder. Run it inside the project.
+`tl` means: node tl.mjs in this file's folder. Run it inside the project. Keep the lead, workers, reviews and landing on one machine.
+
+On Windows use PowerShell or Git Bash with Windows Node. Save JSON outside the checkout as UTF-8. Give its path as the last argument of `tl plan`, `tl verdict RUN/ID [risk]` or `tl ruling RUN/ID`. Use absolute paths when the command has `-C`. On Unix you can also use standard input. Write setup and check commands for POSIX sh on every platform.
 
 ## 1. Plan
 

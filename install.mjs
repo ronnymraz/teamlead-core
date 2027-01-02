@@ -3,11 +3,11 @@
 // Only files that TeamLead wrote are ever replaced or deleted. One that was edited by hand stops the command first.
 import fs from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { guard } from "./teamlead-v2/recover.mjs";
-import { atomic, hash, read } from "./teamlead-v2/store.mjs";
+import { atomic, commandIn, hash, powershell, quote, read, samePath } from "./teamlead-v2/store.mjs";
 
 const source = join(dirname(fileURLToPath(import.meta.url)), "teamlead-v2");
 const home = homedir();
@@ -16,7 +16,7 @@ const claude = resolve(process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"));
 const root = join(home, ".agents/skills/teamlead-v2");
 const recordFile = join(home, ".agents/teamlead-v2-install.json");
 const previousFile = join(home, ".agents/teamlead-v2-previous.json");
-const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+const windows = process.platform === "win32";
 
 class Problem extends Error {}
 const fail = (message) => {
@@ -29,7 +29,7 @@ function release() {
   const HERE = "node tl.mjs in this file's folder";
   const skill = fs.readFileSync(join(source, "SKILL.md"), "utf8");
   if (!skill.includes(HERE)) fail("SKILL.md does not say where the command is.");
-  const installed = skill.replace(HERE, () => `node ${quote(join(root, "tl.mjs"))}`);
+  const installed = skill.replace(HERE, () => commandIn(root));
   for (const name of fs.readdirSync(source).filter((name) => name.endsWith(".mjs")))
     files[join(root, name)] = fs.readFileSync(join(source, name), "utf8");
   for (const folder of [root, join(claude, "skills/teamlead-v2"), join(home, ".gemini/config/skills/teamlead-v2")])
@@ -63,8 +63,32 @@ function apply(wanted, record) {
 }
 
 const EVENTS = ["SessionStart", "UserPromptSubmit"];
-const script = quote(join(root, "hook.mjs"));
-const own = (hook) => typeof hook?.command === "string" && hook.command.includes(script);
+const providers = [
+  [join(codex, "hooks.json"), "codex"],
+  [join(claude, "settings.json"), "claude"],
+];
+
+// Claude uses Git Bash. Codex runs the command in PowerShell on a native Windows session.
+function hookCommand(program, provider) {
+  const script = join(root, "hook.mjs");
+  if (windows && provider === "codex") return `& ${powershell(program)} ${powershell(script)} codex`;
+  const word = (path) => quote(windows ? path.replaceAll("\\", "/") : path);
+  return `${word(program)} ${word(script)} ${provider}`;
+}
+
+// Only a complete command of our form belongs to us. The Node path may have changed since installation.
+function hookNode(command, provider) {
+  if (typeof command !== "string") return null;
+  const ps = windows && provider === "codex";
+  const match = ps ? command.match(/^& '((?:[^']|'')+)' /) : command.match(/^'((?:[^']|'\\'')+)' /);
+  const program = match?.[1].replaceAll(ps ? "''" : "'\\''", "'");
+  if (!program || !isAbsolute(program) || hookCommand(program, provider) !== command) return null;
+  return /^node(?:\.exe)?$/i.test(basename(program)) || samePath(program, process.execPath) ? program : null;
+}
+const owned = (path) => {
+  const [, provider] = providers.find(([file]) => file === path);
+  return (hook) => hook?.type === "command" && hookNode(hook.command, provider) !== null;
+};
 
 /** Where a provider's settings are. Owners link that file to their dotfiles, and the link has to stay. */
 function settingsFile(path) {
@@ -76,7 +100,7 @@ function settingsFile(path) {
 
 function parse(path, text) {
   try {
-    return JSON.parse(text || "{}");
+    return JSON.parse(text?.trim() || "{}");
   } catch (error) {
     return fail(`${path} is not valid JSON. Correct it first. ${error.message}`);
   }
@@ -86,7 +110,7 @@ function parse(path, text) {
 function hooksIn(path) {
   const { hooks } = parse(path, read(settingsFile(path)));
   const found = (event) => [hooks?.[event] ?? []].flat().flatMap((item) => item?.hooks ?? []);
-  return Object.fromEntries(EVENTS.map((event) => [event, found(event).find(own)?.command]));
+  return Object.fromEntries(EVENTS.map((event) => [event, found(event).find(owned(path))?.command]));
 }
 
 /**
@@ -94,6 +118,7 @@ function hooksIn(path) {
  * Everything else in the file stays as it is.
  */
 function hooks(path, commands) {
+  const own = owned(path);
   const file = settingsFile(path);
   const before = read(file);
   const settings = parse(path, before);
@@ -125,36 +150,43 @@ function hooks(path, commands) {
   };
 }
 
-const providers = [
-  [join(codex, "hooks.json"), "codex"],
-  [join(claude, "settings.json"), "claude"],
-];
 /**
  * How to start this Node from now on. Homebrew deletes a version when it installs the next one, and keeps a link to the
  * newest in a folder on the PATH. A folder that is itself a link can belong to a single shell.
  */
 function findNode() {
-  const lasting = (dir) => dir.startsWith("/") && fs.existsSync(dir) && fs.realpathSync(dir) === resolve(dir);
-  const links = (process.env.PATH ?? "")
-    .split(":")
-    .filter(lasting)
-    .map((dir) => join(dir, "node"));
-  return links.find((path) => fs.existsSync(path) && fs.realpathSync(path) === process.execPath) ?? process.execPath;
+  const real = (path) => {
+    try {
+      return fs.realpathSync.native(path);
+    } catch {
+      return null; // A PATH entry can be missing or inaccessible.
+    }
+  };
+  const executable = real(process.execPath);
+  for (let dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (windows) dir = dir.replace(/^"|"$/g, "");
+    if (!isAbsolute(dir)) continue;
+    const folder = real(dir);
+    if (!folder || !samePath(folder, dir)) continue;
+    const path = join(dir, windows ? "node.exe" : "node");
+    const target = real(path);
+    if (executable && target && samePath(target, executable)) return path;
+  }
+  return process.execPath;
 }
 const node = findNode();
 
 /** The hook commands of this release for one provider. */
-const current = (provider) =>
-  Object.fromEntries(EVENTS.map((event) => [event, `${quote(node)} ${script} ${provider}`]));
+const current = (provider) => Object.fromEntries(EVENTS.map((event) => [event, hookCommand(node, provider)]));
 /** The settings files in which a hook is missing or starts a Node that was removed. */
 const broken = () =>
   providers
-    .filter(([path, name]) => {
-      const starts = (command) => fs.existsSync(command?.match(/^'(.*?)'/)?.[1] ?? "");
-      return Object.entries(hooksIn(path)).some(
-        ([event, command]) => command !== current(name)[event] && !starts(command),
-      );
-    })
+    .filter(([path, name]) =>
+      Object.values(hooksIn(path)).some((command) => {
+        const program = hookNode(command, name);
+        return !program || !fs.statSync(program, { throwIfNoEntry: false })?.isFile();
+      }),
+    )
     .map(([path]) => path);
 
 /** T3 starts the recovery tool itself, and only a chat can tell it how. */
@@ -226,20 +258,21 @@ function remove(record) {
 
 function status(record) {
   if (!record) return "TeamLead is not installed.";
+  samePlaces(record);
   const wanted = release();
   const paths = Object.keys(record.files);
   const edited = paths.filter((path) => hash(read(path) ?? "") !== record.files[path]);
   const same = paths.length === Object.keys(wanted).length && paths.every((path) => read(path) === wanted[path]);
   if (edited.length) return `These installed files are missing or were edited:\n${edited.join("\n")}`;
-  if (broken().length)
-    return `TeamLead's hooks are missing or start a Node that was removed:\n${broken().join("\n")}\nRepair them with: node install.mjs`;
+  const missing = broken();
+  if (missing.length)
+    return `TeamLead's hooks are missing or start a Node that was removed:\n${missing.join("\n")}\nRepair them with: node install.mjs`;
   return same
     ? "TeamLead is installed and up to date."
     : "Another version of TeamLead is installed. Update with: node install.mjs";
 }
 
 try {
-  if (process.platform === "win32") fail("TeamLead needs macOS or Linux.");
   const [command = "install", ...extra] = process.argv.slice(2);
   const run = { install, status, rollback, remove }[command];
   if (!run || extra.length) fail("Use: node install.mjs [status|rollback|remove]");

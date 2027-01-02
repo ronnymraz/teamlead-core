@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // The TeamLead command line. Every command prints what to do next.
-import { Problem, read, thisThread, workingFolder } from "./store.mjs";
+import { cli, nativePath, Problem, read, thisThread, workingFolder } from "./store.mjs";
 
 const HELP = `Lead
   tl                          where the run stands, or how this project is set up
-  tl plan <<'JSON'            propose changes, or add some to a run in progress
+  tl plan [FILE]              propose changes, or add some to a run in progress
   tl approve "their words"    the owner's OK to a plan
                               [--plan CODE --via "agent"] passed on by another agent
                               [--plan CODE --by "agent"] decided by an agent that the owner let decide
@@ -27,10 +27,13 @@ Worker
   tl ask RUN/ID "question"    hand a question to the lead
 Reviewer and judge
   tl review RUN/ID [risk]     what to review
-  tl verdict RUN/ID [risk] <<'JSON'
+  tl verdict RUN/ID [risk] [FILE]
   tl judge RUN/ID             what to decide
-  tl ruling RUN/ID <<'JSON'
-"tl" stands for: node ${process.argv[1]}`;
+  tl ruling RUN/ID [FILE]
+
+Use a UTF-8 JSON file or send JSON on standard input. Quote paths with spaces.
+Put -C FOLDER before the command to run there. Relative file paths start there.
+${process.platform === "win32" ? "Use PowerShell or Git Bash. Setup and check commands always run in Git for Windows sh.\n" : ""}"tl" stands for: ${cli}`;
 
 /** Everything piped in. An agent's shell can leave input open without sending any, so this does not wait for it. */
 function input() {
@@ -44,6 +47,22 @@ function input() {
     process.stdin.on("end", () => (clearTimeout(timer), done(text)));
     process.stdin.on("error", finish);
   });
+}
+
+async function json(files) {
+  if (files.length > 1) throw new Problem("Name only one JSON file. Quote paths with spaces.");
+  const [file] = files;
+  let text;
+  if (file === undefined) text = await input();
+  else {
+    try {
+      text = read(nativePath(file));
+    } catch (error) {
+      throw new Problem(`Cannot read JSON file ${file}: ${error.message}`);
+    }
+    if (!text?.trim()) throw new Problem(`JSON file ${file} is missing or empty.`);
+  }
+  return text.replace(/^\uFEFF/, "");
 }
 
 function parse(args) {
@@ -63,7 +82,12 @@ function parse(args) {
 
 async function main([...args]) {
   if (args[0] === "-C") {
-    process.chdir(args[1]);
+    if (!args[1]) throw new Problem("Give -C the folder to run in.");
+    try {
+      process.chdir(nativePath(args[1]));
+    } catch (error) {
+      throw new Problem(`Cannot run in ${args[1]}: ${error.message}`);
+    }
     args.splice(0, 2);
   }
   const [command = "status", ...others] = args;
@@ -85,7 +109,7 @@ async function main([...args]) {
     case "status":
       return (await lead()).overview();
     case "plan":
-      return (await lead()).plan(first ? (read(first) ?? "") : await input());
+      return (await lead()).plan(await json(rest));
     case "approve":
       return (await lead()).approve(rest.join(" "), answer);
     case "allow":
@@ -122,11 +146,11 @@ async function main([...args]) {
     case "review":
       return (await worker()).review(first, slot);
     case "verdict":
-      return (await worker()).verdict(first, slot, await input());
+      return (await worker()).verdict(first, slot, await json(slot === "risk" ? more.slice(1) : more));
     case "judge":
       return (await worker()).judge(first);
     case "ruling":
-      return (await worker()).ruling(first, await input());
+      return (await worker()).ruling(first, await json(more));
     case "recover":
       return (
         (await import("./recover.mjs")).recover(workingFolder(), thisThread()) ||
@@ -141,7 +165,7 @@ try {
   const output = await main(process.argv.slice(2));
   if (output) console.log(output);
 } catch (error) {
-  const disk = ["EACCES", "EPERM", "EROFS", "ENOSPC"].includes(error.code);
+  const disk = ["EBUSY", "EACCES", "EPERM", "EROFS", "ENOSPC"].includes(error.code);
   if (!disk && !(error instanceof Problem)) throw error;
   console.error(disk ? `TeamLead cannot use a file it needs. ${error.message}` : error.message);
   process.exitCode = 1;
