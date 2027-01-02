@@ -3,8 +3,8 @@ import { once } from "node:events";
 import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { describe, test } from "./suite.mjs";
 import { execFileSync, spawn, WINDOWS } from "./tools.mjs";
 import { begin, block, calls, change, commit, pass, submit, TL, world } from "./world.mjs";
 

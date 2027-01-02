@@ -173,9 +173,11 @@ The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/t
 
 ## Development
 
-From the repository root, run `npm test` with Node.js 24 and Git 2.40 or later to match CI. On Windows use native Node.js, Git for Windows with its Unix tools and Windows PowerShell 5.1. The suite needs no dependency install, accounts or network access.
+Run `npm test` from the repository root for the full suite. Use Node.js 24 and Git 2.40 or later. On Windows use native Node.js, Git for Windows with its Unix tools and Windows PowerShell 5.1. The suite needs no dependency install, accounts or network access.
 
-[GitHub Actions](.github/workflows/core.yml) runs on every PR. Both jobs check the diff and finish early for documentation alone. Otherwise they test the proposed merge. Require both **Core (macOS)** and **Core (Windows)** before merging. The jobs run in parallel and both finish even if one fails. Look in the failed job's `npm test` step for details. Pushing a new commit cancels the previous run for that PR.
+[GitHub Actions](.github/workflows/core.yml) checks the diff on every PR. Require both **Core (macOS)** and **Core (Windows)** to pass before merging. For ordinary documentation alone, both checks finish without running the suite. Otherwise macOS and all 16 Windows shards test the proposed merge in parallel. All 16 shards must pass for the Windows check to pass. If a job fails, the others keep running. Pushing another commit cancels the previous run for that PR.
+
+For test output, open **Core (macOS)** or the failed **Windows shard** in Actions. To rerun **Windows shard 3** locally, use `node .github/windows-tests.mjs 3 16`. Each Windows runner executes one test at a time to limit the number of Git and PowerShell processes. New `test/*.test.mjs` files run whole on one shard by default.
 
 Tests use temporary homes, real Git repositories and stand-ins for T3 and GitHub. They cover installation, updates, rollback, removal, hooks and runs from planning through landing. Verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live PR separately.
 

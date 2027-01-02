@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { fileURLToPath } from "node:url";
 import { begin, calls, change, commit, direct, jobs, pass, world } from "./world.mjs";
 
@@ -179,13 +179,28 @@ test("both Core jobs skip only for verified documentation in the branch and the 
   const workflow = fs.readFileSync(new URL("../.github/workflows/core.yml", import.meta.url), "utf8");
   assert.match(workflow, /pull_request:/);
   assert.doesNotMatch(workflow, /paths|branches/);
-  assert.match(workflow, /name: Core \(\$\{\{ matrix.os \}\}\)/);
-  for (const os of ["macOS", "Windows"]) assert.ok(workflow.includes(`os: ${os}`));
-  assert.match(workflow, /fetch-depth: 0/);
-  assert.match(workflow, /run: node \.github\/docs-only.mjs/);
-  assert.match(workflow, /if: steps.docs.outcome != 'success' \|\| steps.docs.outputs.only != 'true'\s+run: npm test/);
+  const [changes, mac, windows, result] = workflow.split(/^  (?:macos|windows|windows-result):$/m);
+  assert.match(changes, /fetch-depth: 0/);
+  assert.match(changes, /run: node \.github\/docs-only.mjs/);
+  assert.ok(changes.includes("steps.docs.outcome == 'success' && steps.docs.outputs.only == 'true'"));
+  const full = "needs.changes.result != 'success' || needs.changes.outputs.docs != 'true'";
+  assert.match(mac, /name: Core \(macOS\)\s+needs: changes/);
+  assert.ok(mac.includes(`if: ${full}\n        run: npm test`));
+  assert.ok(windows.includes(`needs: changes\n    if: \${{ !cancelled() && (${full}) }}`));
+  assert.match(windows, /run: node \.github\/windows-tests.mjs/);
+  assert.match(result, /name: Core \(Windows\)\s+needs: \[changes, windows\]\s+if: always\(\)/);
+  assert.ok(result.includes("needs.changes.result == 'success' && needs.changes.outputs.docs == 'true'"));
+  assert.ok(result.includes("RESULT: ${{ needs.windows.result }}"));
 
   const w = world(t);
+  const gate = result.match(/run: (.+)/)[1];
+  for (const DOCS of ["true", "false", ""]) {
+    for (const RESULT of ["success", "skipped", "failure", "cancelled", ""]) {
+      const check = () => w.agent(null, w.root, { DOCS, RESULT }).exec("sh", ["-c", gate]);
+      if (RESULT === "success" || (DOCS === "true" && RESULT === "skipped")) assert.doesNotThrow(check);
+      else assert.throws(check);
+    }
+  }
   const script = fileURLToPath(new URL("../.github/docs-only.mjs", import.meta.url));
   const output = join(w.dir, "output");
   const fork = w.git("rev-parse", "HEAD");
