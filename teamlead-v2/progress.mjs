@@ -26,23 +26,28 @@ export function progress(id) {
   const owner = labelled("Waiting for you");
   const lead = labelled("Needs the lead");
   const pulls = run.landings.filter((landing) => landing.state === "open" && landing.pr).map((landing) => landing.pr);
-  const last = run.approvals.at(-1);
+  const last = run.approvals.findLast((entry) => entry.phase !== "stopped"); // The others only ended a stop.
+  const stopped = run.phase === "stopped";
   const landed = run.changes.filter((change) => change.state === "landed").length;
   return [
     summary(run),
     "",
     `${landed} of ${plural(run.changes.length, "change")} landed. Last TeamLead command in this run: ${age(run.updatedAt)}.`,
-    ...(run.phase === "stopped"
+    ...(stopped
       ? [
-          `Stopped${run.stopped ? `: ${run.stopped}` : ""}. Nothing starts or lands until the owner wants it to continue.`,
+          `Stopped${run.stopped ? `: ${run.stopped}` : ""}. TeamLead starts and lands nothing until the owner wants it to continue.`,
         ]
       : []),
     ...(waits.length
       ? [`Plan ${planCode(run)} waits for the owner's OK: ${waits.map((change) => change.id).join(", ")}.`]
       : []),
-    ...(owner.length ? [`Waiting for the owner: ${owner.join(", ")}.`] : []),
-    ...(lead.length ? [`Waiting for the lead: ${lead.join(", ")}.`] : []),
-    ...(pulls.length ? [`Open pull requests: ${pulls.join(", ")}`] : []),
-    ...(last ? [`Last OK by ${who(last)}: "${last.words}"`] : []),
+    ...(owner.length && !stopped ? [`Waiting for the owner: ${owner.join(", ")}.`] : []),
+    ...(lead.length && !stopped ? [`Waiting for the lead: ${lead.join(", ")}.`] : []),
+    ...(pulls.length
+      ? [
+          `Open pull requests: ${pulls.join(", ")}${stopped ? ". GitHub can still merge one that is in a merge queue or set to merge automatically." : ""}`,
+        ]
+      : []),
+    ...(last ? [`Last OK to a plan by ${who(last)}: "${last.words}"`] : []),
   ].join("\n");
 }

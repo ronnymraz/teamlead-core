@@ -18,8 +18,26 @@ export const question = (run, change) => {
 /** The changes that the owner has not agreed to yet. In a draft that is all of them. */
 export const unapproved = (run) =>
   run.changes.filter((change) => !INACTIVE.includes(change.state) && question(run, change));
-/** Names the plan that waits for an OK. The number grows whenever there is more or something else to agree to. */
+/** Names the plan that waits for an OK. Its number never comes back, so an answer to an earlier plan is recognized. */
 export const planCode = (run) => `${run.id.slice(-4)}-${run.revision ?? 1}`;
+/** Everything that an OK would agree to now. A change that is planned again is another one, whatever it says. */
+export const proposal = (run) => {
+  const planned = (change) => [change.id, change.log[0][0], change.state === "dropped"];
+  return unapproved(run).map((change) => [
+    ...planned(change),
+    question(run, change),
+    change.risk,
+    change.builder,
+    change.reviewers.length,
+    run.places[change.repo],
+    change.after.map((id) => planned(run.changes.find((other) => other.id === id))),
+  ]);
+};
+/** Makes every answer that was given so far, and the leave to decide, one for an earlier plan. */
+export function renew(run) {
+  run.revision = (run.revision ?? 1) + 1;
+  delete run.allowed;
+}
 export const inProgress = (change) => ["launched", "building", "review", "judge", "fix"].includes(change.state);
 export const finished = (run) => run.changes.every((change) => INACTIVE.includes(change.state));
 export const openFindings = (change) => change.findings.filter((finding) => finding.status === "open");

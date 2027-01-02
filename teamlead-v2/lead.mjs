@@ -21,6 +21,7 @@ import {
   plural,
   question,
   reached,
+  renew,
   summary,
   timing,
   to,
@@ -196,7 +197,6 @@ export async function plan(input) {
   if (open) {
     await update(root, id, (run) => {
       const draft = run.phase === "draft";
-      const waited = unapproved(run);
       if (draft) Object.assign(run, { goal: parsed.goal, land: parsed.land, places, changes: parsed.changes });
       else Object.assign(run, { land: parsed.land ?? run.land, places: { ...run.places, ...places } });
       for (const change of draft ? [] : parsed.changes) {
@@ -215,9 +215,7 @@ export async function plan(input) {
           );
       }
       inOrder(run.changes);
-      // An OK to what waited before does not count for anything that waits only now.
-      if (parsed.land || unapproved(run).some((change) => !waited.includes(change)))
-        run.revision = (run.revision ?? 1) + 1;
+      if (parsed.land) renew(run); // Also when it is the same way again: that is how the owner takes a leave back.
       if (auto) accept(run, AUTO);
     });
   } else {
@@ -362,10 +360,11 @@ export async function allow(name, words, { plan, via } = {}) {
   if (via !== undefined && !via.trim()) fail("Name the agent that passed this on after --via.");
   const root = project();
   await update(root, current(root).id, (run) => {
+    if (run.phase === "stopped") fail(STOPPED(run));
     answers(run, plan);
     run.allowed = { at: now(), plan, to, words: quoted, via: via?.trim() };
   });
-  return `${to} may decide on plan ${plan}. Nothing is approved yet. When it has agreed to this plan: ${text.tl(`approve --plan ${plan} --by ${quote(to)} "its words"`)}\nThis ends when the plan changes. If the owner takes it back, send the plan again.`;
+  return `${to} may decide on plan ${plan}. Nothing is approved yet. When it has agreed to this plan: ${text.tl(`approve --plan ${plan} --by ${quote(to)} "its words"`)}\nThis ends when the plan changes or the run is stopped. If the owner takes it back, send the plan again.`;
 }
 
 /** Ends a stop and nothing else, also when it is sent twice. What waits for the owner's OK is another question. */
@@ -748,16 +747,18 @@ const staysOpen = ({ pr }, until = "") =>
 export async function stop(why) {
   const root = project();
   const run = current(root);
-  if (run.phase === "draft")
-    return `Nothing has started yet. The plan still waits for the owner's OK, and a new plan replaces it: ${text.tl("plan")}`;
   const calls = [];
   const stopped = await update(root, run.id, (next) => {
+    renew(next); // An answer from before the stop can still be on its way.
+    if (next.phase === "draft") return null;
     next.phase = "stopped";
     next.stopped = why?.trim() || null;
     for (const change of next.changes)
       if (inProgress(change) && change.thread && change.thread !== next.lead) calls.push(text.cancelWorker(change));
     return next;
   });
+  if (!stopped)
+    return `Nothing has started yet. The plan still waits for the owner's OK, and a new plan replaces it: ${text.tl("plan")}\nIt has a new code, so an OK from before this stop does not start it. To show it again: ${text.tl("status")}`;
   for (const change of run.changes) await stopWork(change);
   const late = [];
   for (const repo of repos(run)) {

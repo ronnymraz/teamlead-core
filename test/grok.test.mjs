@@ -53,12 +53,12 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     const during = await lead.tl("progress");
     assert.match(during, /- a: Building\..*\(last active just now\)/);
     assert.match(during, /0 of 2 changes landed\. Last TeamLead command in this run: just now\./);
-    assert.match(during, /Last OK by the owner, passed on by Grok Bot: "yes, build it"/);
+    assert.match(during, /Last OK to a plan by the owner, passed on by Grok Bot: "yes, build it"/);
 
     await lead.tl(["stop", "the owner wants to look first"]);
     assert.match(
       await lead.tl("progress"),
-      /: stopped\n[\s\S]*Stopped: the owner wants to look first\. Nothing starts/,
+      /: stopped\n[\s\S]*Stopped: the owner wants to look first\. TeamLead starts and lands nothing/,
     );
     await lead.refuses(["approve", "--plan", code, ...VIA, "yes"], /The run is stopped/);
     await lead.tl(["continue", 'Through Grok Bot: "go on"']);
@@ -89,7 +89,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     assert.match(out, /- a: Starting/);
     assert.match(await w.agent("another-chat", w.root).tl(["progress", w.run().id]), /- a: Starting/);
     assert.deepEqual(runFiles(w), before);
-    assert.match(await lead.tl("recover"), /go now .* just asks how the run stands, run .* progress instead/);
+    assert.match(await lead.tl("recover"), /asks how the run stands, answer with what node '[^']+' progress prints/);
   });
 
   test("progress names who has to act", async (t) => {
@@ -183,7 +183,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     assert.deepEqual([allowed.words, allowed.via], ["this one too", "Grok Bot"]);
     assert.match(
       await lead.tl("progress"),
-      /Last OK by Grok Bot, which the owner let decide.*\("this one too"\): "I approve it"/,
+      /Last OK to a plan by Grok Bot, which the owner let decide.*\("this one too"\): "I approve it"/,
     );
 
     const third = codeOf(await lead.tl("plan", { changes: [risky("users")] }));
@@ -213,6 +213,111 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     assert.deepEqual(builds(await lead.tl(["approve", "--plan", second, ...VIA, "only those"])), ["users", "b"]);
   });
 
+  test("a plan that waits gets a new code when something else than tl plan changes it", async (t) => {
+    const w = world(t);
+    const { lead } = outside(w).launch(start);
+    const purge = change("purge", { risk: "high", after: ["backup"] });
+    const first = codeOf(await lead.tl("plan", plan(change("backup"), purge)));
+    await lead.tl(["allow", "Grok Bot", "--plan", first, "Grok Bot can decide on this exact plan"]);
+    await lead.tl(["drop", "backup", "later"]);
+    const second = codeOf(await lead.tl("status"));
+    for (const how of [VIA, BY])
+      await lead.refuses(["approve", "--plan", first, ...how, "yes"], new RegExp(`plan ${second} waits now`));
+    await lead.refuses(["approve", "--plan", second, ...BY, "yes"], /did not let Grok Bot decide/);
+    assert.equal(w.run().phase, "draft");
+    assert.deepEqual(builds(await lead.tl(["approve", "--plan", second, ...VIA, "yes, without it"])), ["purge"]);
+  });
+
+  test("what an addition builds on belongs to its code, also when that part needs no OK", async (t) => {
+    const w = world(t, { settings: { parallel: "1" } });
+    const { lead } = outside(w).launch(start);
+    await lead.tl("plan", plan(change("a"), change("backup")));
+    await lead.tl(["approve", "yes"]);
+    const first = codeOf(await lead.tl("plan", { changes: [change("purge", { risk: "high", after: ["backup"] })] }));
+    await lead.tl("plan", { changes: [change("backup", { title: "Back up only the newest" })] });
+    const second = codeOf(await lead.tl("status"));
+    await lead.refuses(["approve", "--plan", first, ...VIA, "yes"], new RegExp(`plan ${second} waits now`));
+    await lead.tl(["drop", "backup", "later"]);
+    const third = codeOf(await lead.tl("status"));
+    await lead.refuses(["approve", "--plan", second, ...VIA, "yes"], new RegExp(`plan ${third} waits now`));
+  });
+
+  test("a pending move that turns out to be high risk needs a new answer", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { lead } = outside(w).launch(start);
+    await lead.tl("plan", plan(change("a")));
+    const { a } = await launchAll(lead, await lead.tl(["approve", "yes"]));
+    const first = codeOf(await lead.tl("plan", { land: "push" }));
+    await lead.tl(["allow", "Grok Bot", "--plan", first, "Grok Bot can decide on this exact plan"]);
+    commit(a, { "a.txt": "a\n" });
+    await a.tl("finish");
+    assert.equal(codeOf(await lead.tl("status")), first, "ordinary progress leaves the question as it was");
+    await pass(a, { "src/auth/login.ts": "// theme\n" });
+    const shown = await lead.tl("status");
+    assert.match(shown, /Higher risk/);
+    for (const how of [VIA, BY])
+      await lead.refuses(["approve", "--plan", first, ...how, "yes"], new RegExp(`plan ${codeOf(shown)} waits now`));
+    assert.throws(() => w.landed("a.txt", "origin/main"));
+  });
+
+  test("an answer from before a stop starts nothing after it", async (t) => {
+    const w = world(t);
+    const { lead } = outside(w).launch(start);
+    const first = codeOf(await lead.tl("plan", plan(change("a"))));
+    await lead.tl(["allow", "Grok Bot", "--plan", first, "Grok Bot can decide on this exact plan"]);
+    assert.match(await lead.tl(["stop", "the owner says stop"]), /Nothing has started yet/);
+    const late = async (code) => {
+      for (const how of [VIA, BY]) await lead.refuses(["approve", "--plan", code, ...how, "yes"], /waits now/);
+    };
+    await late(first);
+    const second = codeOf(await lead.tl("status"));
+    await launchAll(lead, await lead.tl(["approve", "--plan", second, ...VIA, "yes, start after all"]));
+
+    const third = codeOf(await lead.tl("plan", { changes: [risky("users")] }));
+    await lead.tl(["allow", "Grok Bot", "--plan", third, "this one too"]);
+    await lead.tl(["stop", "the owner says stop"]);
+    await lead.refuses(["allow", "Grok Bot", "--plan", codeOf(await lead.tl("status")), "yes"], /The run is stopped/);
+    await lead.tl(["continue", "go on"]);
+    await late(third);
+    assert.equal(w.change("users").state, "planned");
+  });
+
+  test("a lead that finds its role again does what the message asks before it goes on", async (t) => {
+    const w = world(t);
+    const { lead } = outside(w).launch(start);
+    await lead.tl("plan", plan(change("a")));
+    const { a } = await launchAll(lead, await lead.tl(["approve", "yes"]));
+    await pass(a, { "a.txt": "a\n" }); // It is ready, so go would land it.
+    const told = await lead.tl("recover");
+    const at = (pattern) => (assert.match(told, pattern), told.search(pattern));
+    const go = at(/run node '[^']+' go now/);
+    for (const first of [
+      /says to stop the run, run node '[^']+' stop "their words" and not go/,
+      /asks how the run stands/,
+      /only about a draft or a text, leave the run alone/,
+    ])
+      assert.ok(at(first) < go, `${first} comes after go`);
+    await lead.tl(["stop", "the owner says stop"]);
+    assert.throws(() => w.landed("a.txt"));
+    await lead.tl(["continue", "go on"]);
+    assert.equal(w.landed("a.txt"), "a");
+  });
+
+  test("progress of a stopped run tells an OK from going on, and what GitHub can still do", async (t) => {
+    const w = world(t, { github: true, settings: { land: "ask" } });
+    const { lead } = outside(w).launch(start);
+    const code = codeOf(await lead.tl("plan", plan(change("a"), change("b"))));
+    const { a } = await launchAll(lead, await lead.tl(["approve", "--plan", code, ...VIA, "yes, build it"]));
+    await pass(a, { "a.txt": "a\n" });
+    await lead.tl("go");
+    await lead.tl(["stop", "lunch"]);
+    const stopped = await lead.tl("progress");
+    assert.match(stopped, /Open pull requests: \S+\/pull\/1\. GitHub can still merge one/);
+    assert.doesNotMatch(stopped, /Waiting for the owner/);
+    await lead.tl(["continue", "go on"]);
+    assert.match(await lead.tl("progress"), /Last OK to a plan by the owner, passed on by Grok Bot: "yes, build it"/);
+  });
+
   test("a plan that an earlier version saved can be approved both ways", async (t) => {
     const w = world(t);
     const { lead } = outside(w).launch(start);
@@ -232,10 +337,10 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     await lead.tl(["approve", "yes, go"]);
     const [{ words, phase, plan: about, via, by }] = w.run().approvals;
     assert.deepEqual([words, phase, about, via, by], ["yes, go", "draft", code, undefined, undefined]);
-    assert.match(await lead.tl("progress"), /Last OK by the owner: "yes, go"/);
+    assert.match(await lead.tl("progress"), /Last OK to a plan by the owner: "yes, go"/);
 
     const auto = world(t, { settings: { approve: "auto" } });
     await auto.lead.tl("plan", plan(change("a")));
-    assert.match(await auto.lead.tl("progress"), /Last OK by the project's settings/);
+    assert.match(await auto.lead.tl("progress"), /Last OK to a plan by the project's settings/);
   });
 });

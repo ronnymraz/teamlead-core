@@ -343,7 +343,7 @@ describe("leading a run", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("go"), /start \S+\/a/, "before it started");
     await w.lead.tl(args);
     // After a restart the recovery hook says: run go and follow it.
-    assert.match(await w.lead.tl("recover"), /Run .* go now and follow it/);
+    assert.match(await w.lead.tl("recover"), /run .* go now and follow it/);
     assert.match(await w.lead.tl("go"), /start \S+\/a/, "while it builds");
   });
 

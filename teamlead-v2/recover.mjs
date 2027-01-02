@@ -39,8 +39,8 @@ export function recover(cwd, thread) {
     const away = run.root !== repo;
     if (run.lead === thread) {
       const state = {
-        draft: `Its plan is waiting for the owner's OK. Launch nothing before that. Show the plan again if they have not seen it: ${tlFrom(run, away, "status")}`,
-        active: `Run ${tlFrom(run, away, "go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory. Only when the message just asks how the run stands, run ${tlFrom(run, away, "progress")} instead and answer with what it prints.`,
+        draft: `Its plan is waiting for the owner's OK. Launch nothing before that. If the message says to stop, run ${tlFrom(run, away, 'stop "their words"')}. Show the plan again if they have not seen it: ${tlFrom(run, away, "status")}`,
+        active: `First do what the message asks. If it says to stop the run, run ${tlFrom(run, away, 'stop "their words"')} and not go. If it asks how the run stands, answer with what ${tlFrom(run, away, "progress")} prints. If it is only about a draft or a text, leave the run alone. In every other case, also when T3 woke you, run ${tlFrom(run, away, "go")} now and follow it. It knows what was launched, reviewed and landed, so do not launch anything from memory.`,
         stopped: `The owner stopped it. Start and land nothing until they say to continue. Then run ${tlFrom(run, away, 'continue "their words"')}.`,
       }[run.phase];
       return `You lead the TeamLead run ${run.id} in this thread. ${state} The rules are in ${skill}. Read them if they are not in your context. ${MAIN_ONLY}`;

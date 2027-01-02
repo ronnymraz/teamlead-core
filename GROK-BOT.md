@@ -11,9 +11,9 @@ Grok Bot, or another MCP client outside T3 Code, can start a TeamLead run, follo
 
 ## Who decides
 
-Nothing starts before your OK. You can give it in the T3 Code chat or tell Grok Bot, which quotes you. Each plan has a code, and an OK that is passed on counts only for the plan with that code.
+Nothing starts before your OK, unless you have set the project to approve plans by itself. `git config teamlead.approve` in the project shows `auto` then. You can give your OK in the T3 Code chat or tell Grok Bot, which quotes you. Each plan has a code, and an OK that is passed on counts only for the plan with that code.
 
-You can let Grok Bot decide on one plan, for example with "Grok Bot may decide on plan ab12-1". This ends when the plan is approved or changed.
+You can let Grok Bot decide on one plan, for example with "Grok Bot may decide on plan ab12-1". This ends when the plan is approved or changed, or when the run is stopped.
 
 TeamLead records who decided and the words that were quoted. It cannot check a quote. An agent that can write in the chat could quote something that you did not say, so connect only one that you trust with this.
 
@@ -67,7 +67,7 @@ The owner's answer to plan CODE, passed on by Grok Bot: "THEIR EXACT WORDS"
 ```
 
 - Do not say yes for the owner. Silence, an earlier yes or a yes to something else is no answer to this plan. If their answer is unclear, ask them.
-- When the plan changes, it has a new code and needs a new answer.
+- When anything in the plan changes, or the run is stopped, the plan gets a new code and needs a new answer. That is also so when the owner wants only a part of it. Ask the lead for the plan as it is then.
 - Only if the owner says that you may decide on this plan, send:
 
   ```
