@@ -15,6 +15,14 @@ export const execAsync = hidden(promisify(child.execFile));
 
 export const WINDOWS = process.platform === "win32";
 
+/** On macOS /usr/bin/git runs the developer tool selector on every call. Ask it once, only for that Git. */
+export function systemGit(dir) {
+  if (process.platform !== "darwin") return;
+  const options = { encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir } };
+  if (execFileSync("/usr/bin/which", ["git"], options).trim() !== "/usr/bin/git") return;
+  return execFileSync("/usr/bin/xcrun", ["--find", "git"], options).trim();
+}
+
 /** The shell for a test. On Windows it is the one that comes with Git, which often has only git.exe on the PATH. */
 export const shell = () => (WINDOWS ? (found ??= gitShell()) : "sh");
 let found;
