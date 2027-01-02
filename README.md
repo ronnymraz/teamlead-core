@@ -1,33 +1,26 @@
 # TeamLead
 
-TeamLead is a skill for [T3 Code](https://github.com/pingdotgg/t3code). You tell one agent what you want. It plans the work as separate changes, other agents build them in parallel, an agent from another provider reviews each one, and the finished changes are merged.
+Use TeamLead in [T3 Code](https://github.com/pingdotgg/t3code) to split a job across agents and review the result in a pull request. After [installing the skill](#install), open your project in T3 Code and start a chat like this.
 
-This is an independent, unofficial project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
+> $teamlead-v2 Add CSV export to the orders page and fix the date filter. Open a PR and let me decide when to merge.
 
-TeamLead Core is available under the [MIT License](LICENSE).
+The agent in that chat leads the run. It might ask whether the CSV should include every order or just the ones that match the filter. If both features use the same query, the lead can have one agent fix the query first and another build the export on top of it. Independent changes run in parallel, each in its own Git worktree.
 
-## How a run works
+By default, you get a plan to approve before anyone starts editing. Check what counts as done, which models will build and review each change, and where the code will go. Look for **waits for your OK to merge**. You can ask for a revision or reply in the same chat.
 
-1. Write `$teamlead-v2` and your request in a T3 Code chat. The agent in that chat is the lead.
-2. The lead shows a table of changes: what each one does, when it counts as done, which model builds it and which one reviews it. It chooses the builder of each change by what the work needs, and you can name another one. Nothing starts before your OK.
-3. Each change gets its own agent and its own Git worktree. Independent changes run at the same time.
-4. When a change is complete, the project's checks run on it. Then one reviewer from another provider reads the final diff and tries it out. Only a reproduced defect that matters blocks a change.
-5. A third provider judges each blocking finding before anyone fixes it. The same agent fixes what was confirmed, and the same reviewer checks the fix. What a fix leaves open is judged again. A clean review skips this step.
-6. Finished changes are combined, checked together in a clean checkout and merged. The worktrees of a change are removed when it has landed. The lead tells you what landed and what was left for later.
+> Looks good. Go ahead with both changes. The CSV should match the filtered list.
 
-Changes that touch sign-in, payments, migrations or stored data get a second reviewer. When one of them is added to a run in progress, it waits for your OK while the rest goes on. Every reviewer of a change checks each new version of it.
+TeamLead combines the changes that have passed review, checks them in a clean checkout, opens a PR on GitHub and links it to the T3 chat. If the filter fix is ready first, the export can follow in a second PR. When you try the export, filter to a single day and compare the rows on screen with the CSV.
 
-After two rounds of fixes that did not close a finding, the change goes back to the lead, which chooses another approach or asks you.
-
-You can also start and follow a run from an MCP client outside T3 Code, such as Grok Bot. [GROK-BOT.md](GROK-BOT.md) has the setup and the instructions to give it. It passes your OK on, and it decides itself only on a plan for which you say so.
+Tell the lead when to merge or merge on GitHub yourself. The lead reports what landed and what still needs work.
 
 ## Install
 
-You need Windows, macOS or Linux, Node.js 22 or later, Git 2.40 or later, T3 Code and, for pull requests, the [GitHub CLI](https://cli.github.com).
+Use Windows, macOS or Linux with Node.js 22 or later, Git 2.40 or later and T3 Code. For the example above, use a project with a GitHub remote you can push to. Install the [GitHub CLI](https://cli.github.com) and sign in with `gh auth login`.
 
-On Windows install native Windows Node.js and [Git for Windows](https://gitforwindows.org/) with Git Bash and its Unix tools. Put `node.exe` and `git.exe` on the PATH that T3 Code inherits. Keep Windows PowerShell 5.1 available for supervising checks. You can use PowerShell or Git Bash for the commands below. No WSL is needed.
+Keep all repositories and agents on one machine for the whole run. TeamLead uses local paths and processes. Finish the run before switching computers.
 
-Keep a run, its repositories and all its agents on one machine. TeamLead records local paths and coordinates local processes. To work on a different machine, finish the run first and start another there.
+On Windows, install native Node.js and [Git for Windows](https://gitforwindows.org/) with Git Bash and its Unix tools. Make sure T3 Code inherits a `PATH` with `node.exe` and `git.exe`. Keep Windows PowerShell 5.1 available to supervise checks. You can install from PowerShell or Git Bash without WSL.
 
 ```sh
 git clone https://github.com/ronnymraz/teamlead-core.git
@@ -35,9 +28,11 @@ cd teamlead-core
 node install.mjs
 ```
 
-The installer adds the skill for Codex, Claude Code, Gemini and Grok, and a hook that gives agents their role back after a restart. It prints one request to paste into T3 Code, which registers the same check as a tool. Restart open sessions. Review the installed hooks in [Codex](https://developers.openai.com/codex/hooks/) with `/hooks` and trust them before use. On Windows use the native PowerShell session shell for Codex and Git Bash for [Claude Code hooks](https://code.claude.com/docs/en/hooks).
+The installer adds the skill for Codex, Claude Code, Gemini and Grok. Paste the request it prints into a T3 Code chat with full access to register the recovery tool. Restart open agent sessions. In Codex, review and trust the installed [hooks](https://developers.openai.com/codex/hooks/) with `/hooks`. On Windows use PowerShell for the Codex session and Git Bash for [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 
-Then choose your agents once for all projects. Each entry is a T3 provider, a model and an effort.
+### Choose your agents
+
+Set all three lists once for your Git user on this machine. Use provider IDs, models and effort levels available in your T3 Code setup. Ask the agent to list them if you're unsure. Here's a configuration for three providers.
 
 ```sh
 git config --global teamlead.builder  "codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high"
@@ -45,20 +40,91 @@ git config --global teamlead.reviewer "claudeAgent claude-opus-5-6 high, codex g
 git config --global teamlead.judge    "antigravity gemini-4-neon high, codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high"
 ```
 
-The lead chooses a builder for each change from the first list, and the first entry is the default. Reviewers and judges are listed best first. TeamLead takes the first reviewer from another company than the builder, and the first judge from a third one. With fewer providers it uses what there is and says so in the plan.
+The lead picks a builder for each change, defaulting to the first entry. It can handle small edits itself. List reviewers and judges in order of preference. With these lists, a Codex build gets a Claude review and Gemini judges any blocking findings. TeamLead prefers models from different companies for those roles. If you have fewer providers, the plan flags when the builder and reviewer use models from the same company.
 
-| Command | What it does |
-|---|---|
-| `git pull`, then `node install.mjs` if the pull succeeded | updates |
-| `node install.mjs rollback` | returns to the version before the last update |
-| `node install.mjs status` | tells whether the installed version is this one and its hooks can start |
-| `node install.mjs remove` | uninstalls |
+Switch to the project you want to change. To override a default in that repository, omit `--global`. To keep the [orders example](#teamlead) merge policy as this project's default, run the following command.
 
-Run these commands in the installer checkout. If Node moves, run the installer again and paste the new recovery tool request when prompted. Keep the same `CODEX_HOME` and `CLAUDE_CONFIG_DIR` across installs, updates and removal.
+```sh
+git config teamlead.land ask
+```
+
+Open the project in T3 Code and send the prompt at the top of this page with a task of your own.
+
+## Project memory
+
+Say you add this in chat during the orders run.
+
+> Support reconciles orders by local day. Remember to use the shop's time zone for future reports.
+
+At the end of the run, the `tl` command prompts the lead to save anything the next lead will need. The lead might write one line in `.teamlead/memory/MEMORY.md`.
+
+```md
+- Use the shop's time zone for order reports. Support reconciles by local day.
+```
+
+Next time you ask for a weekly sales report, `tl` points the lead to the notes before planning. The lead reads them and can include an order near local midnight in the test cases.
+
+The lead corrects stale advice and keeps only useful decisions, preferences, traps and occasional lessons about which model handled a task well. Leave out secrets, chat transcripts and anything Git or the run report already covers. You can read and edit the Markdown yourself or ask the lead to correct it. Notes never grant approval.
+
+Linked worktrees share the files in the project's main checkout. A separate clone has its own files.
+
+```text
+.teamlead/
+  memory/MEMORY.md    notes the lead writes when useful
+  rules.md            optional instructions you write for agents
+  runs/
+    <id>.json         one record per run
+    index.json        list of runs
+    active            IDs of open runs, removed when the last one ends
+```
+
+`tl` writes `runs/` automatically and puts a `.gitignore` there. It normally excludes `memory/` through Git's local `info/exclude` unless the project already tracks files there. Check before sharing either folder. Run records can include local paths, tasks and quoted approvals. Settings live in local or global Git config. Check logs and results live in the [cache](#worktrees-and-cache).
+
+## Review
+
+Fixing a typo in the README? TeamLead checks the Git diff and skips the full suite and its own review for ordinary documentation alone. Add code, edit agent instructions like `SKILL.md` or make a high-risk change and the usual checks and review apply. Your approval settings, Git hooks and PR rules still apply either way. If a pre-push hook fails on a docs change, TeamLead runs the project checks and tries the hook again in case it needs something they build.
+
+Once the project's checks pass, a reviewer reads the diff and tests each item in the plan's **Done when** column. Only reproducible defects that matter should block the change. Changes marked high risk, such as sign-in, payments, migrations or changes to stored data, get a second reviewer. By default, adding a high-risk change mid-run requires your approval while other work continues.
+
+A clean review skips the judge. Otherwise the judge decides which blocking findings to fix, defer or dismiss. The worker fixes confirmed problems, every reviewer checks the new version and the judge looks again at anything still blocking. After two unsuccessful rounds of fixes, the lead can change direction, split the work or ask you. Only you can accept an open finding.
+
+## Settings
+
+Ask the lead to show the settings or run `git config --get-regexp '^teamlead\.'` in your project to see saved values. TeamLead detects setup and checks from the project files and shows the commands in the plan. If it can't find a check, set one before planning. For an npm project with a lockfile and lint and test scripts, you could use these settings.
+
+```sh
+git config teamlead.setup 'npm ci'
+git config teamlead.check 'npm run lint && npm test'
+```
+
+Setup and checks use POSIX `sh` syntax on every platform. On Windows, Git for Windows runs them even when you start in PowerShell. Workers and reviewers follow the project's `AGENTS.md`, `CLAUDE.md` and optional `.teamlead/rules.md`.
+
+| Git key under `teamlead.` | What it controls |
+| --- | --- |
+| `approve` | `plan` waits for your approval by default. `auto` approves plans automatically. |
+| `land` | `pr` opens and merges a GitHub PR once checks pass and GitHub allows it. `ask` opens a PR and waits for you or the project's merge rules. `push` pushes directly to the base branch. `local` merges locally without pushing. |
+| `base`, `remote` | Target branch and Git remote. |
+| `builder`, `reviewer`, `judge` | [Agent lists](#choose-your-agents). Set `reviewer` to `none` for projects that review on the PR instead. With `judge` set to `none`, the worker gets every blocking finding to fix. |
+| `setup`, `check` | Prepare a fresh checkout and check each change before review and the combined result before landing. Set either to `none` to skip it. |
+| `parallel` | Maximum changes in progress at once, default 8. |
+| `slots` | Concurrent checks on this computer, default 2. |
+| `minutes` | Check timeout, default 45 minutes. |
+
+On GitHub, TeamLead defaults to `pr` unless merging appears to deploy the project, in which case it chooses `ask`. Without a GitHub remote it defaults to `local`. To change an approved run's landing mode, base, remote or remote URL, have the lead show you a revised plan for approval.
+
+With `ask`, fixes to changes already in the PR go into that PR. Changes that finish later go into the next one. Keep private details out of change titles, the run goal and check commands. They can appear on the PR along with the model names.
+
+## Reference
+
+### Recovery
+
+After a restart, return to the lead's chat and ask where the run stands. The hooks and recovery tool help agents find their roles. The lead can use `tl progress` to check status without advancing the run, or `tl take` if you've moved the run to a new chat.
+
+Tell the lead to stop or continue in chat. Stopping preserves files and commits. A push or merge already in progress may still finish. Open PRs stay open, so check GitHub for queued or automatic merges.
 
 ### Windows examples
 
-In a T3 agent session use the installed command shown in the skill. In PowerShell you can also write it this way.
+`tl` is shorthand for running the installed script with Node. The skill gives agents the full command. You can check status from PowerShell. Run the `plan` command from the lead's T3 session with your own project and JSON paths.
 
 ```powershell
 $tl = Join-Path $env:USERPROFILE '.agents/skills/teamlead-v2/tl.mjs'
@@ -66,7 +132,7 @@ node $tl -C 'C:/Projects/My App' status
 node $tl -C 'C:/Projects/My App' plan 'C:/Temp/my plan.json'
 ```
 
-In Git Bash use the same Windows Node installation.
+In Git Bash, use the same Windows Node installation.
 
 ```bash
 tl="$HOME/.agents/skills/teamlead-v2/tl.mjs"
@@ -74,59 +140,49 @@ node "$tl" -C 'C:/Projects/My App' status
 node "$tl" -C 'C:/Projects/My App' plan 'C:/Temp/my plan.json'
 ```
 
-`plan FILE`, `verdict RUN/ID FILE`, `verdict RUN/ID risk FILE` and `ruling RUN/ID FILE` take UTF-8 JSON with or without a BOM and with LF or CRLF line endings. Use `Set-Content -Encoding utf8` when writing JSON in Windows PowerShell. Keep submissions outside the checkout. Relative paths start in the folder named by `-C`. Use forward slashes in JSON paths, for example `"repo": "C:/Projects/My App"`. Omit the file to read standard input, including a shell here-document on Unix.
+`plan FILE`, `verdict RUN/ID FILE`, `verdict RUN/ID risk FILE` and `ruling RUN/ID FILE` accept UTF-8 JSON with or without a BOM and with LF or CRLF endings. In Windows PowerShell use `Set-Content -Encoding utf8`. Keep submissions outside the checkout. Relative paths start in the folder given to `-C`. Use forward slashes in JSON, as in `"repo": "C:/Projects/My App"`. Omit the file to read standard input, including a Unix here-document. Paste suggestions marked **in Git Bash** there to preserve nested quotes.
 
-Setup and checks always use POSIX `sh` syntax. On Windows TeamLead runs them with Git for Windows, even from PowerShell. For example, `git config teamlead.check 'npm run lint && npm test'` stores a single shell script in either shell. Paste suggestions marked **in Git Bash** there to preserve nested quotes.
+### Worktrees and cache
 
-Keep project and checkout paths short. Git, build tools and some Windows APIs can hit the traditional 260-character path limit in deeply nested worktrees. You can put TeamLead's cache and its own worktrees under a short, absolute `TEAMLEAD_CACHE` path before starting T3 Code. T3 also creates worktrees of its own. Windows can keep a checkout open while a terminal is inside it. Close that terminal before removing a leftover checkout.
+TeamLead runs setup in a fresh checkout for each combined check and runs the project's pre-push hook there before pushing. Keep reusable build caches outside the checkout, for example with `CARGO_TARGET_DIR`.
 
-## Settings
+Once a change lands, TeamLead removes its worktrees, including ignored files. Treat the second reviewer's entire checkout as disposable. TeamLead keeps a builder's worktree if it finds uncommitted files, commits unreachable from any branch, tag or remote, or a submodule with local data. The final report says what stayed and why. Dropped changes and agents that never started work keep their worktrees.
 
-TeamLead works out how to install and check a project, where changes land and whether merging deploys something. It shows all of this in the plan. To change it, tell the lead or use `git config teamlead.NAME VALUE` in the project. Add `--global` for every project.
+Branches and chats remain. A worker's chat shows no diff until you write to it again. T3 can then recreate the worktree with its commits if the repository belongs to the T3 project. For changes the lead built itself, use the branch.
 
-| Name | Meaning |
-|---|---|
-| `check` | the command that must pass before review and before merging |
-| `setup` | the command that prepares a fresh checkout, such as `npm ci` |
-| `land` | `pr` opens and merges pull requests, `ask` opens them and leaves merging to you or the project's own rules, `push` pushes to the base branch, `local` merges into your local branch |
-| `base`, `remote` | the branch and the Git remote that changes land on |
-| `approve` | `plan` waits for your OK to each plan, `auto` does not |
-| `builder` | the agents that can build in this project, the default first |
-| `reviewer` | `none` turns TeamLead's review off, for projects that review pull requests some other way |
-| `parallel` | how many changes may be in progress at once (8) |
-| `slots` | how many checks may run at once on this computer (2) |
-| `minutes` | when to stop a check that hangs (45) |
+`~/.cache/teamlead` holds check results, logs and landing checkouts. TeamLead prunes these after 14 days of inactivity. Its `work/` folder holds worktrees TeamLead creates itself. When no run is active, you can clear the rest of the cache. Old boards under `.teamlead/v2` are unused.
 
-The default for `land` is `pr` on GitHub, `ask` when merging looks like it deploys, and `local` without a GitHub remote.
+On Windows, keep checkout paths short to avoid the 260-character limit in some tools. Set `TEAMLEAD_CACHE` to a short absolute path before starting T3 Code. T3 creates its own worktrees separately. Close terminals in a leftover checkout before trying to remove it.
 
-With `ask`, a pull request keeps the changes that it was opened with. Fixes for what a review of it finds are added to it. Changes that finish later go into the next one.
+### Update or remove
 
-A run lands where and how its plan said when you approved it. If `land`, `base`, `remote` or the address of that remote change later, the open run follows only after the lead shows you a new plan for it and you agree.
+Run these commands in the installer checkout. Keep `CODEX_HOME` and `CLAUDE_CONFIG_DIR` consistent. If Node moves, rerun the installer and paste the updated recovery request when prompted.
 
-Changes are combined and checked in a separate checkout. Each of these checks gets a new one, in which `setup` runs first. A pre-push hook of the project runs there as well, before anything is pushed. To keep a build cache from one check to the next, put it outside the checkout, for example with `CARGO_TARGET_DIR`.
+| Command | Effect |
+| --- | --- |
+| `node install.mjs status` | Compare installed files with this checkout and check the hooks' Node paths. |
+| `git pull`, then `node install.mjs` if the pull succeeds | Update the skill and hooks. |
+| `node install.mjs rollback` | Restore the version from before the last update. |
+| `node install.mjs remove` | Uninstall, then remove `teamlead` in T3 Code under Settings → Tools. |
 
-Workers and reviewers are told to follow the repository's own `AGENTS.md` and `CLAUDE.md`. A project can add rules for TeamLead's agents in `.teamlead/rules.md`.
+## Dashboard and external assistants
 
-## Where things are kept
+The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/tree/teamlead/v2) shows runs in T3 Code's web client.
 
-- `.teamlead/runs/` in the project holds one JSON file per run. It is never committed.
-- `.teamlead/memory/MEMORY.md` holds what the next lead needs to know. It stays out of Git unless the project already tracks it.
-- The worktrees of a change are removed when it has landed, together with the files in them that Git ignores. A worktree in which the change was built stays when it has files that were not committed, commits that are on no branch, or another repository in it, such as a submodule. The final report names it with the reason. The worktree of a second reviewer is removed with everything in it. The worktrees of a dropped change and of an agent that did not get to work stay.
-- Branches and chats stay. If you write to the agent that built a change, T3 Code makes its worktree again with its commits, unless the repository is not part of the T3 project. Until then its chat shows no diff. When the lead built the change, its worktree is not made again, and the commits are on the branch.
-- `~/.cache/teamlead` holds check results, their logs and, for each repository, the checkout in which changes are combined and checked. Results, logs and checkouts that were not used for 14 days are removed. Its `work` folder holds the worktrees that TeamLead makes itself. Everything else in the cache can be deleted when no run is active.
-
-Boards from earlier versions in `.teamlead/v2` stay on disk and are no longer used.
-
-The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/tree/teamlead/v2) shows runs inside T3 Code's web client.
+[Grok Bot or another MCP assistant](GROK-BOT.md) can start a run and relay messages to the lead in T3 Code without the dashboard. Only connect a bot you trust with the whole T3 environment. It can pass on your approval or decide on a specific plan if you explicitly delegate that decision. TeamLead records the attribution but can't verify a quote.
 
 ## Development
 
-For every pull request to `main`, [GitHub Actions](.github/workflows/core.yml) tests the proposed merge on macOS and Windows in parallel. Require both **Core (macOS)** and **Core (Windows)** to pass before merging. The Windows check waits for all 16 shards to pass. A failure leaves the other jobs running. Pushing another commit cancels the previous run for that pull request.
+Run `npm test` from the repository root for the full suite. Use Node.js 24 and Git 2.40 or later. On Windows use native Node.js, Git for Windows with its Unix tools and Windows PowerShell 5.1. The suite needs no dependency install, accounts or network access.
 
-Run `npm test` from the repository root with Node.js 24 and Git 2.40 or later for the full suite. On Windows use native Node.js, Git for Windows with its Unix tools, and Windows PowerShell 5.1. No dependency install, accounts or network access are needed.
+[GitHub Actions](.github/workflows/core.yml) checks the diff on every PR. Require both **Core (macOS)** and **Core (Windows)** to pass before merging. For ordinary documentation alone, both checks finish without running the suite. Otherwise macOS and all 16 Windows shards test the proposed merge in parallel. All 16 shards must pass for the Windows check to pass. If a job fails, the others keep running. Pushing another commit cancels the previous run for that PR.
 
-Open **Core (macOS)** or the failed **Windows shard** in Actions for the test output. To reproduce Windows shard 3, for example, run `node .github/windows-tests.mjs 3 16`. Each runner executes its cases one at a time to limit the number of Git and PowerShell processes. New `test/*.test.mjs` files run whole on one shard by default.
+For test output, open **Core (macOS)** or the failed **Windows shard** in Actions. To rerun **Windows shard 3** locally, use `node .github/windows-tests.mjs 3 16`. Each Windows runner executes one test at a time to limit the number of Git and PowerShell processes. New `test/*.test.mjs` files run whole on one shard by default.
 
-The suite uses temporary homes, real Git repositories and stand-ins for T3 and GitHub. It tests installation, updates, rollback, removal, hooks and the command line from planning through review and landing. Manually verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live pull request.
+Tests use temporary homes, real Git repositories and stand-ins for T3 and GitHub. They cover installation, updates, rollback, removal, hooks and runs from planning through landing. Verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live PR separately.
 
-The command line is in `teamlead-v2/`. `tl.mjs` lists the commands, `lead.mjs`, `worker.mjs` and `land.mjs` carry them out, and `text.mjs` holds everything agents are told.
+Start with [tl.mjs](teamlead-v2/tl.mjs) for the commands. [lead.mjs](teamlead-v2/lead.mjs), [worker.mjs](teamlead-v2/worker.mjs) and [land.mjs](teamlead-v2/land.mjs) implement the run. [text.mjs](teamlead-v2/text.mjs) and [SKILL.md](teamlead-v2/SKILL.md) contain the agent instructions.
+
+## License
+
+TeamLead Core is an independent, unofficial project under the [MIT License](LICENSE). It isn't affiliated with, endorsed by or maintained by T3 Tools, Inc.

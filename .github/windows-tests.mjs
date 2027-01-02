@@ -9,6 +9,7 @@ assert(Number.isSafeInteger(shard) && Number.isSafeInteger(total) && shard >= 1 
 // Only files using test/suite.mjs can split their cases. New files run whole on one runner.
 const split = new Set([
   "config",
+  "docs",
   "flow",
   "grok",
   "install",

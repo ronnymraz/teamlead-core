@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentName, parseAgent, savedSettings, SETTINGS, settings } from "./config.mjs";
+import { plannedDocs } from "./docs.mjs";
 import { vacate } from "./folders.mjs";
 import { cleanEnv, contains, exclude, git, MOVE_RUN, tryGit } from "./git.mjs";
 import { landingFolder, stopJobs } from "./jobs.mjs";
@@ -244,7 +245,7 @@ export async function plan(input) {
     keepNotesPrivate(root);
   }
   const run = loadRun(root, id);
-  for (const repo of new Set(parsed.changes.map((change) => change.repo)))
+  for (const repo of new Set(parsed.changes.filter((change) => !plannedDocs(change)).map((change) => change.repo)))
     checkInBackground(root, id, repo, String(run.approvals.length));
   const hints = [
     ...new Set([...configs.values()].flatMap((config) => config.hints)),
@@ -901,7 +902,7 @@ export function report(id) {
     const before = change.state !== "landed" && change.earlier ? ` An earlier version landed: ${change.earlier}.` : "";
     const first = reached(change, "started");
     const last = reached(change, "landed");
-    const reviewers = change.reviewers.filter((entry) => entry.verdict).map((entry) => entry.agent.model);
+    const reviewers = text.reviewedBy(change).map((entry) => entry.agent.model);
     const review = reviewers.length ? `, reviewed by ${reviewers.join(" and ")}` : "";
     const who = change.head ? ` Built by ${change.builder.model}${review}.` : "";
     return `- ${change.title}: ${change.label.toLowerCase()}${change.pr ? ` ${change.pr}` : ""}${why}.${before}${who} Build ${Math.round(spent.build)} min, review ${Math.round(spent.review)}, judge ${Math.round(spent.judge)}, fixes ${Math.round(spent.fix)}${fixed ? ` (${fixed} fixed)` : ""}${first && last ? `, start to landed ${minutes(first, last)} min` : ""}.`;

@@ -23,7 +23,7 @@ const HELP = `Lead
   tl config [NAME VALUE]      settings of this project   [--global]
 Worker
   tl start RUN/ID             the brief, and where the change stands
-  tl finish RUN/ID            run the checks and get the next step   [--new-reviewer]
+  tl finish RUN/ID            submit the change and get the next step   [--new-reviewer]
   tl ask RUN/ID "question"    hand a question to the lead
 Reviewer and judge
   tl review RUN/ID [risk]     what to review

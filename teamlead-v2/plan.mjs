@@ -117,16 +117,12 @@ const RISKY_PATH = new RegExp(
   `(^|[/_.-])(${AUTH}|login|oauth|password|credentials?|secrets?|crypto|permissions?|billing|payments?|stripe|refunds?|invoices?|migrations?)([/_.-]|$)|\\.sql$`,
   "i",
 );
+/** Check the original spelling too. Splitting useAuth helps, but splitting CMakeLists can hide a match. */
+export const matchesPath = (pattern, path) =>
+  pattern.test(path) || pattern.test(path.replace(/([a-z])([A-Z])/g, "$1-$2"));
+
 /** Files whose names say that they guard access, money or stored data. useAuth.ts counts like use-auth.ts. */
-export const riskyPaths = (files) =>
-  files.filter((file) =>
-    RISKY_PATH.test(
-      file
-        .split(sep)
-        .join("/")
-        .replace(/([a-z])([A-Z])/g, "$1-$2"),
-    ),
-  );
+export const riskyPaths = (files) => files.filter((file) => matchesPath(RISKY_PATH, file.split(sep).join("/")));
 
 /**
  * Whether the files that a change touches call for a second reviewer. A plan that says normal has decided about the

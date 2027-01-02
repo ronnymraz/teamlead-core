@@ -2,7 +2,6 @@ name: TeamLead Core
 
 on:
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -12,8 +11,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Check the PR diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs: ${{ steps.docs.outcome == 'success' && steps.docs.outputs.only == 'true' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check for documentation only
+        id: docs
+        continue-on-error: true
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node .github/docs-only.mjs
+
   macos:
     name: Core (macOS)
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -24,12 +48,15 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm test
+      - if: needs.changes.result != 'success' || needs.changes.outputs.docs != 'true'
+        run: npm test
         env:
           NODE_OPTIONS: --test-reporter=tap
 
   windows:
     name: Windows shard ${{ matrix.shard }}
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs != 'true') }}
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
@@ -52,10 +79,13 @@ jobs:
 
   windows-result:
     name: Core (Windows)
-    needs: windows
+    needs: [changes, windows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require all Windows shards to pass
-        run: test "${{ needs.windows.result }}" = success
+      - name: Require all Windows shards unless the PR only changes documentation
+        env:
+          DOCS: ${{ needs.changes.result == 'success' && needs.changes.outputs.docs == 'true' }}
+          RESULT: ${{ needs.windows.result }}
+        run: test "$RESULT" = success || { test "$DOCS" = true && test "$RESULT" = skipped; }
