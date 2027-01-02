@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "./suite.mjs";
 import { fileURLToPath } from "node:url";
-import { begin, calls, change, commit, direct, jobs, pass, world } from "./world.mjs";
+import { begin, calls, change, commit, direct, hurried, jobs, pass, world } from "./world.mjs";
 
 const prose = change("guide", { files: ["README.md", "GROK-BOT.md", "CONTRIBUTING", "docs/first steps.txt"] });
 const checks = (w) => jobs(w).filter((job) => job.kind === "check");
@@ -48,7 +48,11 @@ describe("documentation changes", { concurrency: 4 }, () => {
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
     assert.deepEqual(checks(w), []);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    w.github((state) => (state.during = { "pr create": "sleep 2", "pr merge": "sleep 2" }));
+    const out = await hurried(w.lead).goToResult({ fails: "hook" });
+    assert.match(out, /FINISHED/);
+    assert.deepEqual(calls(out), [{ tool: "link_pull_request", input: { url: "https://github.com/acme/app/pull/1" } }]);
+    assert.equal(jobs(w).find((job) => job.kind === "hook").number, 2);
     assert.equal(checks(w).length, 1);
     assert.match(w.github().pulls[0].body, /touch built.*passed on/);
   });
@@ -59,7 +63,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     const { guide } = (await begin(w, [prose])).workers;
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /Running the pre-push hook .* failed:\nrelease frozen/);
+    assert.match(await w.lead.goToResult({ fails: "hook" }), /Running the pre-push hook .* failed:\nrelease frozen/);
     assert.equal(checks(w).length, 1);
     assert.equal(jobs(w).find((entry) => entry.kind === "hook").number, 2);
     assert.equal(w.change("guide").state, "passed");
@@ -76,11 +80,11 @@ describe("documentation changes", { concurrency: 4 }, () => {
     assert.match(await help.tl("finish"), /is done/);
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    assert.match(await w.lead.goToResult(), /Ready for the owner/);
     const first = w.run().landings[0].commit;
     assert.doesNotMatch(w.git("log", "-1", "--format=%B", first), /Reviewed-By:/);
     w.pushAsSomeoneElse({ "elsewhere.js": "unrelated\n" });
-    assert.match(await w.lead.tl("go"), /Ready for the owner/);
+    assert.match(await w.lead.goToResult(), /Ready for the owner/);
     assert.notEqual(w.run().landings[0].commit, first);
     assert.equal(jobs(w).filter((entry) => entry.kind === "hook" && entry.status === "passed").length, 2);
     const [pull] = w.github().pulls;
@@ -98,12 +102,12 @@ describe("documentation changes", { concurrency: 4 }, () => {
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
     w.github((state) => (state.status = "BLOCKED"));
-    assert.match(await w.lead.tl("go"), /requires an approving review/);
+    assert.match(await w.lead.goToResult(), /requires an approving review/);
     assert.deepEqual(checks(w), []);
     w.commitAsOwner({ "new.js": "code\n" });
     w.git("push", "-q", "origin", "HEAD:refs/heads/other");
     w.github((state) => Object.assign(state, { status: "CLEAN", beforeMerge: w.git("rev-parse", "HEAD") }));
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(checks(w).length, 1);
   });
 
@@ -128,7 +132,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     await pass(other, { "docs/help.md": "Hello\n", "app.js": "code\n" });
     assert.ok(w.change("other").checked);
     assert.equal(checks(w).length, 1);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(checks(w).length, 2);
     const [pull] = w.github().pulls;
     assert.match(pull.body, /Change other.*reviewed by/);
@@ -144,7 +148,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     w.gitIn(guide.cwd, "rm", "app.js");
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
-    assert.doesNotMatch(await w.lead.tl("go"), /reviewed by/);
+    assert.doesNotMatch(await w.lead.goToResult(), /reviewed by/);
     assert.doesNotMatch(w.github().pulls[0].body, /reviewed by|passed on/);
     assert.equal(checks(w).length, 1);
   });

@@ -37,10 +37,10 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(proposal, /\| a \| Change a \|.*gpt-6\.3-astra high \| claude-opus-5-6 high \| now \|/);
     assert.equal(calls(out, "delegate_task").length, 2);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /LANDED {2}a/);
+    assert.match(await w.lead.goToResult(), /LANDED {2}a/);
     assert.equal(w.landed("a.txt"), "a");
     await pass(workers.b, { "b.txt": "b\n" });
-    const last = await w.lead.tl("go");
+    const last = await w.lead.goToResult();
     assert.match(last, /FINISHED/);
     assert.match(last, /2 of 2 changes landed/);
     assert.equal(w.landed("b.txt"), "b");
@@ -77,7 +77,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(reviewer.brief, /F1 {2}Wrong text/);
     await submit(reviewer, approval());
     assert.match(await worker.tl("finish"), /is done/);
-    const last = await w.lead.tl("go");
+    const last = await w.lead.goToResult();
     assert.equal(w.landed("a.txt"), "good");
     assert.match(last, /Left for later by the judge\n- a F2: Odd name/);
   });
@@ -135,7 +135,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     fs.writeFileSync(`${w.dir}/ok`, "");
     await submit((await hand(worker))[0], approval());
     await worker.tl("finish");
-    assert.match(await w.lead.tl("go"), /failed once and then passed on the same code\n- while checking a/);
+    assert.match(await w.lead.goToResult(), /failed once and then passed on the same code\n- while checking a/);
   });
 
   test("nobody can take over, review or judge a change they should not", async (t) => {
@@ -242,7 +242,8 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const out = await w.lead.tl("go");
     assert.match(out, /a: After 2 rounds of fixes this is open: F1 \(Wrong text\)\. The approach may be wrong/);
     assert.match(out, /waive a/);
-    const last = await w.lead.tl(["waive", "a", "ship it"]);
+    const waived = await w.lead.tl(["waive", "a", "ship it"]);
+    const last = await w.lead.goToResult({ out: waived });
     assert.match(last, /FINISHED[\s\S]*Shipped with the owner's OK\n- a F1: Wrong text .*ship it/);
   });
 
@@ -256,7 +257,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.send(message);
     assert.match(worker.brief, /DIRECTION FROM THE LEAD \(newest last\)\n- Green\./);
     await pass(worker, { "a.txt": "green\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("an answer that needs no new commit lets the reviewed version through", async (t) => {
@@ -345,7 +346,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(proposal, /\| on the pull request \|/);
     commit(workers.a, { "a.txt": "a\n" });
     assert.match(await workers.a.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("workers and reviewers are told which rules the project has", async (t) => {
@@ -402,7 +403,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "a\n" });
     await pass(workers.b, { "b.txt": "b\n" });
     assert.match(
-      await w.lead.tl("go"),
+      await w.lead.goToResult(),
       /2 of 2 changes landed[\s\S]*Change b: .* Built by claude-opus-5-6, reviewed by gpt-6\.3-astra\./,
     );
   });
@@ -420,7 +421,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const last = await w.lead.tl(args.replace("start", "finish"));
     assert.match(last, /a is done\. Now run node .* go$/);
     assert.doesNotMatch(last, /end your turn/, "nothing would wake the lead again");
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("a.txt"), "a");
     assert.equal(fs.existsSync(w.lead.dir), false, "its checkout is removed");
   });
@@ -601,7 +602,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await submit(general, approval());
     await submit(risk, approval());
     assert.match(await worker.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(fs.existsSync(folder(risk)), false);
   });
 
@@ -689,13 +690,13 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const w = world(t);
     const { a: worker, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(worker, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goToResult();
     assert.equal(w.change("a").state, "landed");
     worker.wake();
     await worker.try(["ask", worker.first[1], "Should c.txt exist as well?"]);
     assert.equal(w.change("a").state, "landed");
     await pass(b, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("a reviewer learns what the judge already decided", async (t) => {
@@ -731,7 +732,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(judge.brief, /F1 {2}Wrong text[\s\S]*still open after the last fix: bad when the clock shows 13/);
     await submit(judge, { rulings: [{ id: "F1", decision: "defer", reason: "no clock shows that" }] });
     assert.match(await worker.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /Left for later by the judge\n- a F1: Wrong text .*no clock shows that/);
+    assert.match(await w.lead.goToResult(), /Left for later by the judge\n- a F1: Wrong text .*no clock shows that/);
   });
 
   test("a fix made on a side branch is shown to the reviewer, and other people's commits are not", async (t) => {
@@ -938,7 +939,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await next.tl(finish);
     const work = join(w.env.TEAMLEAD_CACHE, "work");
     w.gitIn(repo, "worktree", "add", "-q", join(work, "0101-another-run_a"));
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     await until("the folders of its agents are deleted", () => !fs.readdirSync(join(w.dir, "t3")).length);
     await until("and only those", () => fs.readdirSync(work).join() === "0101-another-run_a");
   });
@@ -957,7 +958,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     for (const reviewer of [general, risk]) await submit(reviewer, approval());
     await a.tl("finish");
     await pass(b, { "b.txt": "b\n" });
-    await w.lead.tl("go");
+    await w.lead.goToResult();
     const folders = (agent) => [agent.cwd, join(agent.cwd, "../site")];
     for (const dir of [...folders(c), w.root, site]) assert.ok(fs.existsSync(dir), `${dir} is gone`);
     for (const repo of [w.root, site]) {
@@ -975,7 +976,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.tl("go");
     assert.ok(fs.existsSync(a.cwd), "nobody removes the folder in which an agent works again");
     await pass(c, { "c.txt": "c\n" });
-    const end = await w.lead.tl("go");
+    const end = await w.lead.goToResult();
     assert.match(end, /FINISHED/);
     assert.doesNotMatch(end, /not removed/);
   });
@@ -1000,10 +1001,10 @@ describe("the way of one change", { concurrency: 6 }, () => {
     }
     w.gitIn(f.cwd, "switch", "-q", f.branch);
     w.gitIn(f.cwd, "commit", "-q", "--allow-empty", "-m", "On the branch of T3");
-    await w.lead.tl("go");
+    await w.lead.goToResult();
     w.git("worktree", "lock", a.cwd);
     await pass(a, { "a.txt": "x\n" });
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goToResult();
     assert.match(out, /FINISHED[^]*Worktrees that were not removed/);
     for (const [name, why] of Object.entries({
       a: "it is locked\n",
@@ -1043,7 +1044,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     w.write({ "notes.txt": "not committed\n" }, join(c.cwd, "data/repository"));
     w.gitIn(join(c.cwd, "data/repository"), "worktree", "add", "-qb", "test", "../test");
     for (const name of names) await pass(workers[name], { [`${name}.txt`]: "x\n" });
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goToResult();
     assert.match(out, /FINISHED/);
     for (const [name, { cwd }, place] of [
       ["a", a, "inner"],
@@ -1077,7 +1078,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     w.gitIn(d.cwd, "init", "-q", "web"); // Git adds only its commit to the change.
     w.gitIn(join(d.cwd, "web"), "commit", "-q", "--allow-empty", "-m", "Start");
     for (const name of names) await pass(workers[name], { [`${name}.txt`]: "x\n" });
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goToResult();
     assert.match(out, /FINISHED/);
     for (const [name, { cwd }] of Object.entries({ a, b, c, d })) {
       assert.ok(out.includes(`\n- ${name}: ${cwd}, because it has another repository in it, such as a submodule`), out);
@@ -1113,7 +1114,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.tl(`finish ${w.run().id}/a`);
     const work = join(w.env.TEAMLEAD_CACHE, "work");
     assert.deepEqual(fs.readdirSync(work).sort(), [`${w.run().id}_a`, `${w.run().id}_a.risk`]);
-    const out = await w.agent("lead-thread", w.change("a").dir).tl("go"); // From the folder that it removes.
+    const out = await w.agent("lead-thread", w.change("a").dir).goToResult(); // From the folder that it removes.
     assert.match(out, /FINISHED/);
     assert.doesNotMatch(out, /not removed/);
     await until("the checkouts of TeamLead are deleted", () => !fs.readdirSync(work).length);
@@ -1131,7 +1132,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.agent(second.thread, w.root).tl("plan", { goal: "Something else", changes: [change("x")] });
     const { a, b } = await launchAll(reviewer, await reviewer.tl(["-C", w.root, "take", id]));
     for (const [name, worker] of Object.entries({ a, b })) await pass(worker, { [`${name}.txt`]: "x\n" });
-    const out = await reviewer.tl("go");
+    const out = await reviewer.goToResult();
     assert.match(out, /FINISHED/);
     for (const [name, { cwd }] of Object.entries({ a: first, b: second }))
       assert.ok(out.includes(`\n- ${name}: ${cwd}, because a chat in it leads a run\n`), out);
@@ -1150,7 +1151,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const reviewers = await hand(next);
     for (const reviewer of reviewers) await submit(reviewer, approval());
     await next.tl("finish");
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     for (const agent of [first, next, reviewers[1]]) {
       assert.equal(fs.existsSync(agent.cwd), false);
       agent.wake();
@@ -1179,7 +1180,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     }
     for (const { id } of plan)
       assert.equal(w.change(id).dir, join(w.env.TEAMLEAD_CACHE, "work", `${w.run().id}_${id}`));
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(fs.existsSync(own), false);
     for (const tree of others) {
       assert.equal(w.gitIn(tree, "branch", "--show-current"), basename(tree));
@@ -1200,7 +1201,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(out, /approve/);
     const { a } = await launchAll(w.lead, await w.lead.tl(["approve", "yes"]));
     for (const [name, worker] of Object.entries({ a, b })) await pass(worker, { [`${name}.txt`]: "x\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     for (const path of [dir, first.cwd, c.cwd]) assert.ok(fs.existsSync(join(path, ".git")), path);
     for (const { cwd } of [a, b]) assert.equal(fs.existsSync(cwd), false);
   });
@@ -1209,7 +1210,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     const w = world(t);
     const { a, b } = (await begin(w, [change("a"), change("b")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goToResult();
     a.wake();
     const run = w.run();
     delete run.changes[0].stays;
@@ -1217,7 +1218,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await w.lead.tl("go");
     assert.equal(fs.existsSync(a.cwd), false);
     await pass(b, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("a command in a worktree that was removed says so", async (t) => {
@@ -1231,7 +1232,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     await once(session.stdout, "data");
     let said = "";
     for (const stream of [session.stdout, session.stderr]) stream.on("data", (part) => (said += part));
-    await w.lead.tl("go");
+    await w.lead.goToResult();
     session.stdin.end("go\n");
     await once(session, "close");
     if (WINDOWS) {
@@ -1259,7 +1260,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
       await once(other.stdout, "data");
       other.stdin.end("go\n");
       await once(other, "close");
-      const out = await w.lead.tl("go");
+      const out = await w.lead.goToResult();
       assert.match(out, /FINISHED/);
       assert.ok(out.includes(w.change("a").stays[0]), out);
       assert.equal(fs.readFileSync(join(a.cwd, "notes"), "utf8"), "keep");
@@ -1325,7 +1326,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     // T3 wakes the worker because its reviewer has ended, before the message reaches it.
     assert.match(await worker.tl("finish"), /FIX {2}Direction from the lead: Also write b\.txt\./);
     await pass(worker, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("b.txt"), "b");
   });
 
@@ -1355,7 +1356,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(await worker.tl("finish"), /FIX {2}Direction from the lead: Also write b\.txt\./);
     assert.equal(w.gitIn(worker.dir, "status", "--porcelain"), "", "nothing of the reviewer is left");
     await pass(worker, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("b.txt"), "b");
   });
 
@@ -1404,7 +1405,7 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.equal(w.gitIn(worker.dir, "rev-parse", "HEAD"), second, "it looks at what was submitted");
     await submit(next, approval());
     assert.match(await worker.tl("finish"), /is done/);
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.landed("b.txt"), "b");
   });
 
@@ -1450,6 +1451,6 @@ describe("the way of one change", { concurrency: 6 }, () => {
       }
       assert.equal(w.change("a").findings[0].status, "dismissed");
       assert.match(await worker.tl("finish"), /is done/);
-      assert.match(await w.lead.tl("go"), /FINISHED/);
+      assert.match(await w.lead.goToResult(), /FINISHED/);
     });
 });

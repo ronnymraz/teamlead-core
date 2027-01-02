@@ -4,8 +4,9 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, parse, relative, resolve } from "node:path";
+import { delimiter, dirname, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { said, tail } from "../teamlead-v2/jobs.mjs";
 import { execAsync, execFileSync, replace, shell, spawn, spawnSync, WINDOWS } from "./tools.mjs";
 
 export const TL = fileURLToPath(new URL("../teamlead-v2/tl.mjs", import.meta.url));
@@ -213,6 +214,7 @@ export class World extends Sandbox {
     super.setUp();
     this.root = join(this.dir, "app");
     this.requests = new Map();
+    this.expectedFailures = new Set();
     this.tracked = [];
     this.prefix = "t3"; // People can set another one for the branches that T3 makes.
     fs.mkdirSync(this.root);
@@ -377,6 +379,53 @@ export class Agent {
     const result = await this.try(args, input);
     assert.ok(result.ok, `tl ${args} failed:\n${result.out}`);
     return result.out;
+  }
+  /** For tests that need the landing result. Use tl("go") to observe a single invocation. */
+  async goToResult({ out, fails, limit = 12, workers, sendTo, waitingForOK } = {}) {
+    let sent = false;
+    out ??= await this.tl("go");
+    const earlier = [];
+    for (let step = 0; ; step++) {
+      const pending = landingWait(out, waitingForOK);
+      const requested = calls(out);
+      if (pending) {
+        assert.ok(step < limit && landingWork(this.world, pending), out);
+        assert.doesNotMatch(out, /^You build /m);
+        if (/MAKE THESE CALLS|After the calls above, run/.test(out)) assert.ok(requested.length, out);
+      }
+      for (const call of requested) {
+        if (workers && call.tool === "delegate_task") continue; // Delivered by launchAll below.
+        if (sendTo && call.tool === "t3_thread_send") {
+          assert.ok(!sent, out);
+          assert.equal(call.input.threadId, sendTo.thread, out);
+          await this.send(call);
+          sent = true;
+        } else if (pending) {
+          // Linking has no side effect in the sandbox. Verify each link before following the instruction.
+          assert.equal(call.tool, "link_pull_request", out);
+          assert.ok(
+            this.world.github().pulls.some((pull) => pull.url === call.input.url),
+            out,
+          );
+        }
+      }
+      if (workers) Object.assign(workers, await launchAll(this, out));
+      if (!pending) {
+        if (sendTo) assert.ok(sent, out);
+        return [...earlier, out].join("\n\n");
+      }
+      // Keep the calls and outcomes that the next go does not repeat.
+      earlier.push(
+        ...(out.match(/^(?:LANDED  |Closed |link_pull_request |t3_thread_send |delegate_task ).+$/gm) ?? []),
+      );
+      out = await afterLandingJob(this, fails);
+    }
+  }
+  /** Start the requested workers even if go asks for them before landing ends. */
+  async goAndLaunch({ waitingForOK } = {}) {
+    const workers = {};
+    await this.goToResult({ workers, waitingForOK });
+    return workers;
   }
   exec(command, args, cwd = this.cwd) {
     return execFileSync(command === "sh" ? shell() : command, args, { cwd, env: this.shell, encoding: "utf8" });
@@ -584,34 +633,65 @@ export const checking = (w, dir) =>
   );
 
 /** The work that go explicitly asks the lead to follow, including when it hands back calls first. */
-export function landingWait(out) {
+export function landingWait(out, waitingForOK) {
   const pending = out.match(/\n(.+?)\.(?: Run| After the calls above, run) node .* go again to continue\.$/);
+  if (waitingForOK) {
+    // Only this change waits for approval. A second question or a different decision must stop the test.
+    const questions = out
+      .split("\n\n")
+      .filter((part) => part.startsWith("NEEDS YOU"))
+      .join("\n");
+    const highRisk = questions.match(
+      /^NEEDS YOU\n- (\S+) \(.+\) needs the owner's OK: high risk that was not in the approved plan\..+$/,
+    );
+    assert.equal(highRisk?.[1], waitingForOK, out);
+  } else if (pending) assert.doesNotMatch(out, /NEEDS YOU/);
   if (!pending) return null;
-  assert.doesNotMatch(out, /NEEDS YOU/);
   return pending[1].replace(/ \((?:starting|waiting for its turn, .*|running since .*)\)$/, "");
 }
 
 /** Names reported by go, in order, without the optional pull request URLs. */
 export const landedIds = (out) => out.match(/^LANDED  (.+?)(?: \(.*\))?$/m)?.[1].split(", ") ?? [];
 
-/** Resume after a job that must succeed. A reset can leave an earlier, already handled push failure. */
-export async function afterLandingJob(w) {
-  await until("the landing job ends", () => jobs(w).every((job) => job.status !== "running"));
-  for (const job of jobs(w)) if (!job.reported) assert.notEqual(job.status, "failed", job.log);
-  return w.lead.tl("go");
+// A reviewer can still be preparing its checkout until landing itself ends it.
+const landingJobs = (w) =>
+  jobs(w).filter((job) => job.kind === "send" || dirname(job.dir) === join(w.env.TEAMLEAD_CACHE, "landing"));
+
+/** Keep the first check of main out of tests that must observe one go at a specific stage. */
+export const basePassed = (w) =>
+  until("the original base passes", () =>
+    landingJobs(w).some((job) => job.kind === "check" && job.status === "passed"),
+  );
+
+/** A test expecting a failure still needs go to diagnose it. Never retry an unexpected failure away. */
+export async function waitForLandingJobs(w, fails) {
+  await until("the landing job ends", () => landingJobs(w).every((job) => job.status !== "running"));
+  for (const job of landingJobs(w)) {
+    if (job.reported || job.status !== "failed" || w.expectedFailures.has(job.log)) continue;
+    const expected = fails instanceof RegExp ? job.kind === "send" && fails.test(said(job)) : job.kind === fails;
+    assert.ok(expected && !job.late && job.exit === 1, `${job.log}\n${tail(job.log)}`);
+    // A cached failure can still be on disk when the worker submits its fix. Each attempt has a new log.
+    w.expectedFailures.add(job.log);
+  }
 }
 
-/** Follow go only when it asks us to wait for the expected job. */
-export async function continueLanding(w, expected, out, limit = 1) {
-  for (let step = 0; step < limit; step++) {
-    const pending = landingWait(out);
-    if (!pending) break;
-    assert.equal(pending, expected, out);
-    assert.doesNotMatch(out, /MAKE THESE CALLS/);
-    out = await afterLandingJob(w);
-  }
-  return out;
+/** Only go can be repeated, even if another command first asked us to wait. */
+export async function afterLandingJob(lead, fails) {
+  await waitForLandingJobs(lead.world, fails);
+  return lead.tl("go");
 }
+
+/** A slow runner can yield at any stage of landing. Hooks and publication jobs name their exact target. */
+const landingWork = (w, pending) =>
+  /^Checking \S+(, \S+)* together with the current \S+$/.test(pending) ||
+  /^Checking \S+ (again|after the landing, because it also received other changes)$/.test(pending) ||
+  /^Preparing the checkout for the pre-push hook of .+$/.test(pending) ||
+  /^\S+(, \S+)* did not pass the checks together\. Finding out which change causes it$/.test(pending) ||
+  /^Finding out whether a change repairs \S+$/.test(pending) ||
+  jobs(w).some(
+    ({ kind, what }) =>
+      (kind === "hook" && pending === `${what} is at work`) || (kind === "send" && pending === `${what} is under way`),
+  );
 
 /** Waits for something that happens in the background. On a busy computer that can take a while. */
 export async function until(what, check) {

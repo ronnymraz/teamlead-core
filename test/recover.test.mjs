@@ -82,7 +82,7 @@ describe("finding a role again", { concurrency: 6 }, () => {
     assert.deepEqual(hook(w, "codex", { ...event, agent_id: "sub" }), {}, "a provider's own subagent has no role");
     assert.deepEqual(hook(w, "codex", { hook_event_name: "SessionStart", cwd: w.home }), {});
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goToResult();
     assert.deepEqual(hook(w, "codex", event), {}, "a finished run is quiet");
   });
 
@@ -231,7 +231,7 @@ describe("finding a role again", { concurrency: 6 }, () => {
     const list = join(w.root, ".teamlead/runs/index.json");
     const before = fs.readFileSync(list);
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     fs.writeFileSync(list, before); // The command was killed between its two writes.
     assert.match(await role(w, "lead-thread"), /No TeamLead role/);
     await w.lead.refuses("go", /There is no open run here\. Your last one, \S+, is finished\. What it did: .* report /);

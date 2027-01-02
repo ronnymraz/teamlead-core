@@ -63,7 +63,7 @@ test("a worktree that cannot move keeps all its files and Git registration", asy
     await once(holder, "message");
   } else fs.chmodSync(dirname(a.dir), 0o555);
   try {
-    assert.match(await w.lead.tl("go"), /Worktrees that were not removed/);
+    assert.match(await w.lead.goToResult(), /Worktrees that were not removed/);
     assert.equal(fs.readFileSync(join(a.dir, "a.txt"), "utf8"), "a\n");
     assert.equal(w.gitIn(a.dir, "rev-parse", "HEAD"), w.change("a").head);
   } finally {
@@ -94,7 +94,7 @@ test("setup, check, pre-push and push use Git's shell and utilities with only Gi
   }
   const { a } = (await begin(w, [change("a")])).workers;
   await pass(a, { "a.txt": "a\n" });
-  assert.match(await w.lead.tl("go"), /FINISHED/);
+  assert.match(await w.lead.goToResult(), /FINISHED/);
   assert.ok(fs.existsSync(join(w.dir, "hook")));
   assert.equal(w.gitIn(bare, "show", "main:a.txt"), "a");
 });
@@ -173,7 +173,7 @@ fs.chmodSync('modules', 0o500);\n`,
   const { a } = (await begin(w, [change("a")])).workers;
   await pass(a, { "a.txt": "a\n" });
   assert.equal(w.gitIn(a.dir, "ls-files", "deps"), "");
-  assert.match(await w.lead.tl("go"), /FINISHED/);
+  assert.match(await w.lead.goToResult(), /FINISHED/);
   assert.equal(fs.existsSync(a.dir), false);
   await until(
     "old checkouts are gone",
