@@ -1,8 +1,8 @@
 // Git and GitHub commands. Merges are computed without a checkout, so nobody's working folder is involved.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { dirname, join } from "node:path";
-import { fail, tlConfig } from "./store.mjs";
+import { dirname, join, normalize } from "node:path";
+import { fail, nativePath, tlConfig } from "./store.mjs";
 
 /** The caller's environment without variables that would point Git at another repository. */
 export function cleanEnv(extra = {}) {
@@ -41,6 +41,23 @@ export const treeOf = (dir, commit) => git(dir, "rev-parse", `${commit}^{tree}`)
 export const contains = (dir, commit, ancestor) =>
   tryGit(dir, "merge-base", "--is-ancestor", ancestor, commit).code === 0;
 export const short = (sha) => sha?.slice(0, 8);
+
+/** Git prints absolute paths with forward slashes. NUL delimiters keep spaces and newlines in their names. */
+export function worktrees(repo) {
+  // A concurrent worktree add can expose an empty commondir just before Git writes it.
+  // Retry this read once, never trusting a partial listing.
+  const args = ["worktree", "list", "--porcelain", "-z"];
+  const listing = tryGit(repo, ...args);
+  return (listing.code ? git(repo, ...args) : listing.out)
+    .split("\0\0")
+    .filter(Boolean)
+    .map((entry) => {
+      const [path, ...fields] = entry.split("\0");
+      const dir = normalize(nativePath(path.slice("worktree ".length)));
+      const branch = fields.find((field) => field.startsWith("branch "))?.slice("branch ".length);
+      return { dir, branch };
+    });
+}
 
 /** Uncommitted files, including untracked ones that are not ignored. */
 export const dirty = (dir) =>

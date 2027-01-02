@@ -15,6 +15,7 @@ import {
   short,
   tryGit,
   tryRun,
+  worktrees,
 } from "./git.mjs";
 import {
   checkTree,
@@ -663,11 +664,7 @@ async function moveLocal(at, batch) {
   const ref = `refs/heads/${base}`;
   if (!(await note(at, { status: "sent" }, batch))) return "again";
   if (git(repo, "rev-parse", ref) !== before) return "again"; // What the owner did in the meantime stays.
-  const dir = git(repo, "worktree", "list", "--porcelain")
-    .split("\n\n")
-    .map((entry) => entry.split("\n"))
-    .find((lines) => lines.includes(`branch ${ref}`))?.[0]
-    .slice("worktree ".length);
+  const dir = worktrees(repo).find(({ branch }) => branch === ref)?.dir;
   // Nothing of the owner's own settings may hide or repeat anything here. A fetch also refuses while a rebase is under
   // way that will set the branch at its end.
   const result = dir

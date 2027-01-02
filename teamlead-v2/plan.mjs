@@ -1,7 +1,8 @@
 // Turns the lead's JSON into changes and picks who builds, reviews and judges each one.
 import fs from "node:fs";
+import { sep } from "node:path";
 import { family, host, parseAgent } from "./config.mjs";
-import { fail, mainCheckout, now, tl } from "./store.mjs";
+import { fail, mainCheckout, nativePath, now, samePath, tl, within } from "./store.mjs";
 
 const FIELDS = ["id", "title", "do", "accept", "files", "after", "risk", "build", "repo"];
 const strings = (value) => Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim());
@@ -45,11 +46,12 @@ export function parsePlan(text, run, root) {
     for (const id of change.after ?? [])
       if (!known.has(id) || id === change.id) say(`after names "${id}", which is not another change in this run.`);
     if (change.risk !== undefined && !["high", "normal"].includes(change.risk)) say("risk must be high or normal.");
-    if (
-      change.repo !== undefined &&
-      !(fs.existsSync(change.repo) && mainCheckout(change.repo) === fs.realpathSync(change.repo))
-    )
-      say(`repo ${change.repo} is not the main checkout of a Git repository.`);
+    if (change.repo !== undefined) {
+      const repo = typeof change.repo === "string" && mainCheckout(change.repo);
+      if (!repo || !samePath(repo, fs.realpathSync.native(nativePath(change.repo))))
+        say(`repo ${change.repo} is not the main checkout of a Git repository.`);
+      else change.repo = repo;
+    }
   }
   if (problems.length) fail(problems.join("\n"));
   const changes = input.changes.map((change) => ({
@@ -61,7 +63,7 @@ export function parsePlan(text, run, root) {
     after: [...new Set(change.after ?? [])],
     risk: change.risk ?? (RISKY_TEXT.test([change.title, ...(change.files ?? [])].join(" ")) ? "high" : null),
     build: change.build ?? null,
-    repo: change.repo ? fs.realpathSync(change.repo) : root,
+    repo: change.repo ?? root,
     state: "planned",
     attempt: 1,
     round: 0,
@@ -97,14 +99,14 @@ export function overlaps(changes) {
   for (const [index, a] of changes.entries())
     for (const b of changes.slice(index + 1)) {
       const shared =
-        a.repo === b.repo &&
+        samePath(a.repo, b.repo) &&
         a.files.filter((file) => b.files.some((other) => inside(file, other) || inside(other, file)));
       if (shared?.length && !before(a, b) && !before(b, a))
         found.push(`${a.id} and ${b.id} both list ${shared.join(", ")}`);
     }
   return found;
 }
-const inside = (path, folder) => path === folder || path.startsWith(folder.replace(/\/*$/, "/"));
+const inside = (path, folder) => within(folder, path);
 
 const AUTH = "auth(?:n|z|entic\\w*|ori[sz]\\w*)?";
 const RISKY_TEXT = new RegExp(
@@ -116,7 +118,15 @@ const RISKY_PATH = new RegExp(
   "i",
 );
 /** Files whose names say that they guard access, money or stored data. useAuth.ts counts like use-auth.ts. */
-export const riskyPaths = (files) => files.filter((file) => RISKY_PATH.test(file.replace(/([a-z])([A-Z])/g, "$1-$2")));
+export const riskyPaths = (files) =>
+  files.filter((file) =>
+    RISKY_PATH.test(
+      file
+        .split(sep)
+        .join("/")
+        .replace(/([a-z])([A-Z])/g, "$1-$2"),
+    ),
+  );
 
 /**
  * Whether the files that a change touches call for a second reviewer. A plan that says normal has decided about the
