@@ -156,10 +156,12 @@ async function landAll(given) {
       continue;
     }
 
-    at.docs =
+    at.skipChecks =
+      config.check &&
       docsBatch(run, repo, batch.members, base, batch.final) &&
-      (batch.commit === batch.final || docsOnly(repo, batch.onto, batch.commit));
-    const result = at.docs ? { status: "passed" } : await check(config, batch.final);
+      (batch.commit === batch.final || docsOnly(repo, batch.onto, batch.commit)) &&
+      !needsBuild(config, batch, landing);
+    const result = at.skipChecks ? { status: "passed" } : await check(config, batch.final);
     if (result.status !== "running" && !wanted(at, batch)) continue;
     if (result.status === "running") {
       await note(at, { ...batch, status: "checking" });
@@ -624,6 +626,18 @@ export async function verify(root, id, out) {
 
 // Pushing
 
+// If a hook failed without the build, go through the ordinary checks on the next pass.
+// Keep following the check even when it or the second hook outlives this command.
+function needsBuild(config, batch, landing) {
+  const branch = config.land === "push" ? config.base : landing?.branch;
+  if (config.land === "local" || !branch) return false;
+  const retry = (commit) => {
+    const hook = knownHook(commit, branch, config);
+    return hook && ((hook.status === "failed" && hook.reported) || knownCheck(commit, config));
+  };
+  return retry(batch.final) || (batch.commit !== batch.final && retry(batch.commit));
+}
+
 // What Git prints when a branch is not where a push expects it.
 const MOVED = /^ ! \[.*\((stale info|non-fast-forward|fetch first|cannot lock ref|failed to update ref)/m;
 
@@ -639,7 +653,7 @@ async function hookAllows(at, commit, branch) {
   // It begins now, unless it has begun for this push already. It can need what the checks built, which may be gone.
   if ((!known || known.reported) && !["check", "hook"].includes(landingState(config, commit))) {
     const again = knownCheck(commit, config)?.status === "passed";
-    const ready = config.check && !at.docs ? await check(config, commit, { again }) : await place(config, commit);
+    const ready = config.check && !at.skipChecks ? await check(config, commit, { again }) : await place(config, commit);
     if (ready?.status === "running")
       out.again = `Preparing the checkout for the pre-push hook of ${repo} (${progress(ready)}).`;
     if (ready && ready.status !== "passed") return false; // When its checks fail this time, the next look finds out why.
@@ -650,9 +664,10 @@ async function hookAllows(at, commit, branch) {
   if (job.status === "running" || (job.status === "failed" && (job.exit === null || MOVED.test(said(job)))))
     return false;
   if (job.status === "passed") return true;
+  if (at.skipChecks) return false; // The hook may need what the checks build.
   await note(at, { status: "blocked" });
   return fail(
-    `Running the pre-push hook of ${repo} for ${config.remote}/${branch} failed:\n${said(job)}\nIt runs in a new checkout here, with only what setup and the checks made. If it lacks something, add that to setup: ${text.tlConfig(repo, 'setup "..."')}`,
+    `Running the pre-push hook of ${repo} for ${config.remote}/${branch} failed:\n${said(job)}\nIt runs in a new checkout here. If it lacks something, add that to setup: ${text.tlConfig(repo, 'setup "..."')}`,
   );
 }
 
@@ -794,7 +809,7 @@ async function publish(at, landing, batch) {
   const { root, id, repo, config, base, out } = at;
   const run = loadRun(root, id);
   const changes = batch.members.map((member) => get(run, member.id));
-  const words = text.pullRequestText(run, changes, config, short(batch.final), at.docs);
+  const words = text.pullRequestText(run, changes, config, short(batch.final), at.skipChecks);
   const asks = config.land === "ask";
   let { commit } = landing;
   if (!(await pushLanding(at, landing, batch, commit))) return !out.again;

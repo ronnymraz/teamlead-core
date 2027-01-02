@@ -21,6 +21,9 @@ describe("documentation changes", { concurrency: 4 }, () => {
     assert.deepEqual(checks(w), []);
     assert.match(result, /is done/);
     assert.equal(w.change("guide").checked, null);
+    w.write({ "README.md": "Uncommitted draft\n" });
+    assert.match(await w.lead.tl("go"), /would overwrite files/);
+    fs.unlinkSync(join(w.root, "README.md"));
     const report = await w.lead.tl("go");
     assert.match(report, /FINISHED/);
     assert.doesNotMatch(report, /reviewed by/);
@@ -28,12 +31,48 @@ describe("documentation changes", { concurrency: 4 }, () => {
     assert.deepEqual(checks(w), []);
   });
 
+  test("a CMake file in the docs folder can fail the checks and needs review", async (t) => {
+    const file = "docs/CMakeLists.txt";
+    const w = world(t, { files: { [file]: "# Initial\n" }, settings: { check: `! grep -q BROKEN ${file}` } });
+    const { guide } = (await begin(w, [prose])).workers;
+    commit(guide, { [file]: "BROKEN\n" });
+    await guide.refuses("finish", /checks failed/);
+    commit(guide, { [file]: "project(Help)\n" });
+    assert.match(await guide.tl("finish"), /ready for review.*checks passed/);
+  });
+
+  test("a docs PR can use what the checks build when the pre-push hook needs it", async (t) => {
+    const w = world(t, { github: true, files: { ".gitignore": "built\n" }, settings: { check: "touch built" } });
+    w.beforePush("test -e built");
+    const { guide } = (await begin(w, [prose])).workers;
+    commit(guide, { "README.md": "Hello\n" });
+    assert.match(await guide.tl("finish"), /is done/);
+    assert.deepEqual(checks(w), []);
+    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.equal(checks(w).length, 1);
+    assert.match(w.github().pulls[0].body, /touch built.*passed on/);
+  });
+
+  test("a hook that still refuses after a build blocks a direct push", async (t) => {
+    const w = world(t, { github: true, settings: { land: "push" } });
+    w.beforePush("echo 'release frozen'; exit 1");
+    const { guide } = (await begin(w, [prose])).workers;
+    commit(guide, { "README.md": "Hello\n" });
+    assert.match(await guide.tl("finish"), /is done/);
+    assert.match(await w.lead.tl("go"), /Running the pre-push hook .* failed:\nrelease frozen/);
+    assert.equal(checks(w).length, 1);
+    assert.equal(jobs(w).find((entry) => entry.kind === "hook").number, 2);
+    assert.equal(w.change("guide").state, "passed");
+    w.git("fetch", "-q");
+    assert.throws(() => w.landed("README.md", "origin/main"));
+  });
+
   test("a PR keeps hooks and owner approval, even on a second push", async (t) => {
     const w = world(t, { github: true, settings: { land: "ask" } });
     w.beforePush("grep Hello README.md");
     w.github((state) => (state.strict = true));
-    const { guide, help } = (await begin(w, [prose, change("help", { files: ["docs"] })])).workers;
-    commit(help, { "docs/help.md": "Start here\n" });
+    const { guide, help } = (await begin(w, [prose, change("help", { files: ["docs/guides"] })])).workers;
+    commit(help, { "docs/guides/help.md": "Start here\n" });
     assert.match(await help.tl("finish"), /is done/);
     commit(guide, { "README.md": "Hello\n" });
     assert.match(await guide.tl("finish"), /is done/);
@@ -115,6 +154,7 @@ describe("documentation changes", { concurrency: 4 }, () => {
     ["an agent instruction", "docs/SKILL.md", 1],
     ["an executable bit", "README.md", 1],
     ["a declared risk", "README.md", 2],
+    ["a mixed-case risk", "docs/PayMent.md", 2],
     ["an unexpected risk", "docs/payments.md", 2],
   ])
     test(`${what} gets the normal checks and review`, async (t) => {
@@ -178,6 +218,12 @@ test("both Core jobs skip only for verified documentation in the branch and the 
   for (const path of [
     "AGENTS.md",
     "CLAUDE.md",
+    "docs/CoPilot.md",
+    "docs/Co-Pilot.md",
+    "docs/CMake-Lists.txt",
+    "docs/CMakeLists.txt",
+    "docs/systemPrompt.md",
+    "docs/meson_options.txt",
     "docs/prompts/run.md",
     "test/README.md",
     ".github/README.md",

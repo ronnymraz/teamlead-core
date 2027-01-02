@@ -471,7 +471,7 @@ export function planTable(run, settingsOf) {
 export const reviewedBy = (change) => change.reviewers.filter((entry) => entry.verdict && entry.head === change.head);
 
 /** Text for the pull request. Public, so it names changes and models and nothing else. */
-export function pullRequestText(run, changes, settings, sha, docs) {
+export function pullRequestText(run, changes, settings, sha, skipChecks) {
   const title = (changes.length === 1 ? changes[0].title : run.goal).replace(/\s+/g, " ");
   const lines = changes.map((change) => {
     const fixed = change.findings.filter((finding) => finding.status === "fixed").length;
@@ -484,7 +484,7 @@ export function pullRequestText(run, changes, settings, sha, docs) {
       [
         ...lines,
         "",
-        docs
+        skipChecks
           ? "Documentation only. TeamLead skipped the full project checks."
           : settings.check
             ? `\`${settings.check}\` passed on ${sha}.`

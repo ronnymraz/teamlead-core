@@ -82,7 +82,7 @@ Linked worktrees share the files in the project's main checkout. A separate clon
 
 ## Review
 
-Fixing a typo in the README? TeamLead checks the Git diff and skips the full suite and its own review for ordinary documentation alone. Add code, edit agent instructions like `SKILL.md` or make a high-risk change and the usual checks and review apply. Your approval settings, Git hooks and PR rules still apply either way.
+Fixing a typo in the README? TeamLead checks the Git diff and skips the full suite and its own review for ordinary documentation alone. Add code, edit agent instructions like `SKILL.md` or make a high-risk change and the usual checks and review apply. Your approval settings, Git hooks and PR rules still apply either way. If a pre-push hook fails on a docs change, TeamLead runs the project checks and tries the hook again in case it needs something they build.
 
 Once the project's checks pass, a reviewer reads the diff and tests each item in the plan's **Done when** column. Only reproducible defects that matter should block the change. Changes marked high risk, such as sign-in, payments, migrations or changes to stored data, get a second reviewer. By default, adding a high-risk change mid-run requires your approval while other work continues.
 
