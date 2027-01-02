@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, test } from "./suite.mjs";
 import { tail } from "../teamlead-v2/jobs.mjs";
 import { execFileSync, WINDOWS } from "./tools.mjs";
@@ -62,6 +62,7 @@ describe("checks and setup", { concurrency: 6 }, () => {
     const { workers } = await begin(w, [change("a"), change("b"), change("c")]);
     for (const [name, worker] of Object.entries(workers)) commit(worker, { [`${name}.txt`]: "x\n" });
     await Promise.all(Object.values(workers).map((worker) => worker.tl("finish")));
+    await idle(w); // A queued check can outlive its finish command.
     const log = lines(join(w.dir, "log"));
     assert.ok(log.length >= 6);
     log.forEach((line, index) => assert.equal(line, index % 2 ? "end" : "start", `overlapping: ${log}`));
@@ -122,22 +123,23 @@ describe("checks and setup", { concurrency: 6 }, () => {
   });
 
   test("setup runs once per checkout, and again when a manifest changes", async (t) => {
-    const w = world(t, { settings: { setup: 'node -p "process.cwd()" >> "$TEAMLEAD_MAIN/../setups"' } });
+    // Concurrent base and worker setup must not append to a shared file.
+    const w = world(t, { files: { ".gitignore": "setups\n" }, settings: { setup: "echo ran >> setups" } });
     const { a: worker } = (await begin(w, [change("a")])).workers;
-    const count = () => lines(join(w.dir, "setups")).filter((line) => resolve(line) === worker.dir).length;
+    const count = () => lines(join(worker.dir, "setups")).length;
     commit(worker, { "a.txt": "a\n" });
     assert.equal(count(), 1);
-    await worker.tl("finish");
+    await worker.throughChecks("finish");
     assert.equal(count(), 1);
-    assert.match(await worker.tl("finish"), /ready for review/);
+    assert.match(await worker.throughChecks("finish"), /ready for review/);
     commit(worker, { "package-lock.json": "{}\n" });
-    await worker.tl("finish");
+    await worker.throughChecks("finish");
     assert.equal(count(), 2);
     commit(worker, { "web app/package.json": "{}\n" });
-    await worker.tl("finish");
+    await worker.throughChecks("finish");
     assert.equal(count(), 3);
     commit(worker, { "b.txt": "b\n" });
-    await worker.tl("finish");
+    await worker.throughChecks("finish");
     assert.equal(count(), 3);
   });
 
@@ -284,6 +286,19 @@ fi
     assert.deepEqual(lines(join(w.dir, "env")), ["CI", "TEAMLEAD_MAIN"]);
   });
 
+  // Keep two commands competing for the checkout. Count attempts instead of assuming
+  // that starting Git, PowerShell and both checks fits in two minutes on every host.
+  async function compete(lead, expected) {
+    const quick = hurried(lead);
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const { ok, out } = await quick.try("go");
+      if (ok && expected.test(out)) return;
+      assert.ok((ok && landingWait(out)) || /Another landing is running/.test(out), out);
+      await wait(300);
+    }
+    assert.fail(`${lead.thread} did not reach ${expected} in 24 attempts`);
+  }
+
   test("two runs landing in one repository do not stop each other's checks forever", async (t) => {
     const two = "[ $(ls a.txt b.txt c.txt d.txt 2>/dev/null | wc -l) -lt 2 ] || sleep 4\n";
     const w = world(t, { files: { "check.sh": two } });
@@ -298,16 +313,7 @@ fi
       await pass(worker, { [`${name}.txt`]: "y\n" });
     }
     await idle(w);
-    const finished = [];
-    const loop = async (lead) => {
-      for (const end = Date.now() + 120_000; Date.now() < end;) {
-        const { out } = await hurried(lead).try("go");
-        if (/FINISHED/.test(out)) return finished.push(lead.thread);
-        await wait(300);
-      }
-    };
-    await Promise.all([loop(mine), loop(other)]);
-    assert.equal(finished.length, 2, `after two minutes of two 4 s checks only these finished: ${finished}`);
+    await Promise.all([compete(mine, /FINISHED/), compete(other, /FINISHED/)]);
   });
 
   test("checking a landed base does not stop the next landing's check, and the other way round", async (t) => {
@@ -320,12 +326,7 @@ fi
     w.mergePull(1);
     await pass(workers.b, { "b.txt": "b\n" });
     await idle(w);
-    let out;
-    for (const end = Date.now() + 120_000; Date.now() < end; await wait(300)) {
-      ({ out } = await hurried(w.lead).try("go"));
-      if (/Ready for the owner/.test(out)) return;
-    }
-    assert.fail(`after two minutes of two 4 s checks:\n${out}`);
+    await compete(w.lead, /Ready for the owner/);
   });
 
   test("a failure from before the machine was repaired is not blamed on a change", async (t) => {
@@ -383,7 +384,10 @@ test ! -e a.txt || test ! -e b.txt\n`;
       const out = await going;
       assert.match(out, /was stopped before it ended/);
       assert.doesNotMatch(out, /Correct it|cannot land yet/);
-      assert.match(await mine.tl("go"), /LANDED {2}a|2 of 2 changes landed/);
+      assert.match(
+        await mine.goToResult(kind === "check" ? { fails: "check", sendTo: b } : {}),
+        /LANDED {2}a|2 of 2 changes landed/,
+      );
     });
 
   test("a new check does not run beside an outdated one in the same checkout", async (t) => {
@@ -511,6 +515,10 @@ test ! -e a.txt || test ! -e b.txt\n`;
       await checking(w);
       await w.lead.tl(["config", name, after]);
       await w.lead.tl("plan", plan);
+      if (name === "setup")
+        await until("the corrected setup passes", () =>
+          jobs(w).some((job) => job.kind === "setup" && job.command === after && job.status === "passed"),
+        );
       await until("the base branch passes", () => jobs(w).some(passedCheck));
       await wait(3000); // Longer than the background waits between two looks.
       assert.deepEqual(busy(w), []);
@@ -557,6 +565,7 @@ test ! -e a.txt || test ! -e b.txt\n`;
       },
     });
     const { workers } = await begin(w, [change("a")]);
+    workers.a.env = { ...workers.a.env, TEAMLEAD_WAIT: "0" }; // Force separate finish calls for setup and checks.
     const manifest = { name: "app", dependencies: { tool: "file:./tool" } };
     await pass(workers.a, { "package.json": JSON.stringify(manifest), "uses-tool.txt": "x\n" });
     assert.match(await w.lead.goToResult(), /FINISHED/);

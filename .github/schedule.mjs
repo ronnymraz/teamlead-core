@@ -75,7 +75,8 @@ export function schedule(files, os, count) {
   assert(os === "windows" || os === "macos");
   assert(Number.isSafeInteger(count) && count >= 1);
   const times = os === "windows" ? windows : macos;
-  const parallel = os === "windows" ? 4 : 3;
+  // Four simultaneous chains of Git and PowerShell jobs contended on hosted Windows.
+  const parallel = 3;
 
   // Give the next longest case to the least loaded process across all runners.
   // Group its cases by file so each process pays for the file's setup just once.

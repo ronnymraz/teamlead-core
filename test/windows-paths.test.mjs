@@ -7,7 +7,7 @@ import { approval, begin, block, calls, change, commit, hand, pass, submit, with
 
 const quiet = { settings: { check: "none", setup: "none", reviewer: "none" } };
 
-test("background checks, Git and cleanup launch without a console", { timeout: 90_000 }, async (t) => {
+test("background checks, Git and cleanup launch without a console", { timeout: 300_000 }, async (t) => {
   const w = world(t);
   const record = join(w.dir, "launches");
   Object.assign(

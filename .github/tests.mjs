@@ -11,11 +11,16 @@ const number = Number(shard);
 const count = Number(total);
 assert(Number.isSafeInteger(number) && number >= 1 && number <= count);
 const files = globSync("*.test.mjs", { cwd: "test" }).sort();
-const runners = schedule(files, os, count);
+const runner = schedule(files, os, count)[number - 1];
+const queues = runner.map((lane) => [...lane.files]);
 
 async function run(lane, index) {
   console.log(`Process ${index + 1}: estimated ${lane.seconds}s`);
-  for (const [file, mask] of lane.files) {
+  // Take remaining files from a busy process if its cases outlast their estimate.
+  for (;;) {
+    const next = queues[index].shift() ?? queues.find((queue) => queue.length)?.shift();
+    if (!next) return;
+    const [file, mask] = next;
     const label = `[${index + 1} test/${file}]`;
     console.log(`${label} Starting`);
     const child = spawn(process.execPath, ["--test", "--test-reporter=tap", `test/${file}`], {
@@ -30,4 +35,4 @@ async function run(lane, index) {
   }
 }
 
-await Promise.all(runners[number - 1].map(run));
+await Promise.all(runner.map(run));

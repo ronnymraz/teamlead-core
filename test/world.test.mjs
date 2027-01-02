@@ -170,7 +170,7 @@ await w.close();\n`,
       .sort();
     for (const [os, count, parallel] of [
       ["macos", 3, 3],
-      ["windows", 16, 4],
+      ["windows", 16, 3],
     ]) {
       const runners = schedule(files, os, count);
       assert.equal(runners.length, count);
@@ -227,19 +227,22 @@ await w.close();\n`,
     assert.notEqual(run("macos", "3", "2").status, 0);
   });
 
-  test("independent files on one CI runner can make progress together", (t) => {
+  test("an idle CI process can run a file queued behind a busy one", (t) => {
     const w = world(t);
+    // Equal estimates put d behind a. Once b and c finish, one must take d to release a.
     for (const [here, other] of [
-      ["a", "b"],
-      ["b", "a"],
+      ["a", "d"],
+      ["b", "c"],
+      ["c", "b"],
+      ["d", "a"],
     ]) {
       w.write({
         [`test/${here}.test.mjs`]: `
         import fs from "node:fs";
         import { test } from "node:test";
-        test("wait for the other file", async () => {
+        test("wait for the other file", { timeout: 15000 }, async (t) => {
           fs.writeFileSync("${here}", "");
-          while (!fs.existsSync("${other}")) await new Promise(done => setTimeout(done, 20));
+          while (!fs.existsSync("${other}") && !t.signal.aborted) await new Promise(done => setTimeout(done, 20));
         });`,
       });
     }
@@ -250,6 +253,6 @@ await w.close();\n`,
       timeout: 30_000,
     });
     assert.equal(run.status, 0, run.stdout + run.stderr);
-    for (const file of ["a", "b"]) assert.ok(fs.existsSync(join(w.root, file)));
+    for (const file of ["a", "b", "c", "d"]) assert.ok(fs.existsSync(join(w.root, file)));
   });
 });

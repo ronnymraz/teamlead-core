@@ -380,6 +380,27 @@ export class Agent {
     assert.ok(result.ok, `tl ${args} failed:\n${result.out}`);
     return result.out;
   }
+  /** Follow an explicit request to repeat start or finish, once for setup and once for the check. */
+  async throughChecks(args) {
+    let out = await this.tl(args);
+    for (const pending of [
+      /^(Still running|The checkout is still being prepared)\./,
+      /^The checks are not done yet:/,
+    ]) {
+      if (!pending.test(out.split("\n").at(-1)) || !out.endsWith("Run the same command again.")) continue;
+      // TeamLead can make a worker checkout outside the directory where T3 launched it.
+      let dir = this.dir;
+      if (!dir) {
+        const [run, id] = this.first[this.first.indexOf("start") + 1].split("/");
+        dir = resolve(this.world.run(run).changes.find((change) => change.id === id).dir);
+      }
+      await until("the worker's job ends", () =>
+        jobs(this.world).every((job) => job.dir !== dir || job.status !== "running"),
+      );
+      out = await this.tl(args);
+    }
+    return out;
+  }
   /** For tests that need the landing result. Use tl("go") to observe a single invocation. */
   async goToResult({ out, fails, limit = 12, workers, sendTo, waitingForOK } = {}) {
     let sent = false;
@@ -470,7 +491,7 @@ export class Agent {
     Object.assign(child, { target, branch, parent: this });
     child.first = command(task);
     this.children[thread] = child;
-    child.brief = await child.tl(child.first);
+    child.brief = await child.throughChecks(child.first);
     return child;
   }
   /** Before a turn begins, T3 makes the checkouts again that were removed, here on the branch that it made for them. */
@@ -582,7 +603,8 @@ export function commit(worker, files, message = "Work") {
 /** Runs finish and launches or messages whoever it names. */
 export async function hand(worker, args = "finish") {
   const agents = [];
-  for (const call of calls(await worker.tl(args)))
+  const out = await worker.throughChecks(args);
+  for (const call of calls(out))
     agents.push(call.tool === "delegate_task" ? await worker.launch(call) : await worker.send(call));
   return agents;
 }
@@ -651,7 +673,8 @@ export function landingWait(out, waitingForOK) {
 }
 
 /** Names reported by go, in order, without the optional pull request URLs. */
-export const landedIds = (out) => out.match(/^LANDED  (.+?)(?: \(.*\))?$/m)?.[1].split(", ") ?? [];
+export const landedIds = (out) =>
+  Array.from(out.matchAll(/^LANDED  (.+?)(?: \(.*\))?$/gm), (match) => match[1].split(", ")).flat();
 
 // A reviewer can still be preparing its checkout until landing itself ends it.
 const landingJobs = (w) =>

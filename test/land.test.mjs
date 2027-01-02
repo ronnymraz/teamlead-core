@@ -331,7 +331,7 @@ describe("landing", { concurrency: 6 }, () => {
     await checking(w);
     await w.lead.tl(["drop", "other", "the owner does not want it"]);
     free(w);
-    const out = await going;
+    const out = await w.lead.goToResult({ out: await going, fails: "check" });
     assert.equal(w.change("other").state, "dropped");
     assert.deepEqual(calls(out), []);
     assert.equal(w.landed("a.txt"), "a");
@@ -761,7 +761,7 @@ while test -e "$TEAMLEAD_MAIN/../hold" -a ! -e b.txt; do sleep 0.1; done\ntest !
     await pass(b, { "b.txt": "b\n" });
     fs.rmSync(join(w.dir, "alone"), { force: true });
     hold(w);
-    const going = w.lead.tl("go");
+    const going = w.lead.goToResult({ fails: "check" });
     await until("a is checked without b", () => fs.existsSync(join(w.dir, "alone")));
     const dropping = w.lead.tl(["drop", "a", "not now"]);
     await until("a is dropped", () => w.change("a").state === "dropped");
