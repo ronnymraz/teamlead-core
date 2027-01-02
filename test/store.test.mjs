@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { listRuns, locked, mainCheckout } from "../teamlead-v2/store.mjs";
-import { execAsync, spawn } from "./tools.mjs";
+import { execAsync, spawn, WINDOWS } from "./tools.mjs";
 import { begin, change, sandbox, world } from "./world.mjs";
 
 const store = new URL("../teamlead-v2/store.mjs", import.meta.url).href;
@@ -18,18 +18,43 @@ describe("state on disk", { concurrency: 4 }, () => {
       for (let round = 0; round < Number(rounds); round++)
         await locked(lock, async () => {
           const value = Number(fs.readFileSync(file, "utf8"));
-          if (die) process.kill(process.pid, "SIGKILL");
+          if (die) {
+            const holders = fs.readdirSync(lock).map((name) => name.split("@")[0]);
+            await new Promise((done) => process.stdout.write(holders.join(","), done));
+            process.kill(process.pid, "SIGKILL");
+          }
           await new Promise((done) => setTimeout(done, Math.random() * 3));
           fs.writeFileSync(file, String(value + 1));
         });`;
     const file = join(dir, "count");
+    const lock = join(dir, "x/.lock");
+    const holders = () => fs.readdirSync(lock).map((name) => Number(name.split("@")[0]));
     fs.writeFileSync(file, "0");
     const run = (...args) =>
-      execAsync(process.execPath, ["--input-type=module", "-e", script, file, join(dir, "x/.lock"), ...args], { env });
+      execAsync(process.execPath, ["--input-type=module", "-e", script, file, lock, ...args], { env });
+    const victim = async () => {
+      const dying = run("1", "die");
+      // Windows reports a self-kill as exit code 1, which alone could also mean an exception.
+      await assert.rejects(dying, {
+        code: WINDOWS ? 1 : null,
+        signal: WINDOWS ? null : "SIGKILL",
+        stdout: String(dying.child.pid),
+        stderr: "",
+      });
+      return dying.child.pid;
+    };
     const workers = Array.from({ length: 8 }, () => run("25"));
-    const victims = Array.from({ length: 4 }, () => run("1", "die").catch(() => {}));
+    const victims = Array.from({ length: 4 }, victim);
     await Promise.all([...workers, ...victims]);
-    assert.equal(fs.readFileSync(file, "utf8"), "200");
+
+    // A killed holder cannot release the lock. Make it go last so recovery is always exercised.
+    const last = await victim();
+    assert.deepEqual(holders(), [last]);
+    const count = await locked(lock, () => {
+      assert.deepEqual(holders(), [process.pid]);
+      return fs.readFileSync(file, "utf8");
+    });
+    assert.equal(count, "200");
     assert.deepEqual(fs.readdirSync(join(dir, "x")), [], "nothing is left behind");
   });
 

@@ -20,6 +20,7 @@ Learn enough to plan well: the project's own instructions and notes, and the cod
 Cut the work into changes:
 
 - A change is one result the owner would recognize. One worker finishes it in one go, and it can land on its own. Tests and docs belong to the change they cover.
+- For documentation alone, list the paths in `files` so the base suite can wait. TeamLead checks the actual diff before skipping full checks and its own review. Agent instructions, prompts and high-risk work follow the usual process. The owner and project still decide what can land.
 - Changes that do not need each other run at the same time. Use `after` only when one builds on the other's code. Put work on the same lines into one change, or order it.
 - The worker sees only what you write in `do` and `accept`. Say why it is wanted, what should happen, where in the code, which decisions are already made and which traps you found. Do the thinking here. A vague brief costs a round of fixes.
 - `accept` lists results someone can observe, one per entry, including the failure case that matters most. The reviewer tries each entry.

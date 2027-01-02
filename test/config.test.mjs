@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join, resolve } from "node:path";
-import { after, describe, test } from "node:test";
+import { after } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { detect, family, parseAgents, settings } from "../teamlead-v2/config.mjs";
 import { destinationOf } from "../teamlead-v2/git.mjs";
 import { riskyPaths } from "../teamlead-v2/plan.mjs";
@@ -393,7 +394,7 @@ describe("project settings", { concurrency: 6 }, () => {
     w.git("config", "branch.their-branch.remote", "contributor");
     w.git("config", "branch.their-branch.merge", "refs/heads/fix");
     await pass(workers.a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.equal(w.github().pulls[0].base, "main");
   });
 

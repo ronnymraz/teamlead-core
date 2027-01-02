@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join, sep } from "node:path";
-import { test } from "node:test";
+import { test } from "./suite.mjs";
 import { ASIDE, mainCheckout, within } from "../teamlead-v2/store.mjs";
 import { approval, begin, block, calls, change, commit, hand, pass, submit, withFilesystem, world } from "./world.mjs";
 
@@ -35,7 +35,7 @@ test("background checks, Git and cleanup launch without a console", { timeout: 9
     workers: { a },
   } = await begin(w, [change("a")]);
   await pass(a, { "a.txt": "one" });
-  assert.match(await w.lead.tl("go"), /FINISHED/);
+  assert.match(await w.lead.goToResult(), /FINISHED/);
   const launches = fs.readFileSync(record, "utf8").split("\n");
   for (const name of ["git", "check-base", "run-job", "cleanup"]) assert.ok(launches.includes(name), name);
   assert.ok(launches.some((name) => /(?:powershell\.exe|^sh)$/i.test(name)));

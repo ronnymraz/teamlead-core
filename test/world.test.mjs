@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
 import { delimiter, join } from "node:path";
-import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { execAsync, execFileSync, shell, spawn } from "./tools.mjs";
+import { describe, test } from "./suite.mjs";
+import { execAsync, execFileSync, shell, spawn, spawnSync } from "./tools.mjs";
 import { begin, change, checking, commit, HELD, hold, jobs, sandbox, until, words, world } from "./world.mjs";
 
 const alive = (pid) => {
@@ -21,7 +21,14 @@ async function apart(place, name, args, env = {}) {
   const temp = join(place.dir, name);
   fs.mkdirSync(temp);
   const variables = { ...place.env, TMPDIR: temp, TEMP: temp, TMP: temp, ...env };
-  await execAsync(process.execPath, args, { cwd: place.dir, env: variables });
+  try {
+    await execAsync(process.execPath, args, { cwd: place.dir, env: variables });
+  } catch (error) {
+    // TAP reports the message. Nested tests write their failures to stdout.
+    for (const output of [error.stdout, error.stderr])
+      if (output && !error.message.includes(output)) error.message += "\n" + output;
+    throw error;
+  }
   return fs.readdirSync(temp).filter((entry) => entry.startsWith("teamlead-"));
 }
 
@@ -95,7 +102,7 @@ await w.close();\n`,
   test("tests pass in a temporary folder with characters that mean something to shells and patterns", async (t) => {
     const names = "another way of landing is shown|a command in a worktree that was removed|forbids force pushes";
     const files = ["lead", "flow", "pulls"].map((name) => join(project, `test/${name}.test.mjs`));
-    const args = ["--test", "--test-name-pattern", names, ...files];
+    const args = ["--test", "--test-concurrency=1", "--test-name-pattern", names, ...files];
     assert.deepEqual(await apart(sandbox(t), "Jane O'Neil (local) [a+b]", args), []);
   });
 
@@ -153,5 +160,32 @@ await w.close();\n`,
     fs.utimesSync(note, before, before);
     await place.close();
     assert.ok(alive(other.pid));
+  });
+
+  test("Windows shards run each case once and report an early failure even after a passing file", (t) => {
+    const w = world(t);
+    const runner = join(project, ".github/windows-tests.mjs");
+    w.write({
+      "test/suite.mjs": fs.readFileSync(join(project, "test/suite.mjs")),
+      "test/flow.test.mjs": `
+        import { describe, test } from "./suite.mjs";
+        describe("generated", { concurrency: 6 }, () => {
+          for (let i = 0; i < 5; i++) test("case-" + i, () => {
+            if (i === 0) throw new Error("first case failed");
+          });
+        });`,
+      "test/new.test.mjs": 'import { test } from "node:test"; test("case-5", () => {});',
+      "test/other.test.mjs": 'import { test } from "node:test"; test("case-6", () => {});',
+    });
+    const run = (n) => spawnSync(process.execPath, [runner, n, "2"], { cwd: w.root, env: w.env, encoding: "utf8" });
+    const first = run("1");
+    const second = run("2");
+    assert.equal(first.status, 1, first.stderr);
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(first.stdout, /first case failed[\s\S]*ok 1 - case-6/);
+    const cases = (result) => Array.from(result.stdout.matchAll(/# Subtest: case-(\d+)/g), (match) => Number(match[1]));
+    assert.deepEqual(cases(first), [0, 2, 4, 6]);
+    assert.deepEqual(cases(second), [1, 3, 5]);
+    assert.notEqual(run("0").status, 0);
   });
 });

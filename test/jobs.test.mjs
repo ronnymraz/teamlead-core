@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { delimiter, join, resolve } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test } from "./suite.mjs";
 import { tail } from "../teamlead-v2/jobs.mjs";
 import { execFileSync, WINDOWS } from "./tools.mjs";
 import {
@@ -15,6 +15,7 @@ import {
   hold,
   hurried,
   jobs,
+  landingWait,
   linkFolder,
   pass,
   until,
@@ -165,12 +166,27 @@ describe("checks and setup", { concurrency: 6 }, () => {
   });
 
   test("a check of what lands does not see files of the project that setup changed", async (t) => {
-    const files = { "check.sh": "! grep -q changed base.txt\n" };
+    const check = `if test ! -e a.txt; then
+${HELD["check.sh"]}
+else
+  case "$PWD" in */landing/*) cp base.txt "$TEAMLEAD_MAIN/../checked" ;; esac
+fi
+! grep -q changed base.txt\n`;
+    const files = { "check.sh": check };
     const w = world(t, { files, settings: { setup: "echo changed >> base.txt" } });
+    const original = w.landed("base.txt");
+    hold(w); // The background check of main still occupies the landing checkout when the worker finishes.
     const { a: worker } = (await begin(w, [change("a")])).workers;
+    await checking(w);
     w.gitIn(worker.cwd, "checkout", "-q", "base.txt");
     await pass(worker, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    const pending = await w.lead.tl("go");
+    assert.equal(landingWait(pending), "Checking a together with the current main", pending);
+    free(w);
+    assert.match(await w.lead.goToResult({ out: pending }), /FINISHED/);
+    assert.equal(fs.readFileSync(join(w.dir, "checked"), "utf8").trim(), original);
+    assert.equal(w.landed("base.txt"), original);
+    assert.equal(w.landed("a.txt"), "a");
   });
 
   test("a check that was corrected does not see what the one before it left", async (t) => {
@@ -195,7 +211,7 @@ describe("checks and setup", { concurrency: 6 }, () => {
     });
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n", "scripts/setup.sh": "echo 2 > tool\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("a file from setup that a change lets Git ignore is there when it lands", async (t) => {
@@ -205,7 +221,7 @@ describe("checks and setup", { concurrency: 6 }, () => {
     });
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n", ".gitignore": "tool\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("what setup installs while nobody waits for it is there for the checks", async (t) => {
@@ -299,7 +315,7 @@ describe("checks and setup", { concurrency: 6 }, () => {
     const w = world(t, { github: true, settings: { land: "ask" }, files: { "check.sh": two } });
     const { workers } = await begin(w, [change("a"), change("b")]);
     await pass(workers.a, { "a.txt": "a\n" });
-    await w.lead.tl("go");
+    await w.lead.goToResult();
     w.pushAsSomeoneElse({ "else.txt": "x\n" });
     w.mergePull(1);
     await pass(workers.b, { "b.txt": "b\n" });
@@ -318,9 +334,12 @@ describe("checks and setup", { concurrency: 6 }, () => {
     await pass(workers.a, { "a.txt": "a\n" });
     w.commitAsOwner({ "owner.txt": "x\n" });
     fs.writeFileSync(join(w.dir, "database-down"), "");
-    assert.match(await w.lead.tl("go"), /The checks fail on main itself[\s\S]*repair this machine/);
+    assert.match(
+      await w.lead.goToResult({ fails: "check" }),
+      /The checks fail on main itself[\s\S]*repair this machine/,
+    );
     fs.rmSync(join(w.dir, "database-down"));
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goToResult();
     assert.match(out, /1 of 1 changes landed/);
   });
 
@@ -330,10 +349,10 @@ describe("checks and setup", { concurrency: 6 }, () => {
     await pass(a, { "a.txt": "a\n" });
     await idle(w);
     fs.writeFileSync(join(w.dir, "database-down"), "");
-    await w.lead.send(calls(await w.lead.tl("go"), "t3_thread_send")[0]);
+    await w.lead.send(calls(await w.lead.goToResult({ fails: "check" }), "t3_thread_send")[0]);
     fs.rmSync(join(w.dir, "database-down"));
     await pass(a);
-    assert.match(await w.lead.tl("go"), /1 of 1 changes landed/);
+    assert.match(await w.lead.goToResult(), /1 of 1 changes landed/);
   });
 
   // Alone a passes and together with b it fails, so go looks for the cause while "hold" exists.
@@ -420,7 +439,7 @@ test ! -e a.txt || test ! -e b.txt\n`;
     const w = linked(t);
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n" }); // Commits with git add -A, like most agents.
-    const out = await w.lead.tl("go");
+    const out = await w.lead.goToResult();
     assert.match(out, /FINISHED/);
     assert.equal(fs.readFileSync(join(w.root, "deps/big"), "utf8"), "took ten minutes to install\n");
   });
@@ -438,7 +457,7 @@ test ! -e a.txt || test ! -e b.txt\n`;
     const out = await worker.tl("finish");
     assert.match(out, /ready for review/);
     await pass(worker, { "b.txt": "b\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 
   test("a check that waits for its turn says so", async (t) => {
@@ -524,7 +543,7 @@ test ! -e a.txt || test ! -e b.txt\n`;
     fs.chmodSync(join(w.root, ".git/hooks/post-checkout"), 0o755);
     const { workers } = await begin(w, [change("a")]);
     await pass(workers.a, { "a.txt": "a\n", "package.json": '{"name":"app","version":"1.0.1"}\n' });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
     assert.ok(fs.existsSync(join(w.root, "node_modules/tool/index.js")), "the owner's packages are gone");
   });
 
@@ -540,6 +559,6 @@ test ! -e a.txt || test ! -e b.txt\n`;
     const { workers } = await begin(w, [change("a")]);
     const manifest = { name: "app", dependencies: { tool: "file:./tool" } };
     await pass(workers.a, { "package.json": JSON.stringify(manifest), "uses-tool.txt": "x\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    assert.match(await w.lead.goToResult(), /FINISHED/);
   });
 });

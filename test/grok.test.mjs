@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-import { describe, test } from "node:test";
-import { calls, change, commit, launchAll, pass, world } from "./world.mjs";
+import { describe, test } from "./suite.mjs";
+import { calls, change, commit, free, HELD, hold, hurried, launchAll, pass, world } from "./world.mjs";
 
 const builds = (out) => calls(out, "delegate_task").map((call) => call.input.clientRequestId.split(".")[1]);
 const codeOf = (out) => out.match(/\(plan ([0-9a-f]{4}-\d+)\)/)?.[1] ?? assert.fail(`no plan code in: ${out}`);
@@ -63,14 +63,13 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     await lead.refuses(["approve", "--plan", code, ...VIA, "yes"], /The run is stopped/);
     await lead.tl(["continue", 'Through Grok Bot: "go on"']);
     await pass(a);
-    const landed = await lead.tl("go");
+    const { b } = await lead.goAndLaunch();
     assert.match(
       await lead.tl("progress"),
       /- a: Landed\. https:\/\/github\.com\/acme\/app\/pull\/1\n[\s\S]*1 of 2 changes landed/,
     );
-    const { b } = await launchAll(lead, landed);
     await pass(b, { "b.txt": "b\n" });
-    assert.match(await lead.tl("go"), /FINISHED/);
+    assert.match(await lead.goToResult(), /FINISHED/);
     const end = await lead.tl("progress");
     assert.match(end, /2 of 2 changes landed/);
     assert.match(end, /Change b: landed https:\/\/github\.com\/acme\/app\/pull\/2/, "the links stay after the end");
@@ -103,7 +102,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
       (await lead.tl("plan", plan(change("a"), change("b"))), await lead.tl(["approve", "yes"])),
     );
     await pass(a, { "a.txt": "a\n" });
-    await lead.tl("go");
+    await lead.goToResult();
     await b.tl(["ask", b.first[1], "Which color?"]);
     const out = await lead.tl("progress");
     assert.match(out, /- b: Needs the lead\. .*Which color\?/);
@@ -195,7 +194,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
   });
 
   test("changing what still waits leaves the work that goes on alone", async (t) => {
-    const w = world(t);
+    const w = world(t, { files: HELD });
     const { lead } = outside(w).launch(start);
     await lead.tl("plan", plan(change("a")));
     const { a } = await launchAll(lead, await lead.tl(["approve", "yes"]));
@@ -212,8 +211,17 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     assert.deepEqual(w.change("a"), before);
     assert.equal(w.run().phase, "active");
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await lead.tl("go"), /LANDED {2}a/);
-    assert.deepEqual(builds(await lead.tl(["approve", "--plan", second, ...VIA, "only those"])), ["users", "b"]);
+    hold(w);
+    const pending = await hurried(lead).tl("go");
+    free(w);
+    assert.match(pending, /Checking a together with the current main .*go again to continue/);
+    assert.deepEqual(builds(pending), ["b"]);
+    await assert.rejects(lead.goToResult({ out: pending }), /NEEDS YOU/);
+    const out = await lead.goToResult({ out: pending, workers: {}, waitingForOK: "users" });
+    assert.match(out, /LANDED {2}a/);
+    assert.deepEqual(builds(out), ["b"]);
+    assert.equal(w.change("b").state, "building");
+    assert.deepEqual(builds(await lead.tl(["approve", "--plan", second, ...VIA, "only those"])), ["users"]);
   });
 
   test("a plan that waits gets a new code when something else than tl plan changes it", async (t) => {
@@ -297,7 +305,9 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     await renewed();
     await first.export.tl(first.export.first); // It reads the new direction.
     await pass(first.export, { "export.txt": "x\n" });
-    const { backup } = await launchAll(lead, await lead.tl("go"));
+    const started = await lead.goAndLaunch({ waitingForOK: "purge" });
+    assert.deepEqual(Object.keys(started), ["backup"]);
+    const { backup } = started;
     await same(); // It landed, as it was planned.
     await lead.tl(["retry", "backup", "Keep only the newest one."]);
     await renewed();
@@ -356,7 +366,7 @@ describe("a run that Grok Bot operates", { concurrency: 6 }, () => {
     const code = codeOf(await lead.tl("plan", plan(change("a"), change("b"))));
     const { a } = await launchAll(lead, await lead.tl(["approve", "--plan", code, ...VIA, "yes, build it"]));
     await pass(a, { "a.txt": "a\n" });
-    await lead.tl("go");
+    await lead.goToResult();
     await lead.tl(["stop", "lunch"]);
     const stopped = await lead.tl("progress");
     assert.match(stopped, /Open pull requests: \S+\/pull\/1\. GitHub can still merge one/);

@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { settings, setupFor } from "./config.mjs";
+import { docsOnly } from "./docs.mjs";
 import {
   contains,
   destinationOf,
@@ -95,6 +96,16 @@ function approved(repo, run) {
   return config;
 }
 
+// Check each submission as well as the combined result. A mixed batch can cancel out a code edit.
+function docsBatch(run, repo, members, base, commit) {
+  return (
+    members.every(({ id, head }) => {
+      const change = get(run, id);
+      return change.head === head && change.risk !== "high" && docsOnly(repo, change.reviewBase, head);
+    }) && docsOnly(repo, base, commit)
+  );
+}
+
 /** Lands what has passed in one repository. Puts calls, decisions and notes for the lead into out. */
 export async function land(root, id, repo, out) {
   const run = loadRun(root, id);
@@ -145,7 +156,12 @@ async function landAll(given) {
       continue;
     }
 
-    const result = await check(config, batch.final);
+    at.skipChecks =
+      config.check &&
+      docsBatch(run, repo, batch.members, base, batch.final) &&
+      (batch.commit === batch.final || docsOnly(repo, batch.onto, batch.commit)) &&
+      !needsBuild(config, batch, landing);
+    const result = at.skipChecks ? { status: "passed" } : await check(config, batch.final);
     if (result.status !== "running" && !wanted(at, batch)) continue;
     if (result.status === "running") {
       await note(at, { ...batch, status: "checking" });
@@ -421,9 +437,11 @@ async function blame(at, run, batch) {
     if (result.status === "failed" || left.length) {
       const earlier = batch.members.slice(0, index);
       const company = `${earlier.length ? `${names(earlier)} and ` : ""}the current ${config.base}`;
-      const failure = contains(repo, member.head, onto)
-        ? "The checks pass in your checkout but fail in a fresh one at the same commit. A file that Git ignores can be why."
-        : `The checks pass on your branch but fail together with ${company}. If they also pass with all of that in your checkout, a file that Git ignores can be why.`;
+      const failure = get(run, member.id).checked
+        ? contains(repo, member.head, onto)
+          ? "The checks pass in your checkout but fail in a fresh one at the same commit. A file that Git ignores can be why."
+          : `The checks pass on your branch but fail together with ${company}. If they also pass with all of that in your checkout, a file that Git ignores can be why.`
+        : `The checks fail together with ${company}.`;
       const reason = left.length
         ? `The checks pass together with ${company} but change ${left.join(", ")}, which would be outdated there.`
         : `${failure} Log: ${result.log}.`;
@@ -457,7 +475,7 @@ function sendBack(at, run, { id: name, head }, earlier, onto, reason, since) {
     if (since) change.base = onto;
     change.message = {
       number: (change.message?.number ?? 0) + 1,
-      text: `${change.title} passed its review but cannot land yet.`,
+      text: `${change.title} cannot land yet.`,
       at: null,
     };
     to(change, "fix", "returned");
@@ -608,6 +626,18 @@ export async function verify(root, id, out) {
 
 // Pushing
 
+// If a hook failed without the build, go through the ordinary checks on the next pass.
+// Keep following the check even when it or the second hook outlives this command.
+function needsBuild(config, batch, landing) {
+  const branch = config.land === "push" ? config.base : landing?.branch;
+  if (config.land === "local" || !branch) return false;
+  const retry = (commit) => {
+    const hook = knownHook(commit, branch, config);
+    return hook && ((hook.status === "failed" && hook.reported) || knownCheck(commit, config));
+  };
+  return retry(batch.final) || (batch.commit !== batch.final && retry(batch.commit));
+}
+
 // What Git prints when a branch is not where a push expects it.
 const MOVED = /^ ! \[.*\((stale info|non-fast-forward|fetch first|cannot lock ref|failed to update ref)/m;
 
@@ -623,7 +653,7 @@ async function hookAllows(at, commit, branch) {
   // It begins now, unless it has begun for this push already. It can need what the checks built, which may be gone.
   if ((!known || known.reported) && !["check", "hook"].includes(landingState(config, commit))) {
     const again = knownCheck(commit, config)?.status === "passed";
-    const ready = config.check ? await check(config, commit, { again }) : await place(config, commit);
+    const ready = config.check && !at.skipChecks ? await check(config, commit, { again }) : await place(config, commit);
     if (ready?.status === "running")
       out.again = `Preparing the checkout for the pre-push hook of ${repo} (${progress(ready)}).`;
     if (ready && ready.status !== "passed") return false; // When its checks fail this time, the next look finds out why.
@@ -634,9 +664,10 @@ async function hookAllows(at, commit, branch) {
   if (job.status === "running" || (job.status === "failed" && (job.exit === null || MOVED.test(said(job)))))
     return false;
   if (job.status === "passed") return true;
+  if (at.skipChecks) return false; // The hook may need what the checks build.
   await note(at, { status: "blocked" });
   return fail(
-    `Running the pre-push hook of ${repo} for ${config.remote}/${branch} failed:\n${said(job)}\nIt runs in a new checkout here, with only what setup and the checks made. If it lacks something, add that to setup: ${text.tlConfig(repo, 'setup "..."')}`,
+    `Running the pre-push hook of ${repo} for ${config.remote}/${branch} failed:\n${said(job)}\nIt runs in a new checkout here. If it lacks something, add that to setup: ${text.tlConfig(repo, 'setup "..."')}`,
   );
 }
 
@@ -778,7 +809,7 @@ async function publish(at, landing, batch) {
   const { root, id, repo, config, base, out } = at;
   const run = loadRun(root, id);
   const changes = batch.members.map((member) => get(run, member.id));
-  const words = text.pullRequestText(run, changes, config, short(batch.final));
+  const words = text.pullRequestText(run, changes, config, short(batch.final), at.skipChecks);
   const asks = config.land === "ask";
   let { commit } = landing;
   if (!(await pushLanding(at, landing, batch, commit))) return !out.again;
@@ -924,7 +955,13 @@ async function settle({ root, id, repo, config, out }, landing, pull) {
       to(change, "landed");
       out.landed.push(change.id);
     }
-    if (config.check && knownCheck(base, config)?.status !== "passed")
+    // Compare with the actual starting point of what was sent. A concurrent code change still needs verification.
+    const sent = landing.published ?? landing;
+    if (
+      config.check &&
+      knownCheck(base, config)?.status !== "passed" &&
+      !docsBatch(run, repo, sent.members, sent.onto, base)
+    )
       run.verify = [...(run.verify ?? []), { repo, commit: base }];
   });
   if (landing.pr) out.pulls.push(landing.pr);
