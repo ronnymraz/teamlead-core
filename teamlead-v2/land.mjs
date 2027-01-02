@@ -573,14 +573,20 @@ export async function startingPoint(root, id, repo, out) {
  * Checks the base branch in the background, so a broken command or branch shows before anyone builds on it. The lock
  * is free between looks, and each look follows what was corrected or stopped since.
  */
-export async function checkBase(root, id, repo) {
+export async function checkBase(root, id, repo, approvalCount) {
   for (let commit; ; await sleep(2000)) {
     const run = loadRun(root, id);
+    approvalCount ??= run.approvals.length;
     const config = approved(repo, run);
     if (!config.check || !["draft", "active"].includes(run.phase)) return;
     commit ??= fetchBase(repo, config);
-    const { status } = await inFolder(repo, () => check(config, commit));
-    if (status !== "running") return;
+    const result = await inFolder(repo, () => {
+      // Stop and continue can both happen between looks or while waiting for this checkout.
+      const fresh = loadRun(root, id);
+      if (fresh.approvals.slice(approvalCount).some((entry) => entry.phase === "stopped")) return;
+      return check(config, commit);
+    });
+    if (result?.status !== "running") return;
   }
 }
 

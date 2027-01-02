@@ -243,8 +243,9 @@ export async function plan(input) {
     await store.createRun(root, run);
     keepNotesPrivate(root);
   }
-  for (const repo of new Set(parsed.changes.map((change) => change.repo))) checkInBackground(root, id, repo);
   const run = loadRun(root, id);
+  for (const repo of new Set(parsed.changes.map((change) => change.repo)))
+    checkInBackground(root, id, repo, String(run.approvals.length));
   const hints = [
     ...new Set([...configs.values()].flatMap((config) => config.hints)),
     ...overlaps(left(run).changes).map(

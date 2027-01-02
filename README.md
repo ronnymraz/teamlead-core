@@ -4,6 +4,8 @@ TeamLead is a skill for [T3 Code](https://github.com/pingdotgg/t3code). You tell
 
 This is an independent, unofficial project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
 
+TeamLead Core is available under the [MIT License](LICENSE).
+
 ## How a run works
 
 1. Write `$teamlead-v2` and your request in a T3 Code chat. The agent in that chat is the lead.
