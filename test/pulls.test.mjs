@@ -300,7 +300,8 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     const files = { ".gitignore": "hooks/_/\n", "hooks/pre-push": hook };
     const w = world(t, { github: true, files, settings: { setup } });
     fs.chmodSync(join(w.root, "hooks/pre-push"), 0o755);
-    w.commitAsOwner({ "hooks/pre-push": hook });
+    w.git("add", "--chmod=+x", "hooks/pre-push");
+    w.git("commit", "-qm", "Make the pre-push hook executable");
     w.git("push", "-q", "origin", "main");
     w.git("config", "core.hooksPath", "hooks");
     const { a } = (await begin(w, [change("a")])).workers;

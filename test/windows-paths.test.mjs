@@ -3,16 +3,9 @@ import fs from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { ASIDE, mainCheckout, within } from "../teamlead-v2/store.mjs";
-import { approval, begin, block, calls, change, commit, hand, pass, submit, world } from "./world.mjs";
+import { approval, begin, block, calls, change, commit, hand, pass, submit, withFilesystem, world } from "./world.mjs";
 
 const quiet = { settings: { check: "none", setup: "none", reviewer: "none" } };
-
-// Exercise Windows filesystem errors even on machines where an open directory can be renamed.
-function withFilesystem(w, script) {
-  const file = join(w.dir, "filesystem.cjs");
-  w.write({ "filesystem.cjs": 'const fs = require("node:fs");\n' + script }, w.dir);
-  return { NODE_OPTIONS: `${w.env.NODE_OPTIONS} --require ${JSON.stringify(file)}` };
-}
 
 test("background checks, Git and cleanup launch without a console", { timeout: 90_000 }, async (t) => {
   const w = world(t);
@@ -303,35 +296,48 @@ test("a linked cache parent works through start, finish and cleanup, but a linke
 
 test(
   "a failed move with a busy file inside the worktree is retried without breaking Git registration",
-  { skip: sep === "\\" || process.getuid?.() === 0 },
+  { skip: process.getuid?.() === 0 },
   async (t) => {
     const w = world(t, quiet);
     const {
       workers: { a },
     } = await begin(w, [change("a")]);
     await pass(a, { "packages/web/a.txt": "one" });
+    const failure = join(w.dir, "move-error");
     const env = withFilesystem(
       w,
       `
     const rename = fs.renameSync;
     fs.renameSync = (from, to) => {
-      if (from === ${JSON.stringify(a.cwd)}) {
-        const parent = require("node:path").dirname(from);
-        const inner = require("node:path").join(from, "packages", "web");
+      if (from !== ${JSON.stringify(a.cwd)}) return rename(from, to);
+      fs.renameSync = rename;
+      const parent = require("node:path").dirname(from);
+      const inner = require("node:path").join(from, "packages", "web");
+      const cwd = process.cwd();
+      if (process.platform === "win32") process.chdir(from);
+      else {
         fs.chmodSync(parent, 0o555);
         fs.chmodSync(inner, 0o555);
-        setTimeout(() => {
+      }
+      try {
+        return rename(from, to);
+      } catch (error) {
+        fs.writeFileSync(${JSON.stringify(failure)}, error.code);
+        throw error;
+      } finally {
+        if (process.platform === "win32") process.chdir(cwd);
+        else setTimeout(() => {
           fs.chmodSync(parent, 0o755);
           fs.chmodSync(inner, 0o755);
         }, 50);
-        fs.renameSync = rename;
       }
-      return rename(from, to);
     };`,
     );
     const out = await w.agent(w.lead.thread, w.root, env).tl("go");
+    assert.match(fs.readFileSync(failure, "utf8"), sep === "\\" ? /^EBUSY$/ : /^(EACCES|EPERM)$/);
     assert.doesNotMatch(out, /not removed/);
     assert.ok(!fs.existsSync(a.cwd));
+    assert.equal(w.git("worktree", "list").split("\n").length, 1, "only the main checkout remains registered");
   },
 );
 

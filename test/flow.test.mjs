@@ -1047,9 +1047,9 @@ describe("the way of one change", { concurrency: 6 }, () => {
     assert.match(out, /FINISHED/);
     for (const [name, { cwd }, place] of [
       ["a", a, "inner"],
-      ["b", b, "data/compare"],
-      ["d", d, "data/other"],
-      ["e", e, "data/clone"],
+      ["b", b, join("data", "compare")],
+      ["d", d, join("data", "other")],
+      ["e", e, join("data", "clone")],
     ]) {
       assert.ok(out.includes(`\n- ${name}: ${cwd}, because ${place} has files that were not committed\n`), out);
       assert.equal(fs.readFileSync(join(cwd, place, "notes.txt"), "utf8"), "not committed\n");

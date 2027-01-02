@@ -228,7 +228,10 @@ describe("checks and setup", { concurrency: 6 }, () => {
     await until("the base branch is checked", () => jobs(w).some(passedCheck));
     await until("the landing checkout is free", () => fs.readdirSync(landing).length === 1);
     w.git("config", "teamlead.check", "true"); // Nothing is known about this one yet.
-    w.write({ ".git": "gitdir: /not/there/yet\n" }, join(landing, fs.readdirSync(landing)[0]));
+    const pointer = join(landing, fs.readdirSync(landing)[0], ".git");
+    // Git hides this file on Windows. Replace the disposable pointer without opening it for writing.
+    fs.unlinkSync(pointer);
+    fs.writeFileSync(pointer, "gitdir: ./not/there/yet\n", { flag: "wx" });
     assert.match(await w.lead.tl(["approve", "ok"]), /delegate_task/);
   });
 

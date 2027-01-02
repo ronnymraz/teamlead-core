@@ -332,6 +332,13 @@ export function world(t, options) {
   return made;
 }
 
+/** Change what a command and its jobs see on disk without touching the installation. */
+export function withFilesystem(w, script) {
+  const file = join(w.dir, "filesystem.cjs");
+  w.write({ "filesystem.cjs": 'const fs = require("node:fs");\n' + script }, w.dir);
+  return { NODE_OPTIONS: `${w.env.NODE_OPTIONS} --require ${JSON.stringify(file)}` };
+}
+
 const TOOLS = [
   "delegate_task",
   "t3_thread_send",

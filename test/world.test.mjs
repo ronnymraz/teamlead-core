@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { delimiter, join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { execAsync, shell, spawn } from "./tools.mjs";
+import { execAsync, execFileSync, shell, spawn } from "./tools.mjs";
 import { begin, change, checking, commit, HELD, hold, jobs, sandbox, until, words, world } from "./world.mjs";
 
 const alive = (pid) => {
@@ -38,6 +38,18 @@ describe("the sandbox of a test", { concurrency: 3 }, () => {
     assert.equal(w.lead.exec("gh", ["--version"]).trim(), "gh version 2.0.0");
     assert.equal(w.lead.exec("ssh", ["-G", "github-work"]).trim(), "hostname github.com");
     assert.throws(() => w.git("ls-remote", "https://github.com/acme/app"), /transport 'https' not allowed/);
+  });
+
+  test("the GitHub stand-in receives stdin unchanged through EOF and can ignore an open pipe", async (t) => {
+    const w = world(t, { github: true });
+    const options = { cwd: w.root, env: w.env, timeout: 15000 };
+    const args = ["pr", "create", "--body-file", "-"];
+    for (const body of ["", "\uFEFFRésumé 🧪\r\n\0\x1a".repeat(8192)]) {
+      execFileSync("gh", args, { ...options, input: Buffer.from(body) });
+      assert.equal(w.github().pulls.at(-1).body, body);
+    }
+    const child = w.start("gh", ["--version"], options);
+    assert.deepEqual(await once(child, "close"), [0, null]);
   });
 
   test("npm and other programs on Node stay off the network, and a test that tries it fails", async (t) => {

@@ -17,11 +17,12 @@ static class Launch
         ProcessStartInfo start = new ProcessStartInfo(lines[0], "\"" + lines[1] + "\"" + rest);
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
-        // Keep the caller's output and error handles even without a console.
-        start.RedirectStandardInput = true;
+        // Redirecting one stream makes .NET pass all three handles even without a console.
+        // Inherit stdin directly so binary input and EOF reach the child, even if it never reads.
+        start.RedirectStandardError = true;
         using (Process child = Process.Start(start))
         {
-            child.StandardInput.Close();
+            child.StandardError.BaseStream.CopyTo(Console.OpenStandardError());
             child.WaitForExit();
             return child.ExitCode;
         }
