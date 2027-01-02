@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { said, tail } from "../teamlead-v2/jobs.mjs";
-import { execAsync, execFileSync, replace, shell, spawn, spawnSync, WINDOWS } from "./tools.mjs";
+import { execAsync, execFileSync, linkSystemGit, replace, shell, spawn, spawnSync, WINDOWS } from "./tools.mjs";
 
 export const TL = fileURLToPath(new URL("../teamlead-v2/tl.mjs", import.meta.url));
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -23,6 +23,12 @@ export const word = (path) => quoted(WINDOWS ? path.replaceAll("\\", "/") : path
 export const linkFolder = (name) =>
   `node -e 'fs.rmSync(process.argv[1], { force: true }); fs.symlinkSync(path.join(process.env.TEAMLEAD_MAIN, process.argv[1]), process.argv[1], "junction")' ${name}`;
 
+function temporaryFolder(prefix) {
+  const dir = fs.mkdtempSync(join(TEMP, prefix));
+  process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 }));
+  return dir;
+}
+
 /**
  * A folder with programs that start the stand-ins for gh and ssh, made once for all tests of a file. The stand-ins
  * themselves can be in a folder that a PATH cannot name, or may not be executable there. Where these programs do not
@@ -32,8 +38,8 @@ const standIns = () => (programs ??= buildPrograms());
 let programs;
 function buildPrograms() {
   assert.ok(!TEMP.includes(delimiter), `The tests cannot use ${TEMP}, because a PATH cannot name it.`);
-  const dir = fs.mkdtempSync(join(TEMP, "teamlead-bin-"));
-  process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 }));
+  const dir = temporaryFolder("teamlead-bin-");
+  linkSystemGit(dir);
   const starts = { gh: process.execPath, ssh: shell() };
   if (WINDOWS) compile(dir, starts);
   else
@@ -118,7 +124,7 @@ export class Sandbox {
     };
     fs.writeFileSync(
       join(this.home, ".gitconfig"),
-      "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n",
+      "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n[maintenance]\n\tauto = false\n",
     );
   }
   /**
@@ -209,6 +215,10 @@ const AGENTS = {
   judge: "antigravity gemini-4-neon high, cursor grok-4.7 high",
 };
 
+// One pristine copy per test file for each kind of project. Only Git repositories go in here, never a test's home,
+// cache, processes or GitHub state. cpSync gives every test its own files, including Git objects.
+const originals = new Map();
+
 export class World extends Sandbox {
   setUp({ files = {}, github = false, settings = {} } = {}) {
     super.setUp();
@@ -217,6 +227,27 @@ export class World extends Sandbox {
     this.expectedFailures = new Set();
     this.tracked = [];
     this.prefix = "t3"; // People can set another one for the branches that T3 makes.
+    if (Object.keys(files).length) this.createProject(files, github, settings);
+    else {
+      this.copyProject(github);
+      this.applySettings(this.root, settings);
+    }
+    this.lead = this.agent("lead-thread", this.root);
+  }
+  copyProject(github) {
+    const original = originals.get(github);
+    if (original) {
+      fs.cpSync(original, this.dir, { recursive: true });
+      this.git("update-index", "--refresh"); // The index still has the original files' timestamps and inode numbers.
+      return;
+    }
+    this.createProject({}, github);
+    const dir = temporaryFolder("teamlead-original-");
+    fs.cpSync(this.root, join(dir, "app"), { recursive: true });
+    if (github) fs.cpSync(this.env.FAKE_GITHUB, join(dir, "github"), { recursive: true });
+    originals.set(github, dir);
+  }
+  createProject(files, github, settings) {
     fs.mkdirSync(this.root);
     this.git("init", "-q", "-b", "main");
     this.write({
@@ -229,14 +260,13 @@ export class World extends Sandbox {
     this.git("commit", "-qm", "Start");
     if (github) {
       const bare = join(this.env.FAKE_GITHUB, "acme", "app.git");
-      fs.mkdirSync(join(this.env.FAKE_GITHUB, "acme"), { recursive: true });
-      this.git("clone", "-q", "--bare", this.root, bare);
+      // A bare clone would remember the absolute path of the first test's checkout as its origin.
+      this.git("init", "-q", "--bare", "-b", "main", bare);
       this.git("remote", "add", "origin", "git@github.com:acme/app.git");
+      this.git("push", "-qu", "origin", "main");
       this.git("fetch", "-q", "origin");
-      this.git("branch", "-q", "--set-upstream-to=origin/main");
     }
     this.configure(this.root, settings);
-    this.lead = this.agent("lead-thread", this.root);
   }
   git(...args) {
     return this.gitIn(this.root, ...args);
@@ -251,8 +281,10 @@ export class World extends Sandbox {
   }
   /** Gives a repository the settings that the tests expect. */
   configure(dir, settings = {}) {
-    for (const [name, value] of Object.entries({ check: "sh check.sh", ...AGENTS, ...settings }))
-      this.gitIn(dir, "config", `teamlead.${name}`, value);
+    this.applySettings(dir, { check: "sh check.sh", ...AGENTS, ...settings });
+  }
+  applySettings(dir, settings) {
+    for (const [name, value] of Object.entries(settings)) this.gitIn(dir, "config", `teamlead.${name}`, value);
   }
   /**
    * Another repository, beside this one or at a path in it. A tracked one belongs to the T3 project, so T3 gives each

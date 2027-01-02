@@ -47,6 +47,28 @@ describe("the sandbox of a test", { concurrency: 3 }, () => {
     assert.throws(() => w.git("ls-remote", "https://github.com/acme/app"), /transport 'https' not allowed/);
   });
 
+  test("concurrent projects have independent checkouts, settings and GitHub repositories", async (t) => {
+    const first = world(t, { github: true, settings: { check: "none" } });
+    const second = world(t, { github: true });
+    const push = async (w, text) => {
+      w.commitAsOwner({ "base.txt": text });
+      w.github((state) => (state.title = text));
+      const child = w.start("git", ["push", "-q"], { cwd: w.root, env: w.env });
+      assert.deepEqual(await once(child, "close"), [0, null]);
+      assert.equal(w.gitIn(join(w.env.FAKE_GITHUB, "acme/app.git"), "show", "main:base.txt"), text);
+      assert.equal(w.github().title, text);
+    };
+    await Promise.all([push(first, "one"), push(second, "two")]);
+    await first.close();
+    assert.equal(second.git("config", "--local", "teamlead.check"), "sh check.sh");
+    assert.equal(second.git("status", "--porcelain"), "");
+    const fresh = world(t, { github: true });
+    assert.equal(fresh.git("diff-files", "--name-only"), "");
+    fresh.git("fetch", "-q");
+    assert.equal(fresh.landed("base.txt", "@{upstream}"), "one\ntwo\nthree\nfour\nfive");
+    assert.deepEqual(fresh.github(), { pulls: [] });
+  });
+
   test("the GitHub stand-in receives stdin unchanged through EOF and can ignore an open pipe", async (t) => {
     const w = world(t, { github: true });
     const options = { cwd: w.root, env: w.env, timeout: 15000 };
