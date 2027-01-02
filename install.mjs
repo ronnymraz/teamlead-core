@@ -26,7 +26,7 @@ import {
   settingsFile,
 } from "./teamlead-v2/installation.mjs";
 import { guard } from "./teamlead-v2/recover.mjs";
-import { atomic, commandIn, fail, hash, Problem, read } from "./teamlead-v2/store.mjs";
+import { atomic, commandIn, fail, hash, Problem, read, UNCHECKED } from "./teamlead-v2/store.mjs";
 
 const source = join(dirname(fileURLToPath(import.meta.url)), "teamlead-v2");
 const previousFile = join(home, ".agents/teamlead-v2-previous.json");
@@ -129,6 +129,7 @@ function install(record) {
     atomic(previousFile, JSON.stringify({ record, texts, hooks: commands }) + "\n");
   }
   for (const step of steps) step();
+  if (!record) atomic(UNCHECKED, "The first TeamLead session checks this machine and removes this file.\n");
   atomic(recordFile, JSON.stringify({ layout, files }, null, 2) + "\n");
   if (record) {
     const done = same
@@ -163,7 +164,7 @@ function remove(record) {
   samePlaces(record);
   const steps = [apply({}, record.files), ...providers.map(([path]) => hooks(path, {}))];
   for (const step of steps) step();
-  for (const file of [recordFile, previousFile]) fs.rmSync(file, { force: true });
+  for (const file of [recordFile, previousFile, UNCHECKED]) fs.rmSync(file, { force: true });
   return 'TeamLead is removed. Also remove the "teamlead" tool in T3 Code under Settings, Tools.';
 }
 

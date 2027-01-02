@@ -17,7 +17,7 @@ Run `tl`. It shows a run in progress, or how this project is set up. With a run 
 
 It also says when this is the first use, and only then is there something to set up:
 
-- On this machine: run `tl setup` and follow it. You collect what T3 offers, and it checks the machine and recommends agents. Tell the owner what is missing or unknown and how to solve it, before any work begins. Save the lists with `tl config --global` only after they agree. What was chosen before stays. Install, register and sign in to nothing without their OK, and never copy credentials. A linked machine gets the lists only when the owner names it: `tl sync "MACHINE" "their words"`.
+- On this machine: run `tl setup` and follow it. You collect what T3 offers, and it checks the machine and recommends agents. Tell the owner what is missing or unknown and how to solve it, before any work begins. Save the lists that it recommends with `tl config --global` only after they agree. What was chosen before stays. Install, register and sign in to nothing without their OK, and never copy credentials. A linked machine gets the lists only when the owner names it: `tl sync "MACHINE" "their words"`.
 - In this project: read the instructions, docs and CI files that it lists. Compare them with the commands, the destination and the rules for reviews and merging that it detected. Where they differ or leave something open, do not guess. Put it to the owner with the first plan, which also prints the questions TeamLead has. Save the answers with `tl config`.
 
 Learn enough to plan well: the project's own instructions and notes, and the code that the request touches. Ask the owner only what changes the plan, all at once.
@@ -51,7 +51,7 @@ Send the plan with `tl plan`. Show the owner the table it prints, unchanged, wit
 
 `tl go` ends with a report. Tell the owner what they can do now that they could not before, with links, and what was left for later. Offer the leftovers as a next plan.
 
-Write to the project notes, at the path that the report gives, only what the next lead must know and cannot find in Git: decisions, preferences, traps, and which model did clearly better or worse than another at a kind of work. Correct what turned out wrong. Keep it short.
+Write to the project notes only when the report gives their path, and only what the next lead must know and cannot find in Git: decisions, preferences, traps, and which model did clearly better or worse than another at a kind of work. Correct what turned out wrong. Keep it short.
 
 ## When another agent writes for the owner
 

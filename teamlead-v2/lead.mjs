@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   agentName,
   parseAgent,
-  parseAgents,
+  checkSetting,
   ROLES,
   savedSettings,
   SETTINGS,
@@ -134,7 +134,12 @@ export function overview() {
     const plan = changes.length
       ? [
           text.planTable({ ...run, changes }, (repo) => settings(repo, run)),
-          ...(isNew(root) ? firstPlan(root, run) : []),
+          ...(isNew(root)
+            ? firstPlan(
+                root,
+                repos(run).map((repo) => survey(settings(repo, { land: run.land }))),
+              )
+            : []),
         ]
       : [];
     return [...plan, ...(plan.length && run.phase === "draft" ? [] : [summary(run)])].join("\n\n");
@@ -145,7 +150,7 @@ export function overview() {
   const rules = join(root, ".teamlead/rules.md");
   return [
     ...(lines.length ? [...lines, "These runs belong to other T3 threads.\n"] : [`No open run in ${root}.`]),
-    ...(roles.length ? [text.newMachine(roles)] : []),
+    ...(roles.length || fs.existsSync(store.UNCHECKED) ? [text.newMachine(roles)] : []),
     ...(memory === null || memory === text.NOTES
       ? []
       : [`Project notes: ${notesOf(root)} (${Buffer.byteLength(memory)} bytes). Read them before planning.`]),
@@ -157,13 +162,8 @@ export function overview() {
 
 /** How a project is set up. A new machine can lack a program for it, and then the lead still has to learn what to do. */
 function projectSetup(root) {
-  let config;
-  try {
-    config = settings(root);
-  } catch (error) {
-    if (!(error instanceof Problem)) throw error;
-    return [`Before planning, this has to be settled: ${error.message}`];
-  }
+  const config = described(root);
+  if (config.trouble) return [`Before planning, this has to be settled: ${config.trouble}`];
   const agents = (key) => config[key].map(agentName).join(", then ") || config.saved[key] || "not set";
   return [
     ...(isNew(root) ? [text.newProject(config, survey(config))] : []),
@@ -188,14 +188,13 @@ const isNew = (root) =>
   });
 
 /** What the owner sees about the project with its first plan, and never again once they agreed to one. */
-function firstPlan(root, run) {
-  const places = repos(run);
-  const surveys = places.map((repo) => ({
-    ...survey(settings(repo, { land: run.land })),
-    name: places.length > 1 ? `${repo}: ` : "",
-    notes: repo === root && text.notesPlace(notesStatus(root)),
+function firstPlan(root, surveys) {
+  const rows = surveys.map((found) => ({
+    ...found,
+    name: surveys.length > 1 ? `${found.repo}: ` : "",
+    notes: found.repo === root && text.notesPlace(notesStatus(root)),
   }));
-  return [text.firstPlan(surveys), ...text.openQuestions(surveys).map((entry) => `For you: ${entry}`)];
+  return [text.firstPlan(rows), ...text.openQuestions(surveys).map((entry) => `For you: ${entry}`)];
 }
 
 const today = () => {
@@ -248,8 +247,11 @@ export async function plan(input) {
     }
     assign(change, configOf(change.repo));
   }
-  const auto = savedSettings(root).approve === "auto";
   const first = isNew(root);
+  const surveys = first ? [...configs.values()].map(survey) : [];
+  // The owner agreed to plans in advance, and not to what TeamLead would have to guess about a new project.
+  const held = savedSettings(root).approve === "auto" && surveys.some((found) => found.open.length);
+  const auto = savedSettings(root).approve === "auto" && !held;
   let id = open?.id;
   if (open) {
     await update(root, id, (run) => {
@@ -303,8 +305,11 @@ export async function plan(input) {
   }
   if (first) startNotes(root);
   const run = loadRun(root, id);
-  for (const repo of new Set(parsed.changes.filter((change) => !plannedDocs(change)).map((change) => change.repo)))
+  for (const repo of new Set(parsed.changes.filter((change) => !plannedDocs(change)).map((change) => change.repo))) {
+    // That would run the setup, which waits for an answer when it was guessed.
+    if (surveys.some((found) => found.repo === repo && found.guessedSetup)) continue;
     checkInBackground(root, id, repo, String(run.approvals.length));
+  }
   const hints = [
     ...new Set([...configs.values()].flatMap((config) => config.hints)),
     ...overlaps(left(run).changes).map(
@@ -317,11 +322,11 @@ export async function plan(input) {
   const added = (change) => parsed.changes.some((entry) => entry.id === change.id);
   const changes = run.changes.filter((change) => waits.includes(change) || added(change));
   const table = text.planTable(changes.length ? { ...run, changes } : left(run), configOf);
-  const then = afterPlan(run, waits, auto);
+  const then = [...(held ? [text.HELD] : []), afterPlan(run, waits, auto)].join("\n");
   return [
     table,
     "",
-    ...(first ? firstPlan(root, run).flatMap((part) => [part, ""]) : []),
+    ...(first ? firstPlan(root, surveys).flatMap((part) => [part, ""]) : []),
     ...hints.map((hint) => `For you: ${hint}`),
     ...(hints.length ? [""] : []),
     then,
@@ -902,36 +907,58 @@ export async function take(id) {
 // Settings and results
 
 export function config(name, value, { global } = {}) {
-  const root = project();
-  if (!name) {
-    const current = settings(root);
-    const show = (key) => current.saved[key] ?? (Array.isArray(current[key]) ? null : current[key]) ?? "not set";
-    const rows = Object.entries(SETTINGS).map(
-      ([key, help]) => `${key.padEnd(9)} ${show(key)}${current.saved[key] ? "" : " (default)"}\n          ${help}`,
-    );
-    return `${rows.join("\n")}\n\nChange one: ${text.tl("config NAME VALUE")} (--global for every project, VALUE default to remove it)`;
+  // What applies to every project, and who does the work, can be set before there is a project or it is complete.
+  const root = mainCheckout(workingFolder());
+  if (!root && !global && !(ROLES.includes(name) && value === undefined)) project();
+  const dir = root ?? workingFolder();
+  if (name && !(name in SETTINGS))
+    fail(`There is no setting "${name}". Settings: ${Object.keys(SETTINGS).join(", ")}.`);
+  if (value === undefined) {
+    const saved = savedSettings(dir, { everywhere: global });
+    return name ? (saved[name] ?? "not set") : listSettings(global ? { saved } : described(root, saved));
   }
-  if (!(name in SETTINGS)) fail(`There is no setting "${name}". Settings: ${Object.keys(SETTINGS).join(", ")}.`);
-  if (value === undefined) return String(settings(root).saved[name] ?? "not set");
-  // Agents say nothing about the project, so they can be saved before the rest of it is set up.
   const agents = ROLES.includes(name);
-  if (agents && value !== "default") parseAgents(value);
+  if (value !== "default") checkSetting(name, value);
+  // A setting for every project only has to suit this one when this one is complete without it.
+  const strict = root && !agents && (!global || !described(root).trouble);
   const key = `teamlead.${name}`;
   const scope = global ? "--global" : "--local";
-  const before = tryGit(root, "config", scope, "--get", key);
-  const write = (text) => git(root, "config", scope, "--replace-all", key, text);
-  const remove = () => tryGit(root, "config", scope, "--unset-all", key);
+  const before = tryGit(dir, "config", scope, "--get", key);
+  const write = (text) => git(dir, "config", scope, "--replace-all", key, text);
+  const remove = () => tryGit(dir, "config", scope, "--unset-all", key);
   if (value === "default") remove();
   else write(value);
   try {
-    if (!agents) settings(root);
+    if (strict) settings(root);
   } catch (error) {
     if (before.code) remove();
     else write(before.out);
     throw error;
   }
   const said = `${key} is ${value === "default" ? "back to its default" : value}${global ? " for every project" : ""}.`;
-  return [said, ...unmoved(root, name)].join("\n");
+  return [said, ...(root ? unmoved(root, name) : [])].join("\n");
+}
+
+/** The settings of a project, or what was saved and why the rest cannot be told. */
+function described(root, saved) {
+  try {
+    return settings(root);
+  } catch (error) {
+    if (!(error instanceof Problem)) throw error;
+    return { saved, trouble: error.message };
+  }
+}
+
+function listSettings(current) {
+  const show = (key) => current.saved[key] ?? (Array.isArray(current[key]) ? null : current[key]) ?? "not set";
+  const rows = Object.entries(SETTINGS).map(
+    ([key, help]) => `${key.padEnd(9)} ${show(key)}${current.saved[key] ? "" : " (default)"}\n          ${help}`,
+  );
+  return [
+    rows.join("\n"),
+    ...(current.trouble ? [`What is detected cannot be shown: ${current.trouble}`] : []),
+    `Change one: ${text.tl("config NAME VALUE")} (--global for every project, VALUE default to remove it)`,
+  ].join("\n\n");
 }
 
 /** Says that a run of this thread does not follow a setting that was changed after its plan was shown. */
@@ -1037,6 +1064,7 @@ async function finish(root, id, out) {
         ]
       : [];
   });
+  keepNotesPrivate(root);
   const size = Buffer.byteLength(read(notesOf(root)) ?? "");
   const shorten = size > MEMORY_LIMIT ? `. It is ${size} bytes, so shorten it below ${MEMORY_LIMIT} first` : "";
   return [
@@ -1046,6 +1074,8 @@ async function finish(root, id, out) {
     ...(out.notes.length ? [out.notes.join("\n")] : []),
     report(id),
     ...behind,
-    `If this run taught something the next lead must know, for example which model suits which work here, add it to ${notesOf(root)}${shorten}. Skip anything Git or this report already records.`,
+    notesStatus(root) === "visible"
+      ? text.NO_NOTES
+      : `If this run taught something the next lead must know, for example which model suits which work here, add it to ${notesOf(root)}${shorten}. Skip anything Git or this report already records.`,
   ].join("\n\n");
 }

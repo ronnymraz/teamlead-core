@@ -32,7 +32,7 @@ The installer adds the skill for Codex, Claude Code, Gemini and Grok. Paste the 
 
 ### Your first session
 
-Open your project in T3 Code and send the prompt at the top of this page with a task of your own. If no agents are saved yet, the lead runs `tl setup` before it plans. It asks T3 Code for your providers, models and effort levels, and reports what is `OK`, `MISSING` or `UNKNOWN` with a remedy for each.
+Open your project in T3 Code and send the prompt at the top of this page with a task of your own. In the first session after you install TeamLead, and whenever a list of agents is missing, the lead runs `tl setup` before it plans. It asks T3 Code for your providers, models and effort levels, and reports what is `OK`, `MISSING` or `UNKNOWN` with a remedy for each.
 
 - Node.js, Git and the GitHub CLI, including whether `gh` is signed in. On Windows also Git's `sh` and PowerShell.
 - TeamLead's installed files, its hooks and the recovery tool.
@@ -45,13 +45,13 @@ The lead saves only what you agree to and keeps lists you have already set. It d
 
 > Copy the agent lists to my desktop.
 
-The lead checks that the desktop offers those models, then starts a chat there that saves the lists. Lists already saved on the desktop stay as they are, and sign-ins are never copied. Install TeamLead itself on each machine where you want to lead runs.
+The lead checks that the desktop offers those models, then starts a chat there that saves the lists. Lists already saved on the desktop stay as they are, and sign-ins are never copied. Install TeamLead itself on each machine where you want to lead runs. The first session there checks that machine too.
 
 The first plan in each project has an extra section. It names the CI files and review rules found there, says where notes are kept and asks about anything TeamLead can't settle from the files, such as which of two remotes to use, whether the checks should run the build or who merges when the project has a `CODEOWNERS` file. Answer those with your OK. The lead saves your answers as [settings](#settings).
 
 > Yes, run the build too, and leave merging to me. Otherwise go ahead.
 
-An answer that changes the plan gets you a revised one to approve. Once you've approved a plan, later sessions in that project start with the plan. Your other projects reuse the saved agents. To repeat the machine check, ask the lead to run `tl setup`.
+An answer that changes the plan gets you a revised one to approve. If you've set plans to be approved automatically, the first one still waits while it has open questions. Once a plan is approved, later sessions in that project start with the plan. Your other projects reuse the saved agents. To repeat the machine check, ask the lead to run `tl setup`.
 
 ### Choose your agents
 
@@ -99,7 +99,7 @@ Linked worktrees share the files in the project's main checkout. A separate clon
     active            IDs of open runs, removed when the last one ends
 ```
 
-`tl` writes `runs/` automatically and puts a `.gitignore` there. With a project's first plan it starts `memory/MEMORY.md` if there is none. It excludes `memory/` through Git's local `info/exclude`. If the project already tracks files there, it leaves the folder alone. Check before sharing either folder. Run records can include local paths, tasks and quoted approvals. Settings live in local or global Git config. Check logs and results live in the [cache](#worktrees-and-cache).
+`tl` writes `runs/` automatically and puts a `.gitignore` there. With a project's first plan it starts `memory/MEMORY.md` if there is none. It excludes `memory/` through Git's local `info/exclude`. If the project already tracks files there, it leaves the folder alone. If the project's own rules make Git show the folder anyway, no notes are written. Check before sharing either folder. Run records can include local paths, tasks and quoted approvals. Settings live in local or global Git config. Check logs and results live in the [cache](#worktrees-and-cache).
 
 ## Review
 
@@ -122,7 +122,7 @@ Setup and checks use POSIX `sh` syntax on every platform. On Windows, Git for Wi
 
 | Git key under `teamlead.` | What it controls |
 | --- | --- |
-| `approve` | `plan` waits for your approval by default. `auto` approves plans automatically. |
+| `approve` | `plan` waits for your approval by default. `auto` approves plans automatically, except a project's first plan while it has [open questions](#your-first-session). |
 | `land` | `pr` opens and merges a GitHub PR once checks pass and GitHub allows it. `ask` opens a PR and waits for you or the project's merge rules. `push` pushes directly to the base branch. `local` merges locally without pushing. |
 | `base`, `remote` | Target branch and Git remote. |
 | `builder`, `reviewer`, `judge` | [Agent lists](#choose-your-agents). Set `reviewer` to `none` for projects that review on the PR instead. With `judge` set to `none`, the worker gets every blocking finding to fix. |
@@ -161,7 +161,7 @@ node "$tl" -C 'C:/Projects/My App' status
 node "$tl" -C 'C:/Projects/My App' plan 'C:/Temp/my plan.json'
 ```
 
-`setup FILE`, `plan FILE`, `verdict RUN/ID FILE`, `verdict RUN/ID risk FILE` and `ruling RUN/ID FILE` accept UTF-8 JSON with or without a BOM and with LF or CRLF endings. In Windows PowerShell use `Set-Content -Encoding utf8`. Keep submissions outside the checkout. Relative paths start in the folder given to `-C`. Use forward slashes in JSON, as in `"repo": "C:/Projects/My App"`. Omit the file to read standard input, including a Unix here-document. Paste suggestions marked **in Git Bash** there to preserve nested quotes.
+`setup FILE`, `sync "MACHINE" "their words" FILE`, `plan FILE`, `verdict RUN/ID FILE`, `verdict RUN/ID risk FILE` and `ruling RUN/ID FILE` accept UTF-8 JSON with or without a BOM and with LF or CRLF endings. In Windows PowerShell use `Set-Content -Encoding utf8`. Keep submissions outside the checkout. Relative paths start in the folder given to `-C`. Use forward slashes in JSON, as in `"repo": "C:/Projects/My App"`. Omit the file to read standard input, including a Unix here-document. Paste suggestions marked **in Git Bash** there to preserve nested quotes.
 
 ### Worktrees and cache
 

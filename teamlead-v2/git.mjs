@@ -67,7 +67,7 @@ export const dirty = (dir) =>
 /** Makes Git ignore a path in every checkout of this repository, without touching a tracked file. */
 export function exclude(repo, pattern) {
   const file = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info/exclude");
-  if (read(file)?.split("\n").includes(pattern)) return;
+  if (read(file)?.split(/\r?\n/).includes(pattern)) return;
   fs.mkdirSync(dirname(file), { recursive: true });
   fs.appendFileSync(file, `\n${pattern}\n`);
 }

@@ -410,7 +410,7 @@ export const MACHINE_FORM = `{
     }
   ],
   "servers": { "teamlead": { "enabled": true, "command": "...", "args": ["..."] } },
-  "links": [{ "environmentId": "...", "label": "...", "status": "reachable", "lastError": null, "servers": {}, "providers": [] }]
+  "links": [{ "environmentId": "...", "label": "...", "status": "reachable", "access": "full-access", "lastError": null, "servers": {}, "providers": [] }]
 }`;
 
 export const discover = () => `NEXT
@@ -440,7 +440,7 @@ export const syncCall = ({ link, lists, words, agent, id }) => {
 
 ${rows.join("\n")}
 
-Before each command run git config --global --get with the same name. If that prints a value, skip the command, because what was chosen on this machine stays. Change nothing else, install nothing and sign in to nothing. Then reply with what was saved and what stayed.`;
+Before each command run git config --get with the same name. If that prints a value, skip the command, because what was chosen on this machine stays. Change nothing else, install nothing and sign in to nothing. Then reply with what was saved and what stayed.`;
   const launch = call("t3_thread_launch", {
     environmentId: link.environmentId,
     scratch: true,
@@ -454,7 +454,7 @@ Before each command run git config --global --get with the same name. If that pr
 };
 
 export const newMachine = (roles) =>
-  `FIRST USE ON THIS MACHINE. No agents are chosen yet for: ${roles.join(", ")}. Before you plan, run ${tl("setup")}. It checks what TeamLead needs here and recommends agents.`;
+  `FIRST USE ON THIS MACHINE. ${roles.length ? `No agents are chosen yet for: ${roles.join(", ")}.` : "The agents are chosen, and nobody has checked yet whether the rest is complete."} Before you plan, run ${tl("setup")}. It checks what TeamLead needs here${roles.length ? " and recommends agents" : ""}.`;
 
 const some = (items, limit = 12) =>
   items.slice(0, limit).join(", ") + (items.length > limit ? ` and ${items.length - limit} more` : "");
@@ -497,6 +497,12 @@ export const openQuestions = (surveys) => {
     `Get an answer to each open question before you approve. Save each answer with its setting, also one that confirms what the plan says, so it is not asked again. When an answer changes the plan, send the plan again:\n${list(open.map(([question, command]) => `${question} ${command}`))}`,
   ];
 };
+
+export const HELD =
+  "This project approves plans automatically. That does not answer the open questions, so this plan waits. Once the answers are saved, send the plan again, and it is approved.";
+
+export const NO_NOTES =
+  "Write no project notes, because Git would offer them for a commit in this project. Tell the owner what the next lead should know.";
 
 export const NOTES = `# Project notes
 

@@ -6,7 +6,7 @@ import { agentText, family, parseAgents, ROLES, savedSettings, unchosen } from "
 import { tryRun } from "./git.mjs";
 import * as installation from "./installation.mjs";
 import { shell } from "./shell.mjs";
-import { fail, hash, mainCheckout, Problem, samePath, workingFolder } from "./store.mjs";
+import { fail, hash, mainCheckout, Problem, samePath, UNCHECKED, workingFolder } from "./store.mjs";
 import * as text from "./text.mjs";
 
 const ok = (line) => `OK       ${line}`;
@@ -78,7 +78,9 @@ function files() {
   const broken = installation.broken();
   return [
     changed.length
-      ? missing(`Installed files are missing or were edited: ${changed.join(", ")}. ${repair}`)
+      ? missing(
+          `Installed files are missing or were edited: ${changed.join(", ")}. Keep what you edited somewhere else first. ${repair}`,
+        )
       : ok("TeamLead's installed files"),
     broken.length
       ? missing(`Hooks are missing or start a Node that was removed: ${broken.join(", ")}. ${repair}`)
@@ -91,6 +93,15 @@ function files() {
           ),
         ]),
   ];
+}
+
+/** Starts the recovery tool the way T3 does. Anything but Node is only asked for its version. */
+function answers({ command, args }) {
+  const options = { minutes: 0.25 };
+  const version = tryRun(command, ["--version"], options);
+  if (version.code || !/^v\d+\.\d+\.\d+/.test(version.out)) return false;
+  const hello = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n";
+  return /"serverInfo":\{"name":"teamlead"/.test(tryRun(command, args, { ...options, input: hello }).out);
 }
 
 const OURS = /[\\/]teamlead-v2[\\/]stock\.mjs$/;
@@ -111,10 +122,19 @@ function recoveryTool(servers) {
   if (!isOurs(found))
     return [missing(`The recovery tool. T3 Code uses the name ${wanted.name} for something else. Ask the owner.`)];
   const [script] = wanted.server.args;
-  const starts = !isAbsolute(found.command ?? "") || fs.existsSync(found.command);
-  if (found.enabled === false || !samePath(found.args[0], script) || !starts)
+  if (!fs.existsSync(script))
     return [
-      missing(`The recovery tool is registered, but it is off or starts something that is not there. ${request}`),
+      missing(`The recovery tool's script is gone: ${script}. In the clone of teamlead-core run: node install.mjs`),
+    ];
+  if (found.enabled === false || !samePath(found.args[0], script))
+    return [missing(`The recovery tool is registered, but it is off or belongs to another folder. ${request}`)];
+  if (!found.command || !answers(found))
+    return [missing(`The recovery tool is registered, but it does not start. ${request}`)];
+  if (!isAbsolute(found.command))
+    return [
+      unknown(
+        `The recovery tool starts here with ${found.command} through the PATH. T3 Code can have another PATH. To register the full path: ${request}`,
+      ),
     ];
   return [ok("Recovery tool in T3 Code")];
 }
@@ -161,14 +181,16 @@ function candidates(providers) {
       const options = value ? { [effort.id]: value } : {};
       return { provider: provider.providerInstanceId, model: model.id, options };
     });
-    return { agents, makers: new Set(agents.map(family)).size };
+    // One for each maker that is known by its models. Without any, the provider counts as the maker.
+    const makers = new Map();
+    for (const agent of agents)
+      if (family(agent) !== agent.provider && !makers.has(family(agent))) makers.set(family(agent), agent);
+    return makers.size ? [...makers.values()] : agents.slice(0, 1);
   });
   const chosen = new Map();
   // A maker's own tool comes before one that offers the models of many.
-  for (const { agents } of [...offers].sort((a, b) => a.makers - b.makers)) {
-    const agent = agents.find((entry) => !chosen.has(family(entry)));
-    if (agent) chosen.set(family(agent), agent);
-  }
+  for (const agent of offers.sort((a, b) => a.length - b.length).flat())
+    if (!chosen.has(family(agent))) chosen.set(family(agent), agent);
   const order = providers.map((provider) => provider.providerInstanceId);
   return [...chosen.values()].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider));
 }
@@ -195,6 +217,9 @@ function machine(link) {
         `TeamLead is not set up on ${name}. To use it there, run node install.mjs in a clone on that machine. Nothing here needs it.`,
       );
 }
+
+/** T3 names what a link allows. */
+const writable = ({ access }) => !access || access === "full-access";
 
 /** What the lead collected from T3, or null. */
 function collected(input) {
@@ -224,7 +249,7 @@ function collected(input) {
 export function setup(input) {
   const found = collected(input);
   const dir = workingFolder();
-  const everywhere = savedSettings(dir, "--global");
+  const everywhere = savedSettings(dir, { everywhere: true });
   const saved = savedSettings(dir);
   const open = unchosen(everywhere);
   const rows = [...programs(), ...attempt(files)];
@@ -261,7 +286,8 @@ export function setup(input) {
     ...(found.links ? found.links.map(machine) : [unknown("Linked machines. Send what t3_environment_links returns.")]),
   );
   const lists = agents.length ? recommend(open, agents) : [];
-  const reachable = (found.links ?? []).filter((link) => link.status === "reachable");
+  const reachable = (found.links ?? []).filter((link) => link.status === "reachable" && writable(link));
+  if (found.servers) fs.rmSync(UNCHECKED, { force: true }); // From now on sessions begin with the plan.
   return [
     text.THIS_MACHINE,
     ...rows,
@@ -287,11 +313,12 @@ export function sync(name, words, input) {
     );
   const [link] = matches;
   if (link.status !== "reachable") fail(`${name} does not answer, so nothing was copied. Try again when it is on.`);
+  if (!writable(link)) fail(`The link to ${name} only allows ${link.access}, so nothing can be saved there.`);
   if (!link.providers)
     fail(
       `It is not known which models ${name} has. Add what ${text.call("orchestrator_capabilities", { environmentId: link.environmentId })} returns as its "providers".`,
     );
-  const everywhere = savedSettings(workingFolder(), "--global");
+  const everywhere = savedSettings(workingFolder(), { everywhere: true });
   const lists = Object.fromEntries(ROLES.filter((role) => everywhere[role]).map((role) => [role, everywhere[role]]));
   if (!Object.keys(lists).length) fail("No agents are saved for every project here, so there is nothing to copy.");
   const wrong = problems(lists, link.providers);
@@ -300,7 +327,7 @@ export function sync(name, words, input) {
       `${name} cannot run all of these agents, so nothing was copied:\n${wrong.join("\n")}\nThe owner can choose agents for it in a chat on that machine.`,
     );
   // The command is read by another machine's shell, whichever that is.
-  if (Object.values(lists).some((list) => /["'`$\\!\n]/.test(list)))
+  if (Object.values(lists).some((list) => /["'`$%\\!\r\n]/.test(list)))
     fail("The saved lists contain quotes or other characters that a shell changes. Correct them first.");
   const agent = Object.values(lists).flatMap(parseAgents)[0];
   return text.syncCall({

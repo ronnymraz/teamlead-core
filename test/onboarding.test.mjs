@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, test } from "./suite.mjs";
 import { execAsync, execFileSync } from "./tools.mjs";
-import { begin, change, withFilesystem, words, world } from "./world.mjs";
+import { basePassed, begin, change, jobs, words, world } from "./world.mjs";
 
 const INSTALLER = fileURLToPath(new URL("../install.mjs", import.meta.url));
 const plan = { goal: "Improve the app", changes: [change("a")] };
@@ -53,20 +53,41 @@ function save(agent, out) {
   for (const command of commands) agent.exec(process.execPath, words(command).slice(1));
   return commands.length;
 }
-/** What gh answers on this machine, or that it is not installed. */
-const gh = (w, answer) =>
-  w.agent(
-    "lead-thread",
-    w.root,
-    withFilesystem(
-      w,
-      `const cp = require("node:child_process");
+/** An agent on a machine where gh gives this answer, or is not installed. */
+let answers = 0;
+function gh(w, answer) {
+  const file = join(w.dir, `gh-${answers++}.cjs`);
+  fs.writeFileSync(
+    file,
+    `const cp = require("node:child_process");
 const run = cp.spawnSync;
 cp.spawnSync = (command, ...rest) => (command === "gh" ? ${JSON.stringify(answer)} : run(command, ...rest));
 require("node:module").syncBuiltinESMExports();
 `,
-    ),
   );
+  return w.agent("lead-thread", w.root, {
+    NODE_OPTIONS: `${w.env.NODE_OPTIONS} --require ${JSON.stringify(file)}`,
+  });
+}
+/** Another person's home folder, or that of another machine. */
+function home(w, name) {
+  const dir = join(w.dir, name);
+  fs.mkdirSync(dir);
+  return w.agent("other", w.dir, { HOME: dir, USERPROFILE: dir });
+}
+/** Runs what a sync asks the agent on the other machine to do. */
+function obey(agent, out) {
+  const { message } = JSON.parse(out.match(/^t3_thread_launch (.*)$/m)[1]);
+  const look = message.match(/run (git config .*--get) with the same name/)[1];
+  for (const command of message.match(/^git config --global teamlead.*$/gm)) {
+    const [, ...args] = words(command);
+    try {
+      agent.exec("git", [...words(look).slice(1), args[2]]);
+    } catch {
+      agent.exec("git", args); // Nothing was printed.
+    }
+  }
+}
 
 describe("first use on a machine", { concurrency: 6 }, () => {
   test("a fresh machine is checked, gets recommended agents, and is not asked again", async (t) => {
@@ -142,7 +163,11 @@ describe("first use on a machine", { concurrency: 6 }, () => {
     assert.match(await w.lead.tl("setup"), /^UNKNOWN {2}GitHub CLI is installed, .* gh auth login/m);
     assert.match(await gh(w, { status: 0, stdout: "ok" }).tl("setup"), /^OK {7}GitHub CLI, signed in$/m);
     await lead.refuses(["config", "builder", "codex"], /is not an agent/);
-    assert.match(await lead.tl("config builder"), /gpt-6\.3-astra/, "a mistake does not replace what was saved");
+    for (const read of ["config builder", "config builder --global", "config", "config --global"])
+      assert.match(await lead.tl(read), /gpt-6\.3-astra/, "a mistake does not replace what was saved");
+    await lead.tl("config parallel 3 --global");
+    await lead.refuses("config parallel many --global", /must be a number above 0/);
+    assert.equal(await lead.tl("config parallel --global"), "3");
   });
 
   test("an installation is checked with its hooks and its recovery tool", async (t) => {
@@ -163,7 +188,15 @@ describe("first use on a machine", { concurrency: 6 }, () => {
     const call = (await setup({})).match(/^MISSING .* With the owner's OK call t3_mcp_server_update (.*)$/m)[1];
     assert.deepEqual(JSON.parse(call), entry, "it is registered as the installer says");
     for (const change of [{ enabled: false }, { command: join(w.dir, "gone/node") }])
-      assert.match(await setup({ teamlead: { ...entry.server, ...change } }), /^MISSING .*it is off or starts/m);
+      assert.match(await setup({ teamlead: { ...entry.server, ...change } }), /^MISSING .*(is off or|does not start)/m);
+    const other = { ...entry.server, command: execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim() };
+    for (const server of [{ ...entry.server, command: "node-uninstalled" }, other])
+      assert.match(await setup({ teamlead: server }), /^MISSING .*does not start\. .*t3_mcp_server_update/m);
+    assert.match(await setup({ teamlead: { ...entry.server, command: "node" } }), /^UNKNOWN .*through the PATH/m);
+    const script = entry.server.args[0];
+    fs.renameSync(script, `${script}.away`);
+    assert.match(await setup({ teamlead: entry.server }), /^MISSING {2}The recovery tool's script is gone/m);
+    fs.renameSync(`${script}.away`, script);
     assert.match(await setup({ teamlead: { url: "https://example.com" } }), /for something else\. Ask the owner\.$/m);
     fs.writeFileSync(join(w.home, ".codex/hooks.json"), "{}");
     fs.appendFileSync(join(w.home, ".agents/skills/teamlead-v2/docs.mjs"), "// edited\n");
@@ -207,15 +240,84 @@ describe("first use on a machine", { concurrency: 6 }, () => {
     // The commands work on a machine that has none of this yet.
     const commands = input.message.match(/^git config --global teamlead.*$/gm);
     assert.equal(commands.length, 3);
-    const other = join(w.dir, "other-home");
-    fs.mkdirSync(other);
-    const env = { HOME: other, USERPROFILE: other };
-    const there = w.agent("other", w.dir, env);
+    const there = home(w, "other-home");
     for (const command of commands) there.exec("git", words(command).slice(1));
     assert.equal(
       there.exec("git", ["config", "--global", "teamlead.judge"]),
       w.gitIn(w.dir, "config", "--global", "teamlead.judge") + "\n",
     );
+  });
+
+  test("what it prints works in a folder without a repository", async (t) => {
+    const w = fresh(t);
+    const outside = w.agent("lead-thread", w.dir);
+    const out = await outside.tl("setup", { providers: [codex, claude], servers: {}, links: [] });
+    assert.equal(save(outside, out), 3);
+    for (const read of ["config builder", "config builder --global", "config --global"])
+      assert.match(await outside.tl(read), /codex gpt-6\.3-astra high, claudeAgent/);
+    await outside.refuses("config land sometimes --global", /teamlead\.land must be one of/);
+    await outside.refuses(["config", "builder", "codex gpt-6.3-astra"], /inside a Git repository/);
+  });
+
+  test("lists in a file that the Git settings include count as chosen, here and on another machine", async (t) => {
+    const w = fresh(t);
+    const include = (agent, text) => {
+      fs.writeFileSync(join(agent.shell.HOME, "models"), text);
+      agent.exec("git", ["config", "--global", "include.path", "~/models"]);
+    };
+    include(w.lead, '[teamlead]\n\tbuilder = "codex gpt-6.3-astra high"\n');
+    const found = {
+      providers: [codex, claude],
+      servers: {},
+      links: [{ ...desktop, servers: {}, providers: [codex, claude] }],
+    };
+    const out = await w.lead.tl("setup", found);
+    assert.match(out, /^builder: codex gpt-6\.3-astra high$/m);
+    assert.doesNotMatch(out, /config --global builder/);
+    assert.equal(save(w.lead, out), 2);
+    const there = home(w, "desktop");
+    include(there, "[teamlead]\n\treviewer = none\n");
+    obey(there, await w.lead.tl(["sync", "Desktop", "Yes"], found));
+    const set = (role) => there.exec("git", ["config", `teamlead.${role}`]).trim();
+    assert.equal(set("reviewer"), "none");
+    assert.equal(set("builder"), "codex gpt-6.3-astra high", "the included list is copied like any other");
+  });
+
+  test("one provider with models of several makers gives an independent review", async (t) => {
+    const w = fresh(t, { files: TESTED });
+    const out = await w.lead.tl("setup", { providers: [cursor], servers: {}, links: [] });
+    assert.match(out, /^OK {7}Models of 2 makers$/m);
+    assert.equal(save(w.lead, out), 3);
+    const shown = await w.lead.tl("plan", plan);
+    assert.match(shown, /\| claude-opus-5-5 high \| grok-4\.6 high \|/);
+    assert.doesNotMatch(shown, /same maker/);
+  });
+
+  test("a machine that got its lists from another one is still checked once", async (t) => {
+    const w = fresh(t);
+    save(w.lead, await w.lead.tl("setup", { providers: [codex, claude], servers: {}, links: [] }));
+    const run = (...args) => execFileSync(process.execPath, [INSTALLER, ...args], { env: w.env, encoding: "utf8" });
+    run();
+    assert.match(await w.lead.tl([]), /FIRST USE ON THIS MACHINE\. The agents are chosen/);
+    await w.lead.tl("setup");
+    assert.match(await w.lead.tl([]), /FIRST USE ON THIS MACHINE/, "T3 was not asked yet");
+    assert.match(
+      await w.lead.tl("setup", { providers: [codex, claude], servers: {}, links: [] }),
+      /^MISSING {2}The recovery tool in T3 Code\./m,
+    );
+    assert.doesNotMatch(await w.lead.tl([]), /FIRST USE ON THIS MACHINE/);
+    run();
+    assert.doesNotMatch(await w.lead.tl([]), /FIRST USE ON THIS MACHINE/, "an update asks nothing again");
+  });
+
+  test("a linked machine that may only be read is not offered the lists", async (t) => {
+    const w = fresh(t);
+    const link = { ...desktop, access: "read-only", servers: {}, providers: [codex] };
+    const found = { providers: [codex], servers: {}, links: [link] };
+    const out = await w.lead.tl("setup", found);
+    assert.doesNotMatch(out, / sync /);
+    save(w.lead, out);
+    await w.lead.refuses(["sync", "Desktop", "Yes"], /only allows read-only/, found);
   });
 
   test("JSON in another form is refused with the form to use", async (t) => {
@@ -247,7 +349,7 @@ describe("first use in a project", { concurrency: 6 }, () => {
     assert.match(shown, /First TeamLead plan in this project/);
     assert.match(shown, /^- CI: \.github\/workflows\/ci\.yml\. Review rules in the project: \.github\/CODEOWNERS\.$/m);
     assert.match(shown, /^- Notes for later runs stay on this machine/m);
-    assert.match(shown, /^- Open question: The checks do not run the project's build\. Should they\?$/m);
+    assert.match(shown, /^- Open question: The checks do not run the build of package\.json\. Should they\?$/m);
     assert.match(shown, /^- Open question: \.github\/CODEOWNERS can mean/m);
     assert.match(await w.lead.tl([]), /Open question: The checks/, "a lead that lost the plan gets all of it again");
     await w.lead.tl(["config", "check", "sh check.sh && npm run build"]);
@@ -312,6 +414,78 @@ describe("first use in a project", { concurrency: 6 }, () => {
     for (const [name, value] of Object.entries({ land: "local", base: "main", setup: "none", check: "sh check.sh" }))
       await w.lead.tl(["config", name, value]);
     assert.doesNotMatch(await w.lead.tl("plan", plan), /Open question/);
+  });
+
+  test("questions are asked for each package that TeamLead installs or checks", async (t) => {
+    const w = world(t, {
+      files: {
+        "package.json": scripts({ test: "sh check.sh", build: "true" }),
+        "client/package.json": scripts({ build: "true" }),
+        "client/package-lock.json": "{}",
+        "client/yarn.lock": "",
+      },
+    });
+    w.git("config", "--unset", "teamlead.check");
+    const out = await w.lead.tl("plan", plan);
+    assert.match(out, /Open question: client\/package-lock\.json and client\/yarn\.lock belong to different/);
+    assert.match(out, /Open question: The checks do not run the build of package\.json\./);
+    assert.match(await w.lead.tl([]), /config check '.*npm run test && npm run build'/);
+  });
+
+  test("nothing is installed before the owner said with which package manager", async (t) => {
+    const files = {
+      "package.json": JSON.stringify({
+        name: "app",
+        version: "1.0.0",
+        scripts: { test: "sh check.sh", postinstall: "node -e \"fs.writeFileSync(process.env.HOME + '/ran', '')\"" },
+      }),
+      "package-lock.json": JSON.stringify({
+        name: "app",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        packages: { "": { name: "app", version: "1.0.0", hasInstallScript: true } },
+      }),
+      "pnpm-lock.yaml": "",
+    };
+    const w = world(t, { files });
+    w.git("config", "--unset", "teamlead.check");
+    await w.lead.tl("plan", plan);
+    await new Promise((done) => setTimeout(done, 3000)); // A check would begin within this time.
+    assert.deepEqual(jobs(w), []);
+    assert.ok(!fs.existsSync(join(w.home, "ran")));
+    await w.lead.tl(["config", "setup", "npm ci"]);
+    await w.lead.tl("plan", plan);
+    await basePassed(w);
+    assert.ok(fs.existsSync(join(w.home, "ran")), "the base is checked as soon as the setup is settled");
+  });
+
+  test("approving plans by itself does not answer an open question", async (t) => {
+    const files = { ".github/CODEOWNERS": "* @acme\n" };
+    const w = world(t, { github: true, files, settings: { approve: "auto", check: "none" } });
+    const out = await w.lead.tl("plan", plan);
+    assert.match(out, /Open question: \.github\/CODEOWNERS/);
+    assert.match(out, /does not answer the open questions/);
+    assert.equal(w.run().phase, "draft");
+    await w.lead.tl("config land ask");
+    const again = await w.lead.tl("plan", plan);
+    assert.match(again, /waits for your OK to merge[\s\S]*approves plans automatically/);
+    assert.doesNotMatch(again, /pen question/);
+    assert.equal(w.run().phase, "active");
+    assert.equal(w.run().agreed[w.root].land, "ask");
+  });
+
+  test("the end of a run asks for notes only where Git leaves them alone", async (t) => {
+    const ends = async (files) => {
+      const w = world(t, { files });
+      await w.lead.tl("plan", plan);
+      await w.lead.tl(["approve", "Yes"]);
+      await w.lead.tl(["drop", "a", "Not needed"]);
+      return w.lead.tl("go");
+    };
+    assert.match(await ends({}), /FINISHED[\s\S]*add it to .*MEMORY\.md/);
+    const visible = await ends({ ".gitignore": "!.teamlead/memory/\n!.teamlead/memory/**\n" });
+    assert.match(visible, /FINISHED[\s\S]*Write no project notes/);
+    assert.doesNotMatch(visible, /MEMORY\.md/);
   });
 
   test("a project without a known check names the CI that can show it", async (t) => {

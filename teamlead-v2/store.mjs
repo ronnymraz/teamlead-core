@@ -24,6 +24,9 @@ export function workingFolder() {
 /** Where the agent ran this command. With -C the working folder becomes the project that holds the run. */
 export const startedIn = workingFolder();
 
+/** There from the first installation until `tl setup` has looked at the machine. */
+export const UNCHECKED = join(homedir(), ".agents", "teamlead-v2-unchecked");
+
 /** An expected failure. The CLI prints its message without a stack and exits 1. */
 export class Problem extends Error {}
 export function fail(message) {
