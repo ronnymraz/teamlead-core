@@ -20,10 +20,14 @@ export const SETTINGS = {
   minutes: "when to stop a check that hangs",
 };
 
-/** What was set for a repository and for every project. */
-export function savedSettings(repo) {
+export const ROLES = ["builder", "reviewer", "judge"];
+/** The roles for which nobody has chosen agents yet. */
+export const unchosen = (saved) => ROLES.filter((role) => !saved[role]);
+
+/** What was set for a repository and for every project, or with the scope "--global" only the latter. */
+export function savedSettings(repo, ...scope) {
   const saved = {};
-  for (const entry of tryGit(repo, "config", "-z", "--get-regexp", "^teamlead\\.").out.split("\0")) {
+  for (const entry of tryGit(repo, "config", ...scope, "-z", "--get-regexp", "^teamlead\\.").out.split("\0")) {
     const [key, ...value] = entry.split("\n");
     if (key) saved[key.slice("teamlead.".length)] = value.join("\n").trim();
   }
@@ -41,8 +45,8 @@ export function settings(repo, { land, places, root, id } = {}) {
     const value = Number(saved[name] ?? fallback);
     return value > 0 ? value : fail(`teamlead.${name} must be a number above 0.`);
   };
-  const { ref, ...landing } = destination(repo, { ...saved, ...(places?.[repo] ?? (land && { land })) });
-  const found = detect(repo, ref, saved);
+  const landing = destination(repo, { ...saved, ...(places?.[repo] ?? (land && { land })) });
+  const found = detect(repo, landing.ref, saved);
   const command = (name) => (saved[name] === "none" ? null : saved[name] || found[name]);
   return {
     repo,
@@ -86,6 +90,12 @@ function destination(repo, saved) {
   if (saved.land === "local") remote = null;
   const { url, github, to } = remote ? destinationOf(repo, remote) : {};
   const hints = [];
+  const unclear = []; // What was settled by convention: a question for the owner, and the setting that answers it.
+  if (remotes.length > 1 && !saved.remote && saved.land !== "local" && !remotes.includes(followed("remote")))
+    unclear.push([
+      `There are several remotes (${remotes.join(", ")}) and the branch that is checked out follows none of them. ${remote ? `${remote} was taken by its name.` : "Changes land on the local branch until one is chosen."} Which one should changes land on?`,
+      tlConfig(repo, "remote NAME"),
+    ]);
   if (remote && !github && !saved.land) {
     hints.push(
       `${remote} (${url}) is not on GitHub, so changes land on the local branch and nothing is pushed. To push them: ${tlConfig(repo, "land push")}`,
@@ -102,6 +112,11 @@ function destination(repo, saved) {
     (remote === followed("remote") && followed("merge").replace("refs/heads/", "")) ||
     branch ||
     fail(`Cannot tell which branch of ${repo} changes land on. Set it with: ${tlConfig(repo, "base BRANCH")}`);
+  if (!saved.base && !pointer && branch !== base)
+    unclear.push([
+      `${remote ? `Git does not know the default branch of ${remote} here` : "No base branch is set"}, and ${branch || "no branch"} is checked out, so ${base} was taken by its name. Should changes land on it?`,
+      tlConfig(repo, "base BRANCH"),
+    ]);
   // The project is read from the branch that changes land on. The owner's checkout can be on any other one.
   const ref = has(prefix + base) ? prefix + base : "HEAD";
   const deploys = github ? deployment(repo, ref) : null;
@@ -126,7 +141,7 @@ function destination(repo, saved) {
     if (tryRun("gh", ["--version"]).code)
       fail(`Landing by pull request needs the GitHub CLI (gh). Install it or use: ${tlConfig(repo, "land local")}`);
   }
-  return { remote, base, ref, land, github: github ?? null, to: remote ? to : null, hints };
+  return { remote, base, ref, land, github: github ?? null, to: remote ? to : null, hints, unclear };
 }
 
 function deployment(repo, ref) {
@@ -270,6 +285,50 @@ export function detect(repo, ref = "HEAD", saved = {}) {
   return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };
 }
 
+const CI =
+  /^(\.github\/workflows\/[^/]+\.ya?ml|\.gitlab-ci\.yml|\.circleci\/config\.yml|azure-pipelines\.yml|bitbucket-pipelines\.yml|\.buildkite\/pipeline\.ya?ml|\.travis\.yml|Jenkinsfile)$/;
+const REVIEW =
+  /^((\.github\/|docs\/)?(CODEOWNERS|PULL_REQUEST_TEMPLATE(\.md|\/.+))|\.coderabbit\.ya?ml|(\.github\/|\.mergify\/)?\.?mergify\.yml|\.claude\/approvals\.yml)$/i;
+const INSTRUCTIONS =
+  /(^|\/)(AGENTS|CLAUDE|GEMINI)\.md$|^(\.github\/)?(CONTRIBUTING|README|copilot-instructions)(\.\w+)?$/i;
+
+/** What a lead has to know about a project that is new to TeamLead, and what only its owner can settle. */
+export function survey(config) {
+  const { repo, ref, saved, check, land } = config;
+  const tracked = tryGit(repo, "ls-tree", "-r", "-z", "--name-only", ref).out.split("\0").filter(Boolean);
+  const own = tracked.filter((file) => !FOREIGN.test(file));
+  // Some owners keep their instructions out of Git, and a lead in the main checkout can still read them.
+  const local = fs.readdirSync(repo).filter((file) => INSTRUCTIONS.test(file));
+  const read = [...new Set([...local, ...own, ...tracked.filter((file) => file.startsWith(".github/"))])].filter(
+    (file) => INSTRUCTIONS.test(file),
+  );
+  if (own.some((file) => file.startsWith("docs/"))) read.push("docs/");
+  const ci = tracked.filter((file) => CI.test(file));
+  const review = tracked.filter((file) => REVIEW.test(file));
+  const open = [...config.unclear];
+  const manifest = own.includes("package.json") ? JSON.parse(tryGit(repo, "show", `${ref}:package.json`).out) : {};
+  const locks = Object.keys(LOCKFILES).filter((file) => own.includes(file));
+  const managers = [...new Set(locks.map((file) => LOCKFILES[file].run))];
+  const named = managers.find((name) => manifest.packageManager?.startsWith(name + "@"));
+  if (managers.length > 1 && !saved.setup && !named)
+    open.push([
+      `${locks.join(" and ")} belong to different package managers. Which one does the project use?`,
+      `${tlConfig(repo, 'setup "..."')} and ${tlConfig(repo, 'check "..."')}`,
+    ]);
+  const run = named ?? managers[0] ?? "npm";
+  if (manifest.scripts?.build && check && !saved.check && !check.includes(`${run} run build`))
+    open.push([
+      "The checks do not run the project's build. Should they?",
+      `${process.platform === "win32" ? "in Git Bash " : ""}${tlConfig(repo, `check ${quote(`${check} && ${run} run build`)}`)}`,
+    ]);
+  if (review.length && land === "pr" && !saved.land)
+    open.push([
+      `${review.join(", ")} can mean that people review pull requests. TeamLead merges as soon as GitHub allows it. Should it leave merging to them?`,
+      tlConfig(repo, "land ask"),
+    ]);
+  return { read, ci, review, open };
+}
+
 const EFFORT = {
   codex: "reasoningEffort",
   claudeAgent: "effort",
@@ -317,3 +376,13 @@ export function agentName(agent) {
 }
 
 export const delegateTarget = ({ provider, model, options }) => ({ providerInstanceId: provider, model, options });
+
+/** Writes an agent for the settings. Providers name their effort option differently, some even for each model. */
+export const agentText = ({ provider, model, options }) =>
+  [
+    provider,
+    model,
+    ...Object.entries(options).map(([key, value]) =>
+      key === (EFFORT[provider] ?? "effort") ? value : `${key}=${value}`,
+    ),
+  ].join(" ");

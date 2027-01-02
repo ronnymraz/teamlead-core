@@ -4,6 +4,9 @@ import { cli, nativePath, Problem, read, thisThread, workingFolder } from "./sto
 
 const HELP = `Lead
   tl                          where the run stands, or how this project is set up
+  tl setup [FILE]             check this machine and recommend agents. Changes nothing
+  tl sync "MACHINE" "their words" [FILE]
+                              copy the agent lists to a linked machine that the owner named
   tl plan [FILE]              propose changes, or add some to a run in progress
   tl approve "their words"    the owner's OK to a plan
                               [--plan CODE --via "agent"] passed on by another agent
@@ -108,6 +111,10 @@ async function main([...args]) {
   switch (command) {
     case "status":
       return (await lead()).overview();
+    case "setup":
+      return (await import("./setup.mjs")).setup(await json(rest));
+    case "sync":
+      return (await import("./setup.mjs")).sync(first, more[0], await json(more.slice(1)));
     case "plan":
       return (await lead()).plan(await json(rest));
     case "approve":

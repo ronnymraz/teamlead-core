@@ -6,7 +6,7 @@ Use TeamLead in [T3 Code](https://github.com/pingdotgg/t3code) to split a job ac
 
 The agent in that chat leads the run. It might ask whether the CSV should include every order or just the ones that match the filter. If both features use the same query, the lead can have one agent fix the query first and another build the export on top of it. Independent changes run in parallel, each in its own Git worktree.
 
-By default, you get a plan to approve before anyone starts editing. Check what counts as done, which models will build and review each change, and where the code will go. Look for **waits for your OK to merge**. You can ask for a revision or reply in the same chat.
+The first time you use TeamLead on a computer, the lead also checks the setup and [recommends agents](#your-first-session). After that, by default, you get a plan to approve before anyone starts editing. Check what counts as done, which models will build and review each change, and where the code will go. Look for **waits for your OK to merge**. You can ask for a revision or reply in the same chat.
 
 > Looks good. Go ahead with both changes. The CSV should match the filtered list.
 
@@ -28,11 +28,34 @@ cd teamlead-core
 node install.mjs
 ```
 
-The installer adds the skill for Codex, Claude Code, Gemini and Grok. Paste the request it prints into a T3 Code chat with full access to register the recovery tool. Restart open agent sessions. In Codex, review and trust the installed [hooks](https://developers.openai.com/codex/hooks/) with `/hooks`. On Windows use PowerShell for the Codex session and Git Bash for [Claude Code hooks](https://code.claude.com/docs/en/hooks).
+The installer adds the skill for Codex, Claude Code, Gemini and Grok. Paste the request it prints into a T3 Code chat with full access to register the recovery tool, or let the lead offer it in your first session. Restart open agent sessions. In Codex, review and trust the installed [hooks](https://developers.openai.com/codex/hooks/) with `/hooks`. On Windows use PowerShell for the Codex session and Git Bash for [Claude Code hooks](https://code.claude.com/docs/en/hooks).
+
+### Your first session
+
+Open your project in T3 Code and send the prompt at the top of this page with a task of your own. If no agents are saved yet, the lead runs `tl setup` before it plans. It asks T3 Code for your providers, models and effort levels, and reports what is `OK`, `MISSING` or `UNKNOWN` with a remedy for each.
+
+- Node.js, Git and the GitHub CLI, including whether `gh` is signed in. On Windows also Git's `sh` and PowerShell.
+- TeamLead's installed files, its hooks and the recovery tool.
+- Machines you have linked in T3 Code. One that is offline is listed as unknown and holds nothing up.
+- Recommended lists of builders, reviewers and judges, from different companies where your providers allow it.
+
+> Use those lists for all my projects, and register the recovery tool.
+
+The lead saves only what you agree to and keeps lists you have already set. It doesn't install anything, sign in or register a tool without your OK. If you want the same lists on a linked machine, name it.
+
+> Copy the agent lists to my desktop.
+
+The lead checks that the desktop offers those models, then starts a chat there that saves the lists. Lists already saved on the desktop stay as they are, and sign-ins are never copied. Install TeamLead itself on each machine where you want to lead runs.
+
+The first plan in each project has an extra section. It names the CI files and review rules found there, says where notes are kept and asks about anything TeamLead can't settle from the files, such as which of two remotes to use, whether the checks should run the build or who merges when the project has a `CODEOWNERS` file. Answer those with your OK. The lead saves your answers as [settings](#settings).
+
+> Yes, run the build too, and leave merging to me. Otherwise go ahead.
+
+An answer that changes the plan gets you a revised one to approve. Once you've approved a plan, later sessions in that project start with the plan. Your other projects reuse the saved agents. To repeat the machine check, ask the lead to run `tl setup`.
 
 ### Choose your agents
 
-Set all three lists once for your Git user on this machine. Use provider IDs, models and effort levels available in your T3 Code setup. Ask the agent to list them if you're unsure. Here's a configuration for three providers.
+You can set the lists yourself instead, before the first session or at any time. They apply to your Git user on this machine. Use provider IDs, models and effort levels available in your T3 Code setup. Here's a configuration for three providers.
 
 ```sh
 git config --global teamlead.builder  "codex gpt-6.3-astra high, claudeAgent claude-opus-5-6 high"
@@ -47,8 +70,6 @@ Switch to the project you want to change. To override a default in that reposito
 ```sh
 git config teamlead.land ask
 ```
-
-Open the project in T3 Code and send the prompt at the top of this page with a task of your own.
 
 ## Project memory
 
@@ -70,7 +91,7 @@ Linked worktrees share the files in the project's main checkout. A separate clon
 
 ```text
 .teamlead/
-  memory/MEMORY.md    notes the lead writes when useful
+  memory/MEMORY.md    notes for the next lead, an empty page after the first plan
   rules.md            optional instructions you write for agents
   runs/
     <id>.json         one record per run
@@ -78,7 +99,7 @@ Linked worktrees share the files in the project's main checkout. A separate clon
     active            IDs of open runs, removed when the last one ends
 ```
 
-`tl` writes `runs/` automatically and puts a `.gitignore` there. It normally excludes `memory/` through Git's local `info/exclude` unless the project already tracks files there. Check before sharing either folder. Run records can include local paths, tasks and quoted approvals. Settings live in local or global Git config. Check logs and results live in the [cache](#worktrees-and-cache).
+`tl` writes `runs/` automatically and puts a `.gitignore` there. With a project's first plan it starts `memory/MEMORY.md` if there is none. It excludes `memory/` through Git's local `info/exclude`. If the project already tracks files there, it leaves the folder alone. Check before sharing either folder. Run records can include local paths, tasks and quoted approvals. Settings live in local or global Git config. Check logs and results live in the [cache](#worktrees-and-cache).
 
 ## Review
 
@@ -90,7 +111,7 @@ A clean review skips the judge. Otherwise the judge decides which blocking findi
 
 ## Settings
 
-Ask the lead to show the settings or run `git config --get-regexp '^teamlead\.'` in your project to see saved values. TeamLead detects setup and checks from the project files and shows the commands in the plan. If it can't find a check, set one before planning. For an npm project with a lockfile and lint and test scripts, you could use these settings.
+Ask the lead to show the settings or run `git config --get-regexp '^teamlead\.'` in your project to see saved values. TeamLead detects setup and checks from the project files and shows the commands in the plan. If it can't find a check, the lead needs one from you before planning. For an npm project with a lockfile and lint and test scripts, you could use these settings.
 
 ```sh
 git config teamlead.setup 'npm ci'
@@ -140,7 +161,7 @@ node "$tl" -C 'C:/Projects/My App' status
 node "$tl" -C 'C:/Projects/My App' plan 'C:/Temp/my plan.json'
 ```
 
-`plan FILE`, `verdict RUN/ID FILE`, `verdict RUN/ID risk FILE` and `ruling RUN/ID FILE` accept UTF-8 JSON with or without a BOM and with LF or CRLF endings. In Windows PowerShell use `Set-Content -Encoding utf8`. Keep submissions outside the checkout. Relative paths start in the folder given to `-C`. Use forward slashes in JSON, as in `"repo": "C:/Projects/My App"`. Omit the file to read standard input, including a Unix here-document. Paste suggestions marked **in Git Bash** there to preserve nested quotes.
+`setup FILE`, `plan FILE`, `verdict RUN/ID FILE`, `verdict RUN/ID risk FILE` and `ruling RUN/ID FILE` accept UTF-8 JSON with or without a BOM and with LF or CRLF endings. In Windows PowerShell use `Set-Content -Encoding utf8`. Keep submissions outside the checkout. Relative paths start in the folder given to `-C`. Use forward slashes in JSON, as in `"repo": "C:/Projects/My App"`. Omit the file to read standard input, including a Unix here-document. Paste suggestions marked **in Git Bash** there to preserve nested quotes.
 
 ### Worktrees and cache
 
@@ -181,7 +202,7 @@ For test output, open **Core (macOS)** or the failed **Windows shard** in Action
 
 Tests use temporary homes, real Git repositories and stand-ins for T3 and GitHub. They cover installation, updates, rollback, removal, hooks and runs from planning through landing. Verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live PR separately.
 
-Start with [tl.mjs](teamlead-v2/tl.mjs) for the commands. [lead.mjs](teamlead-v2/lead.mjs), [worker.mjs](teamlead-v2/worker.mjs) and [land.mjs](teamlead-v2/land.mjs) implement the run. [text.mjs](teamlead-v2/text.mjs) and [SKILL.md](teamlead-v2/SKILL.md) contain the agent instructions.
+Start with [tl.mjs](teamlead-v2/tl.mjs) for the commands. [setup.mjs](teamlead-v2/setup.mjs) checks a machine and recommends agents, and shares [installation.mjs](teamlead-v2/installation.mjs) with the installer. [lead.mjs](teamlead-v2/lead.mjs), [worker.mjs](teamlead-v2/worker.mjs) and [land.mjs](teamlead-v2/land.mjs) implement the run. [text.mjs](teamlead-v2/text.mjs) and [SKILL.md](teamlead-v2/SKILL.md) contain the agent instructions.
 
 ## License
 

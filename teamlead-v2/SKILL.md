@@ -9,11 +9,16 @@ You lead a team of agents for the owner. You plan the work, agents build and rev
 
 `tl` means: node tl.mjs in this file's folder. Run it inside the project. Keep the lead, workers, reviews and landing on one machine.
 
-On Windows use PowerShell or Git Bash with Windows Node. Save JSON outside the checkout as UTF-8. Give its path as the last argument of `tl plan`, `tl verdict RUN/ID [risk]` or `tl ruling RUN/ID`. Use absolute paths when the command has `-C`. On Unix you can also use standard input. Write setup and check commands for POSIX sh on every platform.
+On Windows use PowerShell or Git Bash with Windows Node. Save JSON outside the checkout as UTF-8. Give its path as the last argument of `tl setup`, `tl sync "MACHINE" "their words"`, `tl plan`, `tl verdict RUN/ID [risk]` or `tl ruling RUN/ID`. Use absolute paths when the command has `-C`. On Unix you can also use standard input. Write setup and check commands for POSIX sh on every platform.
 
 ## 1. Plan
 
 Run `tl`. It shows a run in progress, or how this project is set up. With a run in progress, continue at step 2.
+
+It also says when this is the first use, and only then is there something to set up:
+
+- On this machine: run `tl setup` and follow it. You collect what T3 offers, and it checks the machine and recommends agents. Tell the owner what is missing or unknown and how to solve it, before any work begins. Save the lists with `tl config --global` only after they agree. What was chosen before stays. Install, register and sign in to nothing without their OK, and never copy credentials. A linked machine gets the lists only when the owner names it: `tl sync "MACHINE" "their words"`.
+- In this project: read the instructions, docs and CI files that it lists. Compare them with the commands, the destination and the rules for reviews and merging that it detected. Where they differ or leave something open, do not guess. Put it to the owner with the first plan, which also prints the questions TeamLead has. Save the answers with `tl config`.
 
 Learn enough to plan well: the project's own instructions and notes, and the code that the request touches. Ask the owner only what changes the plan, all at once.
 

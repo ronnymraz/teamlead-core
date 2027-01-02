@@ -2,9 +2,19 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentName, parseAgent, savedSettings, SETTINGS, settings } from "./config.mjs";
+import {
+  agentName,
+  parseAgent,
+  parseAgents,
+  ROLES,
+  savedSettings,
+  SETTINGS,
+  settings,
+  survey,
+  unchosen,
+} from "./config.mjs";
 import { plannedDocs } from "./docs.mjs";
 import { vacate } from "./folders.mjs";
 import { cleanEnv, contains, exclude, git, MOVE_RUN, tryGit } from "./git.mjs";
@@ -39,6 +49,7 @@ import {
   mainCheckout,
   now,
   openRuns,
+  Problem,
   projectsOf,
   read,
   thisThread,
@@ -120,28 +131,71 @@ export function overview() {
   const lines = shown.map((run) => {
     // What the owner has not agreed to is shown as a plan, because a lead that lost it has to put it before them again.
     const changes = run.lead === me ? unapproved(run) : [];
-    const plan = changes.length ? [text.planTable({ ...run, changes }, (repo) => settings(repo, run))] : [];
+    const plan = changes.length
+      ? [
+          text.planTable({ ...run, changes }, (repo) => settings(repo, run)),
+          ...(isNew(root) ? firstPlan(root, run) : []),
+        ]
+      : [];
     return [...plan, ...(plan.length && run.phase === "draft" ? [] : [summary(run)])].join("\n\n");
   });
   if (mine.length) return [...lines, `\nNext: ${onward(mine[0])}`].join("\n");
-  const config = settings(root);
-  const agents = (key) => config[key].map(agentName).join(", then ") || config.saved[key] || "not set";
+  const roles = unchosen(savedSettings(root));
   const memory = read(notesOf(root));
   const rules = join(root, ".teamlead/rules.md");
   return [
     ...(lines.length ? [...lines, "These runs belong to other T3 threads.\n"] : [`No open run in ${root}.`]),
-    ...(memory === null
+    ...(roles.length ? [text.newMachine(roles)] : []),
+    ...(memory === null || memory === text.NOTES
       ? []
       : [`Project notes: ${notesOf(root)} (${Buffer.byteLength(memory)} bytes). Read them before planning.`]),
     ...(fs.existsSync(rules) ? [`Project rules: ${rules}. Read them before planning.`] : []),
+    ...projectSetup(root),
+    `\nPlan with: ${text.planExample()}`,
+  ].join("\n");
+}
+
+/** How a project is set up. A new machine can lack a program for it, and then the lead still has to learn what to do. */
+function projectSetup(root) {
+  let config;
+  try {
+    config = settings(root);
+  } catch (error) {
+    if (!(error instanceof Problem)) throw error;
+    return [`Before planning, this has to be settled: ${error.message}`];
+  }
+  const agents = (key) => config[key].map(agentName).join(", then ") || config.saved[key] || "not set";
+  return [
+    ...(isNew(root) ? [text.newProject(config, survey(config))] : []),
     `Checks: ${config.check ?? "none found"}${config.saved.check ? "" : " (detected)"}`,
     `Setup: ${config.setup ?? "none"}${config.saved.setup ? "" : " (detected)"}`,
     `Changes land on ${config.remote ? config.remote + "/" : "the local branch "}${config.base} (${config.land})`,
     `Builders: ${config.saved.builder ?? "not set"}${config.builder.length > 1 ? " (choose one for each change)" : ""}`,
     `Reviews: ${agents("reviewer")}. Judges: ${agents("judge")}.`,
     ...config.hints.map((hint) => `Note: ${hint}`),
-    `\nPlan with: ${text.planExample()}`,
-  ].join("\n");
+  ];
+}
+
+/** Whether no plan was ever approved in a project. A run that cannot be read was made by someone who set it up. */
+const isNew = (root) =>
+  listRuns(root).every((row) => {
+    try {
+      return loadRun(root, row.id).approvals.length === 0;
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      return false;
+    }
+  });
+
+/** What the owner sees about the project with its first plan, and never again once they agreed to one. */
+function firstPlan(root, run) {
+  const places = repos(run);
+  const surveys = places.map((repo) => ({
+    ...survey(settings(repo, { land: run.land })),
+    name: places.length > 1 ? `${repo}: ` : "",
+    notes: repo === root && text.notesPlace(notesStatus(root)),
+  }));
+  return [text.firstPlan(surveys), ...text.openQuestions(surveys).map((entry) => `For you: ${entry}`)];
 }
 
 const today = () => {
@@ -186,13 +240,16 @@ export async function plan(input) {
   if (started && parsed.land) repos(left(open)).forEach(configOf); // It is for everything that has not landed yet.
   for (const change of parsed.changes) {
     const { check, saved } = configOf(change.repo);
-    if (check === null && !saved.check)
+    if (check === null && !saved.check) {
+      const { ci } = survey(configOf(change.repo));
       fail(
-        `No check command was found in ${change.repo}. Set the one that proves the project works: ${text.tlConfig(change.repo, 'check "npm test"')}\nIf there really is none, use: ${text.tlConfig(change.repo, "check none")}`,
+        `No check command was found in ${change.repo}.${ci.length ? ` Its CI can show what the project runs: ${ci.join(", ")}.` : ""} Set the one that proves the project works: ${text.tlConfig(change.repo, 'check "npm test"')}\nIf there really is none, use: ${text.tlConfig(change.repo, "check none")}`,
       );
+    }
     assign(change, configOf(change.repo));
   }
   const auto = savedSettings(root).approve === "auto";
+  const first = isNew(root);
   let id = open?.id;
   if (open) {
     await update(root, id, (run) => {
@@ -244,6 +301,7 @@ export async function plan(input) {
     await store.createRun(root, run);
     keepNotesPrivate(root);
   }
+  if (first) startNotes(root);
   const run = loadRun(root, id);
   for (const repo of new Set(parsed.changes.filter((change) => !plannedDocs(change)).map((change) => change.repo)))
     checkInBackground(root, id, repo, String(run.approvals.length));
@@ -260,7 +318,14 @@ export async function plan(input) {
   const changes = run.changes.filter((change) => waits.includes(change) || added(change));
   const table = text.planTable(changes.length ? { ...run, changes } : left(run), configOf);
   const then = afterPlan(run, waits, auto);
-  return [table, "", ...hints.map((hint) => `For you: ${hint}`), ...(hints.length ? [""] : []), then].join("\n");
+  return [
+    table,
+    "",
+    ...(first ? firstPlan(root, run).flatMap((part) => [part, ""]) : []),
+    ...hints.map((hint) => `For you: ${hint}`),
+    ...(hints.length ? [""] : []),
+    then,
+  ].join("\n");
 }
 
 /** What the lead does with a plan that was just saved. `waits` are the changes that the owner has to agree to. */
@@ -282,11 +347,29 @@ If another agent passes their OK on: ${text.tl(`approve --plan ${code} --via "it
   return lines.join("\n");
 }
 
+const MEMORY = ".teamlead/memory";
+/** Whether the project shares its notes through Git, and if not, whether Git leaves them alone. */
+function notesStatus(root) {
+  if (tryGit(root, "ls-files", "--", MEMORY).out) return "shared";
+  return tryGit(root, "check-ignore", "-q", `${MEMORY}/MEMORY.md`).code ? "visible" : "private";
+}
+
 /** Notes can hold private remarks. Keep them out of commits unless the project already tracks them. */
 function keepNotesPrivate(root) {
-  const path = ".teamlead/memory";
-  if (tryGit(root, "ls-files", "--", path).out || !tryGit(root, "check-ignore", "-q", `${path}/MEMORY.md`).code) return;
-  exclude(root, `/${path}/`);
+  if (notesStatus(root) === "visible") exclude(root, `/${MEMORY}/`);
+}
+
+/** Gives a new project an empty page for notes, unless it has one or Git would offer it for a commit. */
+function startNotes(root) {
+  keepNotesPrivate(root);
+  if (notesStatus(root) !== "private") return;
+  const file = notesOf(root);
+  fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(file, text.NOTES, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
 }
 
 /** Finds out while the owner reads the plan whether the base branch itself passes the checks. */
@@ -830,6 +913,9 @@ export function config(name, value, { global } = {}) {
   }
   if (!(name in SETTINGS)) fail(`There is no setting "${name}". Settings: ${Object.keys(SETTINGS).join(", ")}.`);
   if (value === undefined) return String(settings(root).saved[name] ?? "not set");
+  // Agents say nothing about the project, so they can be saved before the rest of it is set up.
+  const agents = ROLES.includes(name);
+  if (agents && value !== "default") parseAgents(value);
   const key = `teamlead.${name}`;
   const scope = global ? "--global" : "--local";
   const before = tryGit(root, "config", scope, "--get", key);
@@ -838,7 +924,7 @@ export function config(name, value, { global } = {}) {
   if (value === "default") remove();
   else write(value);
   try {
-    settings(root);
+    if (!agents) settings(root);
   } catch (error) {
     if (before.code) remove();
     else write(before.out);

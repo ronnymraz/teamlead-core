@@ -394,6 +394,115 @@ Correct the command (${tlConfig(repo, 'check "..."')}) or the preparation (${tlC
 export const pullRules = ({ base }) =>
   `What the project's rules ask for on a pull request, such as another review or a label, is yours to do. Its commits are not. Send what a review finds to the change's worker: ${tl('retry ID "what it found"')}. When that is done, go adds the fix to this pull request. It also merges ${base} into it when GitHub requires that.`;
 
+// First use
+
+export const THIS_MACHINE = "THIS MACHINE";
+
+export const MACHINE_FORM = `{
+  "providers": [
+    {
+      "providerInstanceId": "codex",
+      "displayName": "Codex",
+      "canRunChildTask": true,
+      "canRunCrossProviderChildTask": true,
+      "constraints": [],
+      "models": [{ "id": "gpt-6.3-astra", "options": [{ "id": "reasoningEffort", "values": ["medium", "high"], "default": "medium" }] }]
+    }
+  ],
+  "servers": { "teamlead": { "enabled": true, "command": "...", "args": ["..."] } },
+  "links": [{ "environmentId": "...", "label": "...", "status": "reachable", "lastError": null, "servers": {}, "providers": [] }]
+}`;
+
+export const discover = () => `NEXT
+Call orchestrator_capabilities, t3_mcp_servers_read and t3_environment_links. For each linked machine that is reachable, call the first two again with its environmentId. Do not wait for one that is not.
+Send what they return in this form. "providers", "servers" and "links" are the fields with these names in the results, and a linked machine gets its own "providers" and "servers". List every provider, also those that cannot run agents, and keep the order. You can leave out fields that are not shown, and models that nobody would choose. Write "..." for every value of env and headers, because these can be secrets.
+${submission(tl("setup"), MACHINE_FORM)}`;
+
+export const recommendation = (lists) => `RECOMMENDED for every project on this machine, not saved yet
+${lists.map(([role, list]) => `  ${tl(`config --global ${role} "${list}"`)}`).join("\n")}
+The first builder is the default and the plan can name another one. Reviewers and judges are taken from other makers than the builder where the lists allow it.`;
+
+export function afterSetup({ lists, links, inProject }) {
+  const names = links.map((link) => link.label ?? link.environmentId).join(", ");
+  return `NEXT
+Show the owner each line with MISSING or UNKNOWN that matters for their request, with its remedy${lists.length ? ", and the recommended agents. Change the lists first where you know more about these models or about what the owner wants" : ""}. Ask about this together with your questions about the request.
+Run only what they agree to. Install, register and sign in to nothing without their OK, and never copy a credential.${
+    names
+      ? `\nThe owner can have the saved lists copied to a linked machine (${names}). That is optional. After they name the machine, send this JSON again with: ${tl('sync "MACHINE" "their words"')}`
+      : ""
+  }
+Then ${inProject ? `continue with: ${tl("status")}` : `run ${tl("status")} in the project.`}`;
+}
+
+export const syncCall = ({ link, lists, words, agent, id }) => {
+  const rows = Object.entries(lists).map(([role, list]) => `git config --global teamlead.${role} "${list}"`);
+  const message = `The owner of this machine agreed to save these TeamLead agent lists on it. They said: "${words}"
+
+${rows.join("\n")}
+
+Before each command run git config --global --get with the same name. If that prints a value, skip the command, because what was chosen on this machine stays. Change nothing else, install nothing and sign in to nothing. Then reply with what was saved and what stayed.`;
+  const launch = call("t3_thread_launch", {
+    environmentId: link.environmentId,
+    scratch: true,
+    title: "Save TeamLead's agent lists",
+    clientRequestId: `teamlead-sync-${id.slice(0, 16)}`,
+    ...(agent ? { modelSelection: { instanceId: agent.provider, model: agent.model, options: agent.options } } : {}),
+    notifyOnCompletion: true,
+    message,
+  });
+  return `Make this call now:\n\n${launch}\n\nIt saves only these lists. T3 wakes you when it ends. Tell the owner what it reports.`;
+};
+
+export const newMachine = (roles) =>
+  `FIRST USE ON THIS MACHINE. No agents are chosen yet for: ${roles.join(", ")}. Before you plan, run ${tl("setup")}. It checks what TeamLead needs here and recommends agents.`;
+
+const some = (items, limit = 12) =>
+  items.slice(0, limit).join(", ") + (items.length > limit ? ` and ${items.length - limit} more` : "");
+
+/** For the lead, before the first plan in a project. */
+export const newProject = ({ github, base }, { read, ci, review, open }) =>
+  [
+    "FIRST USE IN THIS PROJECT. Learn how it works before you plan. The first plan shows the owner what was found.",
+    `Read: ${some(read) || "no instructions or docs were found, so look at how the code is laid out"}.`,
+    `CI: ${some(ci) || "none found"}.${ci.length ? " Compare its commands with the setup and checks below." : ""}`,
+    `Review rules: ${some(review) || "no file about them was found"}.${github ? ` Branch rules on GitHub are not read here. To see them: gh api ${argument(`repos/${github}/rules/branches/${encodeURIComponent(base)}`)}` : ""}`,
+    ...open.map(([question, command]) => `For the owner to decide: ${question} Set it with: ${command}`),
+    "When these sources disagree with what TeamLead detected, or leave something open, ask the owner. Save what they decide with config, and do not guess.",
+  ].join("\n");
+
+export const notesPlace = (status) =>
+  ({
+    shared: "Notes for later runs are in .teamlead/memory, which this project shares through Git.",
+    private: "Notes for later runs stay on this machine in .teamlead/memory, which Git ignores here.",
+    visible: "No page for notes was made, because Git does not ignore .teamlead/memory here.",
+  })[status];
+
+/** For the owner, below the first plan in a project. */
+export const firstPlan = (surveys) =>
+  [
+    "**First TeamLead plan in this project**",
+    "",
+    ...surveys.flatMap(({ name, notes, ci, review, open }) => [
+      `- ${name}CI: ${some(ci) || "none found"}. Review rules in the project: ${some(review) || "none found"}.`,
+      ...(notes ? [`- ${notes}`] : []),
+      ...open.map(([question]) => `- ${name}Open question: ${question}`),
+    ]),
+  ].join("\n");
+
+/** What the lead does about the questions in the first plan. */
+export const openQuestions = (surveys) => {
+  const open = surveys.flatMap((survey) => survey.open);
+  if (!open.length) return [];
+  return [
+    `Get an answer to each open question before you approve. Save each answer with its setting, also one that confirms what the plan says, so it is not asked again. When an answer changes the plan, send the plan again:\n${list(open.map(([question, command]) => `${question} ${command}`))}`,
+  ];
+};
+
+export const NOTES = `# Project notes
+
+What the next TeamLead lead has to know and cannot find in Git: decisions, preferences and traps. No secrets.
+`;
+
 const PLAN_FORM = `{
   "goal": "one sentence the owner will recognize",
   "changes": [

@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { dirname, join, normalize } from "node:path";
-import { fail, nativePath, tlConfig } from "./store.mjs";
+import { fail, nativePath, read, tlConfig } from "./store.mjs";
 
 /** The caller's environment without variables that would point Git at another repository. */
 export function cleanEnv(extra = {}) {
@@ -67,6 +67,7 @@ export const dirty = (dir) =>
 /** Makes Git ignore a path in every checkout of this repository, without touching a tracked file. */
 export function exclude(repo, pattern) {
   const file = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info/exclude");
+  if (read(file)?.split("\n").includes(pattern)) return;
   fs.mkdirSync(dirname(file), { recursive: true });
   fs.appendFileSync(file, `\n${pattern}\n`);
 }
