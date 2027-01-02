@@ -209,7 +209,7 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(waiting, /Checking a, b together/);
     w.mergePull(1, head);
     free(w);
-    const out = await continueLanding(w, "b", await w.lead.tl("go"));
+    const out = await continueLanding(w, "Checking b together with the current main", await w.lead.tl("go"));
     w.git("fetch", "-q");
     assert.equal(w.landed("a.txt", "origin/main"), "a");
     assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
@@ -309,7 +309,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.git("config", "core.hooksPath", "hooks");
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    const out = await continueLanding(w, "A new pull request in acme/app is under way", await w.lead.tl("go"));
+    assert.match(out, /FINISHED/);
+    assert.equal(w.github().log.filter((entry) => entry === "pr create").length, 1);
     assert.ok(fs.existsSync(join(w.dir, "pushes")), "the hook did not run");
   });
 

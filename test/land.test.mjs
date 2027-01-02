@@ -624,7 +624,7 @@ describe("landing", { concurrency: 6 }, () => {
       else w.git("reset", "-q", "--hard", before);
       free(w);
       const out = early ? await w.lead.tl("go") : await going;
-      assert.match(await continueLanding(w, "a", out), /FINISHED/);
+      assert.match(await continueLanding(w, "Checking a together with the current main", out), /FINISHED/);
       if (land === "push") w.git("fetch", "-q");
       const main = land === "push" ? "origin/main" : "main";
       assert.equal(w.landed("a.txt", main), "a");

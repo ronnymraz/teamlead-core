@@ -583,15 +583,17 @@ export const checking = (w, dir) =>
     jobs(w).some((job) => job.status === "running" && job.started && (!dir || job.dir === dir)),
   );
 
-/** Follow go once if it asked us to wait for this change's local landing check. */
-export async function continueLanding(w, id, out) {
-  const checking = out.match(
-    /\nChecking (\S+) together with the current main \(.*\)\. Run node .* go again to continue\.$/,
+/** Follow go once, only when it asks us to wait for the expected job. */
+export async function continueLanding(w, expected, out) {
+  const pending = out.match(
+    /\n(.+) \((?:starting|waiting for its turn, .*|running since .*)\)\. Run node .* go again to continue\.$/,
   );
-  if (!checking) return out;
-  assert.equal(checking[1], id, out);
+  if (!pending) return out;
+  assert.equal(pending[1], expected, out);
   assert.doesNotMatch(out, /NEEDS YOU|MAKE THESE CALLS/);
-  await until("the local check ends", () => jobs(w).every((job) => job.status !== "running"));
+  await until("the landing job ends", () => jobs(w).every((job) => job.status !== "running"));
+  // A reset can cancel the old check. Do not let another go retry a real failure.
+  for (const job of jobs(w)) if (job.exit !== null) assert.notEqual(job.status, "failed", job.log);
   return w.lead.tl("go");
 }
 
