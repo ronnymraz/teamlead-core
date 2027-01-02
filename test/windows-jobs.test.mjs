@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { locked } from "../teamlead-v2/store.mjs";
-import { begin, change, commit, free, hold, hurried, jobs, pass, until, world } from "./world.mjs";
+import { begin, calls, change, commit, free, hold, hurried, jobs, pass, until, world } from "./world.mjs";
 
 const windows = process.platform === "win32";
 
@@ -175,12 +175,16 @@ test("cancelling a base check leaves no verdict or list of usual dirty files", a
   assert.equal(check.left, undefined);
 });
 
+const heldSetup = 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done';
+
 test("an interrupted setup on main does not hold up a new launch", async (t) => {
   const w = world(t);
   await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
   await until("the first base check passes", () => jobs(w).some((job) => job.status === "passed"));
+  // The detached command can still wake up and read the new setup after its job passed.
+  await until("the plan's base check exits", () => fs.readdirSync(w.processes).length === 0);
   await w.lead.tl(["approve", "yes"]);
-  w.git("config", "teamlead.setup", 'while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done');
+  w.git("config", "teamlead.setup", heldSetup);
   hold(w);
   try {
     const base = w.lead.try(["check-base", w.root, w.run().id, w.root]);
@@ -189,10 +193,31 @@ test("an interrupted setup on main does not hold up a new launch", async (t) => 
     assert.match((await base).out, /was stopped/);
     const out = await hurried(w.lead).tl(["continue", "yes"]);
     assert.doesNotMatch(out, /Checking main again/);
+    assert.equal(calls(out, "delegate_task").length, 1);
     assert.equal(jobs(w).find((job) => job.kind === "setup").number, 1);
   } finally {
     free(w);
   }
+});
+
+test("the background base check does not restart an interrupted setup after continue", async (t) => {
+  const w = world(t, { settings: { setup: heldSetup } });
+  hold(w);
+  try {
+    await w.lead.tl("plan", { goal: "Improve the app", changes: [change("a")] });
+    await w.lead.tl(["approve", "yes"]);
+    await until("setup runs between looks by the background check", () =>
+      jobs(w).some((job) => job.kind === "setup" && job.started && !fs.existsSync(job.dir + ".lock")),
+    );
+    await w.lead.tl(["stop", "pause"]);
+    assert.equal(jobs(w).find((job) => job.kind === "setup").exit, null);
+    const out = await hurried(w.lead).tl(["continue", "yes"]);
+    assert.equal(calls(out, "delegate_task").length, 1);
+  } finally {
+    free(w);
+  }
+  await until("the plan's base check exits", () => fs.readdirSync(w.processes).length === 0);
+  assert.equal(jobs(w).find((job) => job.kind === "setup").number, 1);
 });
 
 test("stop during checkout prevents the background command from starting a base check afterwards", async (t) => {
