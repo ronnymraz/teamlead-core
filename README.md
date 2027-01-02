@@ -53,6 +53,32 @@ The first plan in each project has an extra section. It names the CI files and r
 
 An answer that changes the plan gets you a revised one to approve. If you've set plans to be approved automatically, the first one still waits while it has open questions. Once a plan is approved, later sessions in that project start with the plan. Your other projects reuse the saved agents. To repeat the machine check, ask the lead to run `tl setup`.
 
+### A second session
+
+The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/tree/teamlead/v2) adds two buttons to T3 Code's sidebar. **New TeamLead** opens a draft with `$teamlead-v2` filled in. **TeamLead board** lists the project's runs and shows each change's status, builder, reviews and findings, with links to its chats and pull request. You can approve, stop or continue a run there, which sends the lead a message. Everything also works in chat without it. Read [what it can access](#dashboard-and-external-assistants) before you install it.
+
+Say the orders project is an npm project with a `format:check` script. TeamLead detects scripts named `lint` and `test` but doesn't add that one. Ask the lead to include it.
+
+> For this project only, run the format check before lint and tests. Keep my defaults for other projects, and show me what you saved.
+
+The lead saves the full command as `teamlead.check` in this repository's Git config, which its worktrees share. Other clones and your global settings don't change. To verify it yourself, run both commands in the project.
+
+```sh
+git config --show-origin --get teamlead.check
+git config --global --get teamlead.check
+```
+
+The first prints the new command and a path ending in `.git/config`. The second prints your global default, or nothing if you have none.
+
+Now suppose Codex led the orders run and you pick Claude for the next chat.
+
+> $teamlead-v2 Add a weekly sales report to the orders page.
+
+- **Notes.** `tl` gives Claude the path to the same [project notes](#project-memory). If the Codex lead wrote down that reports use the shop's time zone, Claude can plan for that. It doesn't get the Codex chat. The notes file stays on this machine unless the project tracks it in Git, but each lead sends what it reads to its own provider.
+- **Instructions.** The worker and the reviewer are told to follow `AGENTS.md`, `CLAUDE.md` and `.teamlead/rules.md`. Put rules such as "run the formatter before you commit" there.
+- **Checks and hooks.** The format check, lint and tests run on the report before review and on the combined result before landing. An installed pre-commit hook runs when the worker commits, and TeamLead runs the pre-push hook before it pushes.
+- **Reviews and merging.** TeamLead's [own review](#review) comes first. Required checks and approvals on GitHub still apply to the PR. With `land` set to `ask`, the lead also follows the project's other PR rules, such as a label or a review by another tool, and sends what that review finds to the worker. With `pr`, TeamLead can merge before a review that GitHub doesn't require. Use `ask` if you want to wait for it.
+
 ### Choose your agents
 
 You can set the lists yourself instead, before the first session or at any time. They apply to your Git user on this machine. Use provider IDs, models and effort levels available in your T3 Code setup. Here's a configuration for three providers.
@@ -83,7 +109,7 @@ At the end of the run, the `tl` command prompts the lead to save anything the ne
 - Use the shop's time zone for order reports. Support reconciles by local day.
 ```
 
-Next time you ask for a weekly sales report, `tl` points the lead to the notes before planning. The lead reads them and can include an order near local midnight in the test cases.
+When you [ask for a weekly sales report](#a-second-session), `tl` points the lead to the notes before planning, whichever provider it uses. The lead can then include an order near local midnight in the test cases.
 
 The lead corrects stale advice and keeps only useful decisions, preferences, traps and occasional lessons about which model handled a task well. Leave out secrets, chat transcripts and anything Git or the run report already covers. You can read and edit the Markdown yourself or ask the lead to correct it. Notes never grant approval.
 
@@ -188,7 +214,7 @@ Run these commands in the installer checkout. Keep `CODEX_HOME` and `CLAUDE_CONF
 
 ## Dashboard and external assistants
 
-The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/tree/teamlead/v2) shows runs in T3 Code's web client.
+The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/tree/teamlead/v2) is an unofficial build of T3 Code's web client that you build and load as a custom frontend. It can read your conversations and run commands with your desktop permissions. Follow its README to install it, and check that it is compatible with your T3 Code version.
 
 [Grok Bot or another MCP assistant](GROK-BOT.md) can start a run and relay messages to the lead in T3 Code without the dashboard. Only connect a bot you trust with the whole T3 environment. It can pass on your approval or decide on a specific plan if you explicitly delegate that decision. TeamLead records the attribution but can't verify a quote.
 
