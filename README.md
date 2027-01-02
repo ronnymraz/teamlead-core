@@ -121,6 +121,10 @@ The optional [TeamLead dashboard](https://github.com/ronnymraz/t3code_teamlead/t
 
 ## Development
 
-`npm test` runs every command against real Git repositories with stand-ins for T3 and GitHub. It needs no accounts and no network.
+For every pull request to `main`, [GitHub Actions](.github/workflows/core.yml) tests the proposed merge on macOS and Windows in parallel. Require both **Core (macOS)** and **Core (Windows)** to pass before merging. If one fails, the other finishes. Open the failed job's `npm test` step in Actions for the test output. Pushing another commit cancels the previous run for that pull request.
+
+To reproduce a check, run `npm test` from the repository root with Node.js 24 and Git 2.40 or later. On Windows use native Node.js, Git for Windows with its Unix tools, and Windows PowerShell 5.1. No dependency install, accounts or network access are needed.
+
+The suite uses temporary homes, real Git repositories and stand-ins for T3 and GitHub. It tests installation, updates, rollback, removal, hooks and the command line from planning through review and landing. Manually verify hook prompts in real provider sessions, delegation and recovery in T3 Code, and GitHub check enforcement on a live pull request.
 
 The command line is in `teamlead-v2/`. `tl.mjs` lists the commands, `lead.mjs`, `worker.mjs` and `land.mjs` carry them out, and `text.mjs` holds everything agents are told.
