@@ -583,6 +583,36 @@ export const checking = (w, dir) =>
     jobs(w).some((job) => job.status === "running" && job.started && (!dir || job.dir === dir)),
   );
 
+/** The work that go explicitly asks the lead to follow, including when it hands back calls first. */
+export function landingWait(out) {
+  const pending = out.match(/\n(.+?)\.(?: Run| After the calls above, run) node .* go again to continue\.$/);
+  if (!pending) return null;
+  assert.doesNotMatch(out, /NEEDS YOU/);
+  return pending[1].replace(/ \((?:starting|waiting for its turn, .*|running since .*)\)$/, "");
+}
+
+/** Names reported by go, in order, without the optional pull request URLs. */
+export const landedIds = (out) => out.match(/^LANDED  (.+?)(?: \(.*\))?$/m)?.[1].split(", ") ?? [];
+
+/** Resume after a job that must succeed. A reset can leave an earlier, already handled push failure. */
+export async function afterLandingJob(w) {
+  await until("the landing job ends", () => jobs(w).every((job) => job.status !== "running"));
+  for (const job of jobs(w)) if (!job.reported) assert.notEqual(job.status, "failed", job.log);
+  return w.lead.tl("go");
+}
+
+/** Follow go only when it asks us to wait for the expected job. */
+export async function continueLanding(w, expected, out, limit = 1) {
+  for (let step = 0; step < limit; step++) {
+    const pending = landingWait(out);
+    if (!pending) break;
+    assert.equal(pending, expected, out);
+    assert.doesNotMatch(out, /MAKE THESE CALLS/);
+    out = await afterLandingJob(w);
+  }
+  return out;
+}
+
 /** Waits for something that happens in the background. On a busy computer that can take a while. */
 export async function until(what, check) {
   for (const end = Date.now() + 120_000; Date.now() < end; await new Promise((done) => setTimeout(done, 100)))

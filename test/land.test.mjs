@@ -11,6 +11,7 @@ import {
   change,
   checking,
   commit,
+  continueLanding,
   direct,
   free,
   hand,
@@ -18,6 +19,8 @@ import {
   hold,
   hurried,
   jobs,
+  landedIds,
+  landingWait,
   launchAll,
   pass,
   submit,
@@ -622,7 +625,8 @@ describe("landing", { concurrency: 6 }, () => {
       if (land === "push") w.gitIn(join(w.env.FAKE_GITHUB, "acme/app.git"), "update-ref", "refs/heads/main", before);
       else w.git("reset", "-q", "--hard", before);
       free(w);
-      assert.match(early ? await w.lead.tl("go") : await going, /FINISHED/);
+      const out = early ? await w.lead.tl("go") : await going;
+      assert.match(await continueLanding(w, "Checking a together with the current main", out), /FINISHED/);
       if (land === "push") w.git("fetch", "-q");
       const main = land === "push" ? "origin/main" : "main";
       assert.equal(w.landed("a.txt", main), "a");
@@ -681,27 +685,21 @@ for file in *.use; do test ! -e $file || cmp -s $file api.txt || exit 1; done\n`
       assert.match(a.brief, told);
     });
 
-  for (const [what, more, meanwhile, happened, end] of [
+  for (const [what, more, meanwhile, happened, expected] of [
     [
       "another change repairs it",
       {},
       (w, { fix }) => pass(fix, { fixed: "x\n" }),
       (w) => w.change("fix").state === "passed",
-      /LANDED {2}fix, a\n/,
+      ["fix", "a"],
     ],
-    [
-      "the owner repairs it",
-      { "base.txt": "owner\n" },
-      (w) => w.git("revert", "--no-edit", "HEAD"),
-      () => true,
-      /LANDED {2}a\n/,
-    ],
+    ["the owner repairs it", { "base.txt": "owner\n" }, (w) => w.git("revert", "--no-edit", "HEAD"), () => true, ["a"]],
     [
       "one of them is dropped",
       {},
       (w) => w.lead.tl(["drop", "a", "not now"]),
       (w) => w.change("a").state === "dropped",
-      /- b: Ready\./,
+      [],
     ],
   ])
     test(`changes that conflict are looked at again when ${what} while the base branch is checked`, async (t) => {
@@ -717,13 +715,37 @@ while test -e "$TEAMLEAD_MAIN/../hold"; do sleep 0.1; done\nexit 1\n`;
       const done = meanwhile(w, workers); // It can wait for the landing.
       await until(what, () => happened(w));
       free(w);
-      const [out] = await Promise.all([going, done]);
-      assert.match(out, end);
-      for (const message of calls(out, "t3_thread_send")) {
-        const [, commit] = (await w.lead.send(message)).brief.match(/Run "git merge (\w+)"/);
-        const files = w.git("ls-tree", "--name-only", commit).split("\n");
-        assert.ok(!files.includes("broken") || files.includes("fixed"), "a worker has to build on what is broken");
+      let [out] = await Promise.all([going, done]);
+      const landed = [];
+      const conflicts = [];
+      const waits = ["Finding out whether a change repairs main"];
+      if (expected.length) waits.push("Checking a together with the current main");
+      else
+        waits.push(
+          "Checking b together with the current main",
+          "b did not pass the checks together. Finding out which change causes it",
+        );
+      // A slow check can separate the two landings. Deliver each message before continuing.
+      for (let step = 0; ; step++) {
+        landed.push(...landedIds(out));
+        for (const message of calls(out)) {
+          assert.equal(message.tool, "t3_thread_send");
+          conflicts.push(message.input.threadId);
+          const [, commit] = (await w.lead.send(message)).brief.match(/Run "git merge (\w+)"/);
+          const files = w.git("ls-tree", "--name-only", commit).split("\n");
+          assert.ok(!files.includes("broken") || files.includes("fixed"), "a worker has to build on what is broken");
+        }
+        const pending = landingWait(out);
+        if (!pending) break;
+        // Two tries each for broken main, a and b, then the repair and the final landing.
+        assert.ok(step < 8 && waits.includes(pending), out);
+        await until("the check ends", () => jobs(w).every((job) => job.status !== "running"));
+        out = await w.lead.tl("go");
       }
+      assert.deepEqual(landed, expected, out);
+      assert.deepEqual(conflicts, expected.length ? [workers.b.thread] : [], out);
+      if (!expected.length) assert.match(out, /The checks fail on main itself[\s\S]*- b: Ready\./);
+      else assert.doesNotMatch(out, /NEEDS YOU/);
     });
 
   test("a change is not sent back for another one that is dropped while the cause of a failure is searched", async (t) => {

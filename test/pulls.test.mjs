@@ -10,6 +10,7 @@ import {
   change,
   checking,
   commit,
+  continueLanding,
   direct,
   free,
   HELD,
@@ -208,12 +209,14 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     assert.match(waiting, /Checking a, b together/);
     w.mergePull(1, head);
     free(w);
-    const out = await w.lead.tl("go");
+    const out = await continueLanding(w, "Checking b together with the current main", await w.lead.tl("go"));
     w.git("fetch", "-q");
+    assert.equal(w.landed("a.txt", "origin/main"), "a");
     assert.throws(() => w.landed("b.txt", "origin/main"), "b is not on the base branch yet");
     assert.equal(w.change("a").state, "landed");
     assert.equal(w.change("b").state, "passed", out);
     assert.match(out, /Checks failed on .*pull\/2: e2e/);
+    assert.equal(w.gitIn(bare(w), "show", `${published(w, 2)}:b.txt`), "b");
   });
 
   test("a base branch that moves during the check does not make go loop forever", async (t) => {
@@ -306,7 +309,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
     w.git("config", "core.hooksPath", "hooks");
     const { a } = (await begin(w, [change("a")])).workers;
     await pass(a, { "a.txt": "a\n" });
-    assert.match(await w.lead.tl("go"), /FINISHED/);
+    const out = await continueLanding(w, "A new pull request in acme/app is under way", await w.lead.tl("go"));
+    assert.match(out, /FINISHED/);
+    assert.equal(w.github().log.filter((entry) => entry === "pr create").length, 1);
     assert.ok(fs.existsSync(join(w.dir, "pushes")), "the hook did not run");
   });
 
@@ -793,7 +798,9 @@ describe("landing through GitHub", { concurrency: 6 }, () => {
       const forbids = `if ${forced(w)}; then echo 'no force pushes'; exit 1; fi\n`;
       const ran = `echo ran >> ${word(join(w.dir, "hooks"))}\n`;
       if (hook !== "no hook") w.beforePush(ran + (hook === "a hook" ? "" : forbids));
-      assert.match(await w.lead.tl("go"), /FINISHED/);
+      let out = await w.lead.tl("go");
+      if (hook !== "no hook") out = await continueLanding(w, `The pre-push hook of ${w.root} is at work`, out, 2);
+      assert.match(out, /FINISHED/);
       w.git("fetch", "-q");
       assert.equal(w.landed("a.txt", "origin/main"), "a");
       assert.throws(() => w.landed("temp.txt", "origin/main"), "the owner had taken it back");
