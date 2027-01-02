@@ -31,6 +31,7 @@ import {
 } from "./status.mjs";
 import * as store from "./store.mjs";
 import {
+  argument,
   fail,
   listRuns,
   loadRun,
@@ -38,7 +39,6 @@ import {
   now,
   openRuns,
   projectsOf,
-  quote,
   read,
   thisThread,
   update,
@@ -139,7 +139,7 @@ export function overview() {
     `Builders: ${config.saved.builder ?? "not set"}${config.builder.length > 1 ? " (choose one for each change)" : ""}`,
     `Reviews: ${agents("reviewer")}. Judges: ${agents("judge")}.`,
     ...config.hints.map((hint) => `Note: ${hint}`),
-    `\nPlan with: ${text.tl("plan")} <<'JSON'\n${text.PLAN_FORM}\nJSON\n${text.PLAN_HELP}`,
+    `\nPlan with: ${text.planExample()}`,
   ].join("\n");
 }
 
@@ -162,8 +162,7 @@ const slug = (goal) => {
 export async function plan(input) {
   const root = project();
   const me = thread();
-  if (!input?.trim())
-    return `Send the plan as JSON:\n${text.tl("plan")} <<'JSON'\n${text.PLAN_FORM}\nJSON\n${text.PLAN_HELP}`;
+  if (!input?.trim()) return `Send the plan as JSON:\n${text.planExample()}`;
   const open = openRuns(root).find((run) => run.lead === me);
   const started = open && open.phase !== "draft";
   const parsed = parsePlan(input, started ? open : null, root);
@@ -364,7 +363,7 @@ export async function allow(name, words, { plan, via } = {}) {
     answers(run, plan);
     run.allowed = { at: now(), plan, to, words: quoted, via: via?.trim() };
   });
-  return `${to} may decide on plan ${plan}. Nothing is approved yet. When it has agreed to this plan: ${text.tl(`approve --plan ${plan} --by ${quote(to)} "its words"`)}\nThis ends when the plan changes or the run is stopped. If the owner takes it back, send the plan again.`;
+  return `${to} may decide on plan ${plan}. Nothing is approved yet. When it has agreed to this plan: ${text.tl(`approve --plan ${plan} --by ${argument(to)} "its words"`)}\nThis ends when the plan changes or the run is stopped. If the owner takes it back, send the plan again.`;
 }
 
 /** Ends a stop and nothing else, also when it is sent twice. What waits for the owner's OK is another question. */
@@ -945,7 +944,7 @@ async function finish(root, id, out) {
     const count = Number(tryGit(repo, "rev-list", "--count", `HEAD..refs/remotes/${remote}/${base}`).out);
     return count
       ? [
-          `The checkout ${repo} is ${plural(count, "commit")} behind ${remote}/${base}. To update it: git -C ${quote(repo)} merge --ff-only --no-overwrite-ignore ${remote}/${base}`,
+          `The checkout ${repo} is ${plural(count, "commit")} behind ${remote}/${base}. To update it: git -C ${argument(repo)} merge --ff-only --no-overwrite-ignore ${argument(`${remote}/${base}`)}`,
         ]
       : [];
   });

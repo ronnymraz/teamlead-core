@@ -4,7 +4,7 @@ Grok Bot, or another MCP client outside T3 Code, can start a TeamLead run, follo
 
 ## Setup
 
-1. Install TeamLead on the computer that has the project, and choose its agents as the [README](README.md#install) shows. The project has to be in T3 Code.
+1. Install TeamLead on the computer that has the project, and choose its agents as the [README](README.md#install) shows. The project has to be in T3 Code. On Windows use the native installation with PowerShell and Git Bash. Keep the lead, its workers and all project folders on that computer for the whole run.
 2. In T3 Code open **Settings → Sharing & access** and copy the **MCP URL**. A bot that runs in the cloud needs T3 Connect.
 3. Add the URL to Grok Bot as an MCP server with OAuth, and sign in with **Full access**. A sign-in lasts 30 days and can be revoked on the same page.
 4. Give Grok Bot the instructions below. Fill in the project, and the environment if the project is on a linked computer.
@@ -43,7 +43,7 @@ Environment: this one, or the environmentId from `t3_environment_links`. Pass it
 
 4. Keep the `threadId` and the `clientRequestId`. If the answer is lost, call `t3_thread_list` with the same `clientRequestId` and `projectId`. If the chat is not there after a minute, repeat the launch with the same `clientRequestId` and the same text. After a new sign-in, search by title, because the old `clientRequestId` no longer finds the chat.
 
-Use the same chat for everything about this run. Do not start a second one because an answer takes long.
+Keep the same environment and chat for everything about this run. Do not start a second one because an answer takes long.
 
 **Write to the lead**
 

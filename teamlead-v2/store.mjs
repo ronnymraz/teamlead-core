@@ -40,14 +40,24 @@ export function within(folder, path) {
   const rest = relative(nativePath(folder), nativePath(path));
   return !isAbsolute(rest) && rest !== ".." && !rest.startsWith(".." + sep);
 }
-/** Text as one word for a shell. */
+/** One word for a POSIX job or a Git Bash hook, also on Windows. */
 export const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 
-const cli = `node ${quote(fileURLToPath(new URL("tl.mjs", import.meta.url)))}`;
+/** Interactive commands can be copied between agents with different shells. Both take single
+ * quotes literally. For an apostrophe prefer double quotes when neither shell can expand the word. */
+export const powershell = (text) => `'${text.replaceAll("'", "''")}'`;
+export function argument(text) {
+  if (sep !== "\\") return quote(text);
+  if (text.includes("'") && !/["$`!]/.test(text)) return `"${text}"`;
+  return process.env.MSYSTEM ? quote(text) : powershell(text);
+}
+
+export const commandIn = (dir) => `node ${argument(join(dir, "tl.mjs"))}`;
+export const cli = commandIn(dirname(fileURLToPath(import.meta.url)));
 /** A TeamLead command as the reader should type it. */
 export const tl = (rest) => `${cli} ${rest}`;
 /** The command that changes a setting. It names the repository, because a run can include several. */
-export const tlConfig = (repo, rest) => tl(`-C ${quote(repo)} config ${rest}`);
+export const tlConfig = (repo, rest) => tl(`-C ${argument(repo)} config ${rest}`);
 
 /** This agent's T3 thread, or null. Cursor's shell does not carry it, so its own conversation id stands in. */
 export function thisThread() {

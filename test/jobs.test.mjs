@@ -397,13 +397,15 @@ test ! -e a.txt || test ! -e b.txt\n`;
     });
     // Python before 3.13, such as the one macOS has, puts no .gitignore into a new environment.
     const bin = join(w.dir, "old-python");
+    const python = WINDOWS ? "python" : "python3";
+    const tools = WINDOWS ? ".venv/Scripts" : ".venv/bin";
     w.write(
       {
-        python3: `#!/bin/sh\nmkdir -p .venv/bin\nprintf '#!/bin/sh\\n' > .venv/bin/pip\nprintf '#!/bin/sh\\n' > .venv/bin/python\nchmod +x .venv/bin/*\n`,
+        [python]: `#!/bin/sh\nmkdir -p ${tools}\nprintf '#!/bin/sh\\n' > ${tools}/pip\nprintf '#!/bin/sh\\n' > ${tools}/python\nchmod +x ${tools}/*\n`,
       },
       bin,
     );
-    fs.chmodSync(join(bin, "python3"), 0o755);
+    fs.chmodSync(join(bin, python), 0o755);
     w.env.PATH = [bin, w.env.PATH].join(delimiter);
     w.git("config", "--unset", "teamlead.check");
     const { a } = (await begin(w, [change("a")])).workers;

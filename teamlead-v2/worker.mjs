@@ -4,7 +4,7 @@ import { checkout, note, remember, requireCheckout, reserveReview, stand } from 
 import { contains, dirty, git, head, linked, merge, resetTo, short, tryGit } from "./git.mjs";
 import { checkTree, knownCheck, prepare, progress, tail } from "./jobs.mjs";
 import { addReviewer, assign, judgeOf, nextAgent, turnsRisky } from "./plan.mjs";
-import { fail, loadRun, mainCheckout, now, openRuns, quote, thisThread, update, workingFolder } from "./store.mjs";
+import { argument, fail, loadRun, mainCheckout, now, openRuns, thisThread, update, workingFolder } from "./store.mjs";
 import { flaked, INACTIVE, inProgress, openFindings, squashes, to, undelivered } from "./status.mjs";
 import * as text from "./text.mjs";
 
@@ -320,7 +320,7 @@ function begin(change, { slot, startedAt }) {
 /** Puts the worker's checkout back to the reviewed commit. It was clean when the change was submitted. */
 function restore(
   change,
-  advice = `If you committed there, undo it and submit again: git -C ${quote(change.dir)} reset --hard ${change.head}\nIf the worker did, end your turn and reply "branch moved".`,
+  advice = `If you committed there, undo it and submit again: git -C ${argument(change.dir)} reset --hard ${change.head}\nIf the worker did, end your turn and reply "branch moved".`,
 ) {
   atReviewedCommit(change, advice);
   git(change.dir, "checkout", "--quiet", "--force", change.branch);
@@ -378,7 +378,7 @@ export async function review(ref, slot) {
 
 /** Reads an answer. `list` names its main list, which may also be sent alone. */
 function parse(input, list) {
-  const body = input.trim().replace(/^```\w*\n|\n```$/g, "");
+  const body = input.trim().replace(/^```\w*\r?\n|\r?\n```$/g, "");
   let answer;
   try {
     answer = JSON.parse(body) ?? {};

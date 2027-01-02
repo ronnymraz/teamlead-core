@@ -160,6 +160,7 @@ const GITHUB = "github.com";
 
 /** Host and path of a remote's address, also behind a host alias from the owner's SSH settings. A folder has no host. */
 function addressOf(url) {
+  if (process.platform === "win32" && /^[a-z]:/i.test(url)) return { host: null, path: url };
   const [, host, path] =
     url.match(/^[\w+]+:\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/+(.*)$/) ??
     url.match(/^(?:[^@/]*@)?([^/:]+):(?!\/\/)(.*)$/) ??

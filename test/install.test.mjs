@@ -6,7 +6,7 @@ import { delimiter, dirname, join, sep } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { shell, WINDOWS } from "./tools.mjs";
-import { quoted, sandbox } from "./world.mjs";
+import { change, quoted, sandbox, word, world } from "./world.mjs";
 
 const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
 const SKILL = ".agents/skills/teamlead-v2";
@@ -56,6 +56,8 @@ function person(t) {
 
 /** A path as it is written in a JSON file, where Windows paths have two backslashes for each. */
 const inJson = (path) => JSON.stringify(path).slice(1, -1);
+const hookWord = (settings, path) =>
+  WINDOWS && settings.includes("codex") ? `'${path.replaceAll("'", "''")}'` : word(path);
 
 /** Links a file. On Windows that takes Developer Mode or an administrator, and without them nobody has such a link. */
 function linkFile(t, target, path) {
@@ -110,6 +112,54 @@ describe("installing", { concurrency: 6 }, () => {
     me.run("remove");
     assert.deepEqual({ ...me.all(), ".codex/hooks.json": undefined }, { ...before, ".codex/hooks.json": undefined });
     assert.match(me.run("status"), /not installed/);
+  });
+
+  test("the installed skill, guard, recovery server and provider shells work with spaces and apostrophes", async (t) => {
+    const w = world(t);
+    await w.lead.tl("plan", { goal: "Test", changes: [change("a")] });
+    const home = join(w.dir, "Owner's Home");
+    const env = { ...w.lead.shell, HOME: home, USERPROFILE: home };
+    const at = (path) => join(home, path);
+    const read = (path) => fs.readFileSync(at(path), "utf8");
+    const run = (program, args, input) => execFileSync(program, args, { env, cwd: w.root, encoding: "utf8", input });
+    const install = (...args) => run(process.execPath, [installer, ...args]);
+    fs.mkdirSync(at(".codex"), { recursive: true });
+    fs.writeFileSync(at(".codex/hooks.json"), '\uFEFF{"hooks":{}}\r\n');
+    const request = install().match(/t3_mcp_server_update and (.*)\. Leave/)[1];
+    const { server } = JSON.parse(request);
+    assert.deepEqual(server.args, [at(SKILL + "/stock.mjs")]);
+    const answer = run(
+      server.command,
+      server.args,
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "teamlead_recover" } }) + "\n",
+    );
+    assert.match(JSON.parse(answer).result.content[0].text, /You lead/);
+    const cli = read(SKILL + "/SKILL.md").match(/means: (node .+?)\. Run it/)[1];
+    const guard = read(".gemini/config/rules/teamlead-v2.md");
+    assert.ok(guard.includes(`run ${cli} recover`));
+    const ps = ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command"]];
+    const bash = [shell(), ["-c"]];
+    for (const [program, args] of WINDOWS ? [bash, ps] : [bash]) {
+      assert.match(run(program, [...args, cli + " recover"]), /You lead/);
+      assert.ok(run(program, [...args, cli + " help"]).includes(cli));
+    }
+    for (const provider of ["claude", "codex"]) {
+      const settings = JSON.parse(read(provider === "claude" ? ".claude/settings.json" : ".codex/hooks.json"));
+      const [program, args] = WINDOWS && provider === "codex" ? ps : bash;
+      for (const event of ["SessionStart", "UserPromptSubmit"]) {
+        const command = settings.hooks[event][0].hooks[0].command;
+        const cwd =
+          WINDOWS && provider === "claude" ? w.root.replaceAll("\\", "/").replace(/^([A-Z]):/i, "/$1") : w.root;
+        const result = run(program, [...args, command], JSON.stringify({ hook_event_name: event, cwd }));
+        const text = JSON.parse(result).hookSpecificOutput.additionalContext;
+        assert.ok(text.includes(cli), text);
+        assert.match(text, provider === "claude" ? /You lead/ : /TeamLead check/);
+      }
+    }
+    assert.match(install("status"), /up to date/);
+    assert.match(install(), /already up to date/);
+    install("remove");
+    assert.deepEqual(JSON.parse(read(".codex/hooks.json")), {});
   });
 
   test("an update deletes what the new release dropped, and rollback brings the old version back", (t) => {
@@ -167,11 +217,44 @@ describe("installing", { concurrency: 6 }, () => {
 
   const SETTINGS = [".claude/settings.json", ".codex/hooks.json"];
 
+  test("a command that only mentions TeamLead's hook stays on install, repair and removal", (t) => {
+    const me = person(t);
+    for (const path of SETTINGS) {
+      const codex = path.includes("codex");
+      const command =
+        (WINDOWS && codex ? "& " : "") +
+        hookWord(path, me.at("my tool")) +
+        " " +
+        hookWord(path, me.at(SKILL + "/hook.mjs")) +
+        (codex ? " codex" : " claude");
+      me.write(path, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command }] }] } }));
+    }
+    for (const action of ["install", "install", "remove"]) {
+      me.run(action);
+      for (const path of SETTINGS) {
+        const entries = JSON.parse(me.read(path)).hooks.SessionStart;
+        assert.match(entries[0].hooks[0].command, /my tool/);
+        assert.equal(entries.length, action === "remove" ? 1 : 2);
+      }
+    }
+  });
+
+  test("status reports a missing hook and reinstall repairs just that event", (t) => {
+    const me = person(t);
+    me.run();
+    const path = ".codex/hooks.json";
+    const before = JSON.parse(me.read(path));
+    me.write(path, JSON.stringify({ hooks: { SessionStart: before.hooks.SessionStart } }));
+    assert.match(me.run("status"), /hooks are missing.*\n.*hooks\.json/);
+    me.run();
+    assert.deepEqual(JSON.parse(me.read(path)), before);
+  });
+
   test("rollback also brings back the hook commands of the old version", (t) => {
     const me = person(t);
     me.run();
     for (const path of SETTINGS)
-      me.write(path, me.read(path).replaceAll(inJson(quoted(process.execPath)), "'/old/node'"));
+      me.write(path, me.read(path).replaceAll(inJson(hookWord(path, process.execPath)), "'/old/node'"));
     const old = older(me);
     me.run();
     for (const path of SETTINGS) assert.doesNotMatch(me.read(path), /\/old\/node/);
@@ -235,14 +318,14 @@ describe("installing", { concurrency: 6 }, () => {
 
   test("hooks start Node through a link that outlives an upgrade, and one that is gone is noticed and repaired", (t) => {
     const me = person(t);
-    const link = me.at(WINDOWS ? "bin/node.exe" : "bin/node"); // Homebrew keeps one to its newest version on the PATH.
+    const link = me.at(WINDOWS ? "Owner's bin/node.exe" : "Owner's bin/node"); // Homebrew keeps one to its newest version on the PATH.
     fs.mkdirSync(dirname(link));
     if (!linkFile(t, process.execPath, link)) return;
-    me.env.PATH = [dirname(link), me.env.PATH].join(delimiter);
+    me.env.PATH = [WINDOWS ? `"${dirname(link)}"` : dirname(link), me.env.PATH].join(delimiter);
     me.run();
     for (const path of SETTINGS) {
-      assert.ok(me.read(path).includes(`${inJson(quoted(link))} `), path);
-      me.write(path, me.read(path).replaceAll(inJson(quoted(link)), "'/Cellar/node/24.1.0/bin/node'"));
+      assert.ok(me.read(path).includes(`${inJson(hookWord(path, link))} `), path);
+      me.write(path, me.read(path).replaceAll(inJson(hookWord(path, link)), "'/Cellar/node/24.1.0/bin/node'"));
     }
     const files = [...SETTINGS].reverse().map(me.at).join("\n");
     assert.ok(me.run("status").includes(`start a Node that was removed:\n${files}\nRepair them with`));

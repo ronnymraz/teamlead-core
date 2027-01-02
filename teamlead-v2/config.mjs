@@ -1,7 +1,7 @@
 // Settings come from `git config teamlead.*`: a global value applies everywhere, a local one overrides it.
 // Setup and check commands are detected from the project's manifests until they are set.
 import fs from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { join, posix } from "node:path";
 import { destinationOf, tryGit, tryRun } from "./git.mjs";
 import { fail, quote, tlConfig } from "./store.mjs";
 
@@ -146,7 +146,7 @@ function deployment(repo, ref) {
     .filter(Boolean);
   return (
     tracked.find((file) => files.includes(file)) ??
-    tracked.find((file) => /deploy|publish|release/i.test(basename(file)))
+    tracked.find((file) => /deploy|publish|release/i.test(posix.basename(file)))
   );
 }
 
@@ -175,14 +175,15 @@ export function detect(repo, ref = "HEAD", saved = {}) {
     }
   };
   const all = new Set(tracked);
+  const windows = process.platform === "win32";
   const setup = [];
   const check = [];
   const hints = [];
   const at = (dir, command) => (dir === "." ? command : `(cd ${quote(dir)} && ${command})`);
-  const packages = tracked.filter((file) => basename(file) === "package.json");
+  const packages = tracked.filter((file) => posix.basename(file) === "package.json");
   for (const file of packages) {
-    const dir = dirname(file);
-    const locks = Object.keys(LOCKFILES).filter((name) => all.has(join(dir, name)));
+    const dir = posix.dirname(file);
+    const locks = Object.keys(LOCKFILES).filter((name) => all.has(posix.join(dir, name)));
     if (!locks.length && dir !== ".") continue; // Part of a workspace that the root installs and checks.
     const { scripts = {}, packageManager, dependencies, devDependencies } = json(file);
     // A project that changed its package manager can still carry the old lockfile.
@@ -212,8 +213,10 @@ export function detect(repo, ref = "HEAD", saved = {}) {
     setup.push("poetry install");
     check.push("poetry run pytest -q");
   } else if (!installed && source && tests.length && pytest("pytest|^(async )?def test_", "*.py")) {
-    setup.push(`python3 -m venv .venv && echo "*" > .venv/.gitignore && .venv/bin/pip install -q pytest ${source}`);
-    check.push(".venv/bin/python -m pytest -q");
+    const python = windows ? "python" : "python3";
+    const bin = windows ? ".venv/Scripts" : ".venv/bin";
+    setup.push(`${python} -m venv .venv && echo "*" > .venv/.gitignore && ${bin}/pip install -q pytest ${source}`);
+    check.push(`${bin}/python -m pytest -q`);
   }
   if (has("Cargo.toml")) check.push("cargo test --workspace");
   if (has("go.mod")) check.push("go test ./...");
@@ -225,7 +228,7 @@ export function detect(repo, ref = "HEAD", saved = {}) {
   const python = check.some((command) => command.includes("pytest"));
   const covered = { "Cargo.toml": has("Cargo.toml"), "pyproject.toml": python, "requirements.txt": python };
   const rest = tracked.filter((file) => {
-    const name = basename(file);
+    const name = posix.basename(file);
     return name in covered ? !covered[name] : ["go.mod", "Package.swift"].includes(name) && file !== name;
   });
   if (tests.length && !python) rest.unshift(tests[0]);
@@ -237,15 +240,19 @@ export function detect(repo, ref = "HEAD", saved = {}) {
   const starts = (file) =>
     tryGit(repo, "ls-tree", ref, "--", file).out.startsWith("100755") && text(file).startsWith("#!");
   const own =
-    !saved.setup && tracked.find((file) => /worktree.*setup|setup.*worktree/i.test(basename(file)) && starts(file));
+    !saved.setup &&
+    tracked.find((file) => /worktree.*setup|setup.*worktree/i.test(posix.basename(file)) && starts(file));
   const start = own && (/[^\w./-]/.test(own) ? quote(`./${own}`) : `./${own}`);
   const prepared = saved.setup ? "" : [...setup, start].filter(Boolean).join(" && ");
+  // These suggestions quote an entire sh script. Windows PowerShell 5.1 loses embedded double
+  // quotes when passing arguments to Node, so label the shell to paste them into.
+  const bash = windows ? " in Git Bash" : "";
   if (own) {
     const first = setup.length
       ? "Keep the detected setup before it unless the script installs the packages itself. Packages that are only linked from the main checkout are not safe, because an install in a worktree can delete them there. "
       : "";
     hints.push(
-      `${own} looks like this project's own way to prepare a worktree. ${first}To use it: ${tlConfig(repo, `setup ${quote(prepared)}`)}`,
+      `${own} looks like this project's own way to prepare a worktree. ${first}To use it${bash}: ${tlConfig(repo, `setup ${quote(prepared)}`)}`,
     );
   }
   const local = fs
@@ -257,7 +264,7 @@ export function detect(repo, ref = "HEAD", saved = {}) {
     const copy = fs.statSync(join(repo, local[0])).isDirectory() ? "ln -sfn" : "cp";
     const command = [prepared, `${copy} "$TEAMLEAD_MAIN/${local[0]}" .`].filter(Boolean).join(" && ");
     hints.push(
-      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one${own ? ` and ${own} does not bring it` : ""}, let the setup bring it: ${tlConfig(repo, `setup ${quote(command)}`)}`,
+      `Not in Git, so fresh checkouts lack them: ${local.join(", ")}. If the checks need one${own ? ` and ${own} does not bring it` : ""}, let the setup bring it${bash}: ${tlConfig(repo, `setup ${quote(command)}`)}`,
     );
   }
   return { setup: setup.join(" && ") || null, check: check.join(" && ") || null, hints };

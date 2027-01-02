@@ -21,7 +21,11 @@ You can also start and follow a run from an MCP client outside T3 Code, such as 
 
 ## Install
 
-You need macOS or Linux, Node.js 22 or later, Git 2.40 or later, T3 Code and, for pull requests, the [GitHub CLI](https://cli.github.com).
+You need Windows, macOS or Linux, Node.js 22 or later, Git 2.40 or later, T3 Code and, for pull requests, the [GitHub CLI](https://cli.github.com).
+
+On Windows install native Windows Node.js and [Git for Windows](https://gitforwindows.org/) with Git Bash and its Unix tools. Put `node.exe` and `git.exe` on the PATH that T3 Code inherits. Keep Windows PowerShell 5.1 available for supervising checks. You can use PowerShell or Git Bash for the commands below. No WSL is needed.
+
+Keep a run, its repositories and all its agents on one machine. TeamLead records local paths and coordinates local processes. To work on a different machine, finish the run first and start another there.
 
 ```sh
 git clone https://github.com/ronnymraz/teamlead-core.git
@@ -29,7 +33,7 @@ cd teamlead-core
 node install.mjs
 ```
 
-The installer adds the skill for Codex, Claude Code, Gemini and Grok, and a hook that gives agents their role back after a restart. It prints one request to paste into T3 Code, which registers the same check as a tool.
+The installer adds the skill for Codex, Claude Code, Gemini and Grok, and a hook that gives agents their role back after a restart. It prints one request to paste into T3 Code, which registers the same check as a tool. Restart open sessions. Review the installed hooks in [Codex](https://developers.openai.com/codex/hooks/) with `/hooks` and trust them before use. On Windows use the native PowerShell session shell for Codex and Git Bash for [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 
 Then choose your agents once for all projects. Each entry is a T3 provider, a model and an effort.
 
@@ -43,10 +47,36 @@ The lead chooses a builder for each change from the first list, and the first en
 
 | Command | What it does |
 |---|---|
-| `git pull && node install.mjs` | updates |
+| `git pull`, then `node install.mjs` if the pull succeeded | updates |
 | `node install.mjs rollback` | returns to the version before the last update |
 | `node install.mjs status` | tells whether the installed version is this one and its hooks can start |
 | `node install.mjs remove` | uninstalls |
+
+Run these commands in the installer checkout. If Node moves, run the installer again and paste the new recovery tool request when prompted. Keep the same `CODEX_HOME` and `CLAUDE_CONFIG_DIR` across installs, updates and removal.
+
+### Windows examples
+
+In a T3 agent session use the installed command shown in the skill. In PowerShell you can also write it this way.
+
+```powershell
+$tl = Join-Path $env:USERPROFILE '.agents/skills/teamlead-v2/tl.mjs'
+node $tl -C 'C:/Projects/My App' status
+node $tl -C 'C:/Projects/My App' plan 'C:/Temp/my plan.json'
+```
+
+In Git Bash use the same Windows Node installation.
+
+```bash
+tl="$HOME/.agents/skills/teamlead-v2/tl.mjs"
+node "$tl" -C 'C:/Projects/My App' status
+node "$tl" -C 'C:/Projects/My App' plan 'C:/Temp/my plan.json'
+```
+
+`plan FILE`, `verdict RUN/ID FILE`, `verdict RUN/ID risk FILE` and `ruling RUN/ID FILE` take UTF-8 JSON with or without a BOM and with LF or CRLF line endings. Use `Set-Content -Encoding utf8` when writing JSON in Windows PowerShell. Keep submissions outside the checkout. Relative paths start in the folder named by `-C`. Use forward slashes in JSON paths, for example `"repo": "C:/Projects/My App"`. Omit the file to read standard input, including a shell here-document on Unix.
+
+Setup and checks always use POSIX `sh` syntax. On Windows TeamLead runs them with Git for Windows, even from PowerShell. For example, `git config teamlead.check 'npm run lint && npm test'` stores a single shell script in either shell. Paste suggestions marked **in Git Bash** there to preserve nested quotes.
+
+Keep project and checkout paths short. Git, build tools and some Windows APIs can hit the traditional 260-character path limit in deeply nested worktrees. You can put TeamLead's cache and its own worktrees under a short, absolute `TEAMLEAD_CACHE` path before starting T3 Code. T3 also creates worktrees of its own. Windows can keep a checkout open while a terminal is inside it. Close that terminal before removing a leftover checkout.
 
 ## Settings
 

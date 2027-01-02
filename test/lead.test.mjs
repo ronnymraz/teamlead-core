@@ -22,7 +22,7 @@ import {
   pass,
   submit,
   TL,
-  quoted,
+  word,
   until,
   words,
   world,
@@ -282,7 +282,7 @@ describe("leading a run", { concurrency: 6 }, () => {
   test("a command that names its project works from a folder that T3 has removed", (t) => {
     const w = world(t);
     const leave = WINDOWS ? "true" : 'rmdir "$PWD"'; // Windows does not remove a folder that somebody is in.
-    const status = `cd "$(mktemp -d)" && ${leave} && ${[process.execPath, TL, "-C", w.root, "status"].map(quoted).join(" ")}`;
+    const status = `cd "$(mktemp -d)" && ${leave} && ${[process.execPath, TL, "-C", w.root, "status"].map(word).join(" ")}`;
     assert.match(w.lead.exec("sh", ["-c", status]), /No open run/);
   });
 
